@@ -4,6 +4,7 @@ import 'webdav_config.dart';
 abstract final class WebDavZipPaths {
   static const catalogZipName = 'catalog.zip';
   static const catalogEntryName = 'catalog.json';
+  static const antigravityPluginsZipName = 'antigravity-plugins.zip';
 
   static String remoteRoot(WebDavConfig config) {
     final base = config.remotePath.trim().replaceAll(RegExp(r'/+$'), '');
@@ -20,4 +21,8 @@ abstract final class WebDavZipPaths {
   /// `{remotePath}/skills.zip` 等。
   static String resourceZip(WebDavConfig config, String resourceWireName) =>
       '${remoteRoot(config)}/$resourceWireName.zip';
+
+  /// `{remotePath}/antigravity-plugins.zip`
+  static String antigravityPluginsZip(WebDavConfig config) =>
+      '${remoteRoot(config)}/$antigravityPluginsZipName';
 }

@@ -159,6 +159,14 @@ abstract final class McpPaths {
   static String get antigravityGeminiMdPath =>
       p.join(_userProfile, '.gemini', 'GEMINI.md');
 
+  /// Antigravity 全局插件目录（`~/.gemini/config/plugins`）。
+  static String get antigravityPluginsPath =>
+      p.join(antigravityConfigDirectory, 'plugins');
+
+  /// Antigravity 插件 WebDAV 本地缓存目录。
+  static String get antigravityPluginsCachePath =>
+      p.join(agentResourcesCacheRoot, 'antigravity-plugins');
+
   /// 豆包电脑版数据目录（Windows：`%LOCALAPPDATA%\Doubao\User Data\Default`）。
   static String get _doubaoUserDataDirectory {
     final localAppData = Platform.environment['LOCALAPPDATA'];

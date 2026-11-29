@@ -47,6 +47,8 @@ class SkillSyncService extends ChangeNotifier {
     CursorHooksBundle? hooksBundle,
     PackageVersionStore? versionStore,
     this._attemptStore,
+    @visibleForTesting this.cachePathResolver,
+    @visibleForTesting this.deployPathResolver,
   }) : _folderSync = folderSync ?? SkillWebDavFolderSync(),
        _folderCopy = folderCopy ?? const SkillFolderCopy(),
        _hooksBundle = hooksBundle ?? const CursorHooksBundle(),
@@ -71,6 +73,10 @@ class SkillSyncService extends ChangeNotifier {
       const AntigravityConversion();
   final PackageVersionStore _versionStore;
   final LastSyncAttemptStore? _attemptStore;
+  final String? Function(AgentResourceKind resource, SkillTarget target)?
+  cachePathResolver;
+  final String? Function(AgentResourceKind resource, SkillTarget target)?
+  deployPathResolver;
 
   SkillSyncStatus status = SkillSyncStatus.idle;
   String? lastError;
@@ -112,11 +118,15 @@ class SkillSyncService extends ChangeNotifier {
   String? resourceCachePathFor(
     AgentResourceKind resource,
     SkillTarget target,
-  ) => McpPaths.resourceCachePath(resource.wireName, target.wireName);
+  ) =>
+      cachePathResolver?.call(resource, target) ??
+      McpPaths.resourceCachePath(resource.wireName, target.wireName);
   String? resourceDeployPathFor(
     AgentResourceKind resource,
     SkillTarget target,
-  ) => switch ((resource, target)) {
+  ) =>
+      deployPathResolver?.call(resource, target) ??
+      switch ((resource, target)) {
     (_, SkillTarget.workBuddy || SkillTarget.workBuddyAi) =>
       AgentPlatforms.localResourcePath(resource, target),
     (_, SkillTarget.deepSeekHarness) => AgentPlatforms.localResourcePath(
@@ -632,6 +642,9 @@ class SkillSyncService extends ChangeNotifier {
     if (client == null) {
       throw StateError(tr('WebDAV 未配置完整', 'WebDAV is not fully configured'));
     }
+    // Seed unsynced local official Cursor items into cache first so that a
+    // subsequent "Apply to Cursor" mirror never deletes local-only additions.
+    await _seedCacheFromOfficialCursor(resource, target, cachePath);
     final merged = await _folderSync.mergeFolder(
       client: client,
       config: config,
@@ -668,6 +681,44 @@ class SkillSyncService extends ChangeNotifier {
             '$versionHint'
             ' → $cachePath (extra cache items were kept; official directory unchanged)',
       ),
+    );
+  }
+
+  Future<void> _seedCacheFromOfficialCursor(
+    AgentResourceKind resource,
+    SkillTarget target,
+    String cachePath,
+  ) async {
+    if (target != SkillTarget.cursor) return;
+    if (resource == AgentResourceKind.hook) {
+      final layout = CursorHooksLayout.cursorUser();
+      if (layout == null) return;
+      final hasJson = await File(layout.hooksJsonPath).exists();
+      final hasHooksDir = await Directory(layout.hooksDirectoryPath).exists();
+      if (!hasJson && !hasHooksDir) return;
+      final staging = await WritableTemp.createDir('mcp_hub_hooks_seed');
+      try {
+        await _hooksBundle.exportFromLayout(
+          layout: layout,
+          bundleDir: staging.path,
+        );
+        await _folderCopy.copyContents(
+          sourceDir: staging.path,
+          targetDir: cachePath,
+        );
+      } finally {
+        try {
+          if (await staging.exists()) await staging.delete(recursive: true);
+        } catch (_) {}
+      }
+      return;
+    }
+
+    final deployPath = resourceDeployPathFor(resource, target);
+    if (deployPath == null || !await Directory(deployPath).exists()) return;
+    await _folderCopy.copyContents(
+      sourceDir: deployPath,
+      targetDir: cachePath,
     );
   }
 

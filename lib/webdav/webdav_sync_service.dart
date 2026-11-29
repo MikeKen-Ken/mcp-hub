@@ -119,7 +119,9 @@ class WebDavSyncService extends ChangeNotifier {
       _debounceTimer?.cancel();
       _debounceTimer = Timer(
         Duration(seconds: config.pushDebounceSeconds),
-        () => unawaited(pushNow(automatic: true)),
+        // Always three-way merge before uploading so unseen remote changes from
+        // another machine are never overwritten blindly.
+        () => unawaited(mergeNow(automatic: true)),
       );
     }());
   }

@@ -1,0 +1,367 @@
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../../common/app_locale.dart';
+import '../../../common/package_time.dart';
+import '../../../controllers/hub_controller.dart';
+import '../../../services/mcp_paths.dart';
+import '../../../widgets/hub_notice/hub_notice.dart';
+import '../../../widgets/op_status/op_status.dart';
+import '../../../widgets/sync_confirm/sync_confirm.dart';
+import '../../hub_configuration/widgets/directory_path_row.dart';
+import '../../hub_configuration/widgets/sync_status_pill.dart';
+import '../../skill_sync/skill_sync_result.dart';
+import '../../sync_status/sync_status.dart';
+
+class AntigravityPluginsSyncCard extends StatelessWidget {
+  const AntigravityPluginsSyncCard({super.key});
+
+  Future<void> _run(
+    BuildContext context,
+    Future<SkillSyncResult> Function() action,
+  ) async {
+    final result = await action();
+    if (!context.mounted) return;
+    showHubNotice(context, message: result.message, ok: result.ok);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hub = context.watch<HubController>();
+    final pluginSync = hub.antigravityPlugins;
+    final supported = hub.isDesktopSupported;
+    final webDavReady = hub.isWebDavReady;
+    final busy = hub.isSyncBusy;
+    final thisBusy = pluginSync.status == SkillSyncStatus.syncing;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final cloudStyle = OutlinedButton.styleFrom(
+      minimumSize: const Size(0, 30),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+    );
+    final selectedCount = pluginSync.selectedDirNames.length;
+    final cachedCount = pluginSync.cachedPluginNames.length;
+
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: scheme.primary.withValues(alpha: 0.25),
+                    ),
+                  ),
+                  child: Icon(
+                    Icons.extension_outlined,
+                    size: 18,
+                    color: scheme.primary,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              tr('Antigravity 插件（跨电脑同步）', 'Antigravity Plugins (Cross-PC Sync)'),
+                              style: theme.textTheme.titleMedium,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          SyncStatusPill(
+                            icon: Icons.check_circle_outline,
+                            label: tr('已选 $selectedCount / 共 ${pluginSync.plugins.length}', '$selectedCount/${pluginSync.plugins.length} selected'),
+                            active: selectedCount > 0,
+                          ),
+                          const SizedBox(width: 6),
+                          SyncStatusPill(
+                            icon: Icons.inventory_2_outlined,
+                            label: tr('缓存 $cachedCount', 'Cached $cachedCount'),
+                            active: cachedCount > 0,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      SyncAttemptStatus(
+                        attempt: hub.syncAttempts.get(
+                          LastSyncAttemptKeys.antigravityPlugins,
+                        ),
+                        versionLabel: supported && webDavReady
+                            ? currentPackageVersionLabel(pluginSync.uploadedAt)
+                            : null,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              tr(
+                '打包时自动排除 node_modules 与 .data；换机「应用到 Antigravity」仅覆盖同步插件（保留市场插件），缺依赖时自动执行 npm install --omit=dev。',
+                'Excludes node_modules & .data when packing; applying preserves marketplace plugins and auto-runs npm install --omit=dev when needed.',
+              ),
+              style: theme.textTheme.bodySmall,
+            ),
+            const SizedBox(height: 8),
+            if (pluginSync.plugins.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Text(
+                  tr(
+                    '当前未发现 ~/.gemini/config/plugins 下的插件（下载并应用后会自动出现在此处）。',
+                    'No local plugins found under ~/.gemini/config/plugins.',
+                  ),
+                  style: theme.textTheme.bodySmall,
+                ),
+              )
+            else
+              Container(
+                constraints: const BoxConstraints(maxHeight: 190),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerLowest,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: scheme.outlineVariant.withValues(alpha: 0.6),
+                  ),
+                ),
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: pluginSync.plugins.length,
+                  separatorBuilder: (_, _) => Divider(
+                    height: 1,
+                    color: scheme.outlineVariant.withValues(alpha: 0.4),
+                  ),
+                  itemBuilder: (_, index) {
+                    final plugin = pluginSync.plugins[index];
+                    final checked = pluginSync.isSelected(plugin);
+                    return CheckboxListTile(
+                      dense: true,
+                      visualDensity: VisualDensity.compact,
+                      value: checked,
+                      onChanged: busy
+                          ? null
+                          : (val) => pluginSync.setPluginSelected(
+                                plugin.dirName,
+                                val ?? false,
+                              ),
+                      title: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              plugin.title,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          _KindBadge(
+                            isMarketplace: plugin.isExternalOrMarketplace,
+                            hasPackageJson: plugin.hasPackageJson,
+                          ),
+                        ],
+                      ),
+                      subtitle: Text(
+                        plugin.dirName +
+                            (plugin.version.isNotEmpty ? ' · v${plugin.version}' : ''),
+                        style: theme.textTheme.labelSmall,
+                      ),
+                    );
+                  },
+                ),
+              ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  style: cloudStyle,
+                  onPressed: !supported || !webDavReady || busy
+                      ? null
+                      : () async {
+                          final ok = await confirmRemoteDownload(
+                            context,
+                            title: tr(
+                              '确认下载 Antigravity 插件？',
+                              'Download Antigravity plugins?',
+                            ),
+                            body: tr(
+                              '这会从 WebDAV 下载远端自研插件压缩包并覆盖本地缓存目录（尚未应用到 Antigravity 正式插件目录）。',
+                              'This downloads the remote Antigravity plugins archive and replaces the local cache without touching installed plugins yet.',
+                            ),
+                            packages: [
+                              RemotePackageDateQuery(
+                                label: tr('Antigravity 插件', 'Antigravity Plugins'),
+                                load: pluginSync.peekRemoteUploadedAt,
+                              ),
+                            ],
+                          );
+                          if (!ok || !context.mounted) return;
+                          await _run(context, () => pluginSync.pullFromWebDav());
+                        },
+                  icon: const Icon(Icons.cloud_download_outlined, size: 15),
+                  label: Text(tr('下载', 'Download')),
+                ),
+                OutlinedButton.icon(
+                  style: cloudStyle,
+                  onPressed: !supported || !webDavReady || busy
+                      ? null
+                      : () async {
+                          final ok = await confirmLiveCatalogMerge(
+                            context,
+                            title: tr(
+                              '确认合并 Antigravity 插件？',
+                              'Merge Antigravity plugins?',
+                            ),
+                            body: tr(
+                              '这会保留本地已勾选的自研插件，并与远端插件包合并写入本地缓存（尚未覆盖正式目录）。',
+                              'This merges remote plugins with your locally selected custom plugins into the local cache.',
+                            ),
+                          );
+                          if (!ok || !context.mounted) return;
+                          await _run(context, () => pluginSync.mergeFromWebDav());
+                        },
+                  icon: const Icon(Icons.merge_outlined, size: 15),
+                  label: Text(tr('合并', 'Merge')),
+                ),
+                OutlinedButton.icon(
+                  style: cloudStyle,
+                  onPressed: !supported || !webDavReady || busy || selectedCount == 0
+                      ? null
+                      : () async {
+                          final ok = await confirmRemoteOverwrite(
+                            context,
+                            scope: tr(
+                              'Antigravity 自研插件（$selectedCount 个）',
+                              'Antigravity plugins ($selectedCount)',
+                            ),
+                            loadWarningBanner: () async {
+                              final remoteMod =
+                                  await pluginSync.peekRemoteUploadedAt();
+                              final localMod = pluginSync.uploadedAt;
+                              if (remoteMod != null &&
+                                  (localMod == null ||
+                                      remoteMod.isAfter(localMod))) {
+                                return tr(
+                                  '远端插件包似乎比本机记录更新（${formatPackageTime(remoteMod)}），建议先「合并」再上传。',
+                                  'Remote archive appears newer (${formatPackageTime(remoteMod)}). Consider merging first.',
+                                );
+                              }
+                              return null;
+                            },
+                          );
+                          if (!ok || !context.mounted) return;
+                          await _run(context, () => pluginSync.pushToWebDav());
+                        },
+                  icon: const Icon(Icons.cloud_upload_outlined, size: 15),
+                  label: Text(tr('上传', 'Upload')),
+                ),
+                FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(0, 30),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  ),
+                  onPressed: !supported || busy || cachedCount == 0
+                      ? null
+                      : () => _run(context, () => pluginSync.applyFromCache()),
+                  icon: const Icon(Icons.install_desktop_outlined, size: 15),
+                  label: Text(tr('应用到 Antigravity', 'Apply to Antigravity')),
+                ),
+              ],
+            ),
+            OpStatusBar(
+              progress: thisBusy ? pluginSync.progress : null,
+              errorMessage: thisBusy ? null : pluginSync.lastError,
+            ),
+            const SizedBox(height: 6),
+            DirectoryPathRow(
+              label: tr('插件目录', 'Plugins dir'),
+              displayPath: McpPaths.antigravityPluginsPath,
+              directoryPath: McpPaths.antigravityPluginsPath,
+              enabled: supported,
+            ),
+            DirectoryPathRow(
+              label: tr('插件缓存', 'Plugin cache'),
+              displayPath: McpPaths.antigravityPluginsCachePath,
+              directoryPath: McpPaths.antigravityPluginsCachePath,
+              enabled: supported,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _KindBadge extends StatelessWidget {
+  const _KindBadge({
+    required this.isMarketplace,
+    required this.hasPackageJson,
+  });
+
+  final bool isMarketplace;
+  final bool hasPackageJson;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+          decoration: BoxDecoration(
+            color: isMarketplace
+                ? scheme.surfaceContainerHighest
+                : scheme.primaryContainer,
+            borderRadius: BorderRadius.circular(4),
+          ),
+          child: Text(
+            isMarketplace ? tr('市场/外部', 'External') : tr('自研', 'Custom'),
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w600,
+              color: isMarketplace
+                  ? scheme.onSurfaceVariant
+                  : scheme.onPrimaryContainer,
+            ),
+          ),
+        ),
+        if (hasPackageJson) ...[
+          const SizedBox(width: 4),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+            decoration: BoxDecoration(
+              color: scheme.secondaryContainer.withValues(alpha: 0.7),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Text(
+              'npm',
+              style: TextStyle(
+                fontSize: 10,
+                color: scheme.onSecondaryContainer,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}

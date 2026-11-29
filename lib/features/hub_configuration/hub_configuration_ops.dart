@@ -1,12 +1,14 @@
 import '../../common/app_locale.dart';
 import '../../common/package_time.dart';
 import '../../webdav/webdav_sync_service.dart';
+import '../antigravity_plugins/antigravity_plugins.dart';
 import '../skill_sync/skill_sync_service.dart';
 import 'hub_configuration_result.dart';
 
 Future<HubConfigurationResult> downloadHubConfigurationPacks({
   required WebDavSyncService webDav,
   required SkillSyncService skillSync,
+  AntigravityPluginSyncService? antigravityPlugins,
 }) {
   return runHubConfigurationPacks(
     catalog: () async {
@@ -22,13 +24,26 @@ Future<HubConfigurationResult> downloadHubConfigurationPacks({
         error: webDav.lastError,
       );
     },
-    folders: skillSync.syncAllResourcesFromWebDav,
+    folders: () async {
+      final res = await skillSync.syncAllResourcesFromWebDav();
+      if (antigravityPlugins == null) return res;
+      final pluginRes = await antigravityPlugins.pullFromWebDav(
+        allowMissingRemote: true,
+      );
+      return SkillSyncResult(
+        ok: res.ok && pluginRes.ok,
+        pulledFiles: res.pulledFiles + pluginRes.pulledFiles,
+        packageCount: res.packageCount + pluginRes.packageCount,
+        message: '${res.message}；${pluginRes.message}',
+      );
+    },
   );
 }
 
 Future<HubConfigurationResult> mergeHubConfigurationPacks({
   required WebDavSyncService webDav,
   required SkillSyncService skillSync,
+  AntigravityPluginSyncService? antigravityPlugins,
 }) {
   return runHubConfigurationPacks(
     catalog: () async {
@@ -39,13 +54,26 @@ Future<HubConfigurationResult> mergeHubConfigurationPacks({
         error: webDav.lastError,
       );
     },
-    folders: skillSync.mergeAllResourcesFromWebDav,
+    folders: () async {
+      final res = await skillSync.mergeAllResourcesFromWebDav();
+      if (antigravityPlugins == null) return res;
+      final pluginRes = await antigravityPlugins.mergeFromWebDav(
+        allowMissingRemote: true,
+      );
+      return SkillSyncResult(
+        ok: res.ok && pluginRes.ok,
+        pulledFiles: res.pulledFiles + pluginRes.pulledFiles,
+        packageCount: res.packageCount + pluginRes.packageCount,
+        message: '${res.message}；${pluginRes.message}',
+      );
+    },
   );
 }
 
 Future<HubConfigurationResult> uploadHubConfigurationPacks({
   required WebDavSyncService webDav,
   required SkillSyncService skillSync,
+  AntigravityPluginSyncService? antigravityPlugins,
 }) {
   return runHubConfigurationPacks(
     catalog: () async {
@@ -56,6 +84,19 @@ Future<HubConfigurationResult> uploadHubConfigurationPacks({
         error: webDav.lastError,
       );
     },
-    folders: skillSync.pushAllResourcesToWebDav,
+    folders: () async {
+      final res = await skillSync.pushAllResourcesToWebDav();
+      if (antigravityPlugins == null ||
+          antigravityPlugins.selectedDirNames.isEmpty) {
+        return res;
+      }
+      final pluginRes = await antigravityPlugins.pushToWebDav();
+      return SkillSyncResult(
+        ok: res.ok && pluginRes.ok,
+        pushedFiles: res.pushedFiles + pluginRes.pushedFiles,
+        packageCount: res.packageCount + pluginRes.packageCount,
+        message: '${res.message}；${pluginRes.message}',
+      );
+    },
   );
 }
