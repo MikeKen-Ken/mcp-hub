@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../common/app_locale.dart';
 import '../../webdav/webdav_sync_service.dart';
+import '../antigravity_plugins/antigravity_plugins.dart';
 import '../operation_logs/operation_log_entry.dart';
 import '../operation_logs/operation_log_recorder.dart';
 import '../skill_sync/skill_sync_service.dart';
@@ -15,6 +16,7 @@ class HubConfigurationSession extends ChangeNotifier {
   HubConfigurationSession({
     required this._webDav,
     required this._skillSync,
+    this._antigravityPlugins,
     required this._ensureReady,
     required this._currentMessage,
     required this._setMessage,
@@ -23,6 +25,7 @@ class HubConfigurationSession extends ChangeNotifier {
 
   final WebDavSyncService _webDav;
   final SkillSyncService _skillSync;
+  final AntigravityPluginSyncService? _antigravityPlugins;
   final bool Function() _ensureReady;
   final String? Function() _currentMessage;
   final void Function(String message) _setMessage;
@@ -33,24 +36,33 @@ class HubConfigurationSession extends ChangeNotifier {
   Future<HubConfigurationResult> download() {
     return _run(
       actionName: tr('下载 Hub 配置', 'Download Hub configuration'),
-      action: () =>
-          downloadHubConfigurationPacks(webDav: _webDav, skillSync: _skillSync),
+      action: () => downloadHubConfigurationPacks(
+        webDav: _webDav,
+        skillSync: _skillSync,
+        antigravityPlugins: _antigravityPlugins,
+      ),
     );
   }
 
   Future<HubConfigurationResult> merge() {
     return _run(
       actionName: tr('合并 Hub 配置', 'Merge Hub configuration'),
-      action: () =>
-          mergeHubConfigurationPacks(webDav: _webDav, skillSync: _skillSync),
+      action: () => mergeHubConfigurationPacks(
+        webDav: _webDav,
+        skillSync: _skillSync,
+        antigravityPlugins: _antigravityPlugins,
+      ),
     );
   }
 
   Future<HubConfigurationResult> upload() {
     return _run(
       actionName: tr('上传 Hub 配置', 'Upload Hub configuration'),
-      action: () =>
-          uploadHubConfigurationPacks(webDav: _webDav, skillSync: _skillSync),
+      action: () => uploadHubConfigurationPacks(
+        webDav: _webDav,
+        skillSync: _skillSync,
+        antigravityPlugins: _antigravityPlugins,
+      ),
     );
   }
 

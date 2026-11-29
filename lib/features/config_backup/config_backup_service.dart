@@ -8,6 +8,8 @@ import 'package:path/path.dart' as p;
 
 import '../../app_brand.dart';
 import '../../common/app_locale.dart';
+import '../../features/antigravity_plugins/antigravity_plugin_entry.dart';
+import '../../features/antigravity_plugins/antigravity_plugin_pack_filter.dart';
 import '../../features/skill_sync/agent_resource_kind.dart';
 import '../../features/skill_sync/cursor_hooks_bundle.dart';
 import '../../features/skill_sync/skill_folder_copy.dart';
@@ -61,6 +63,7 @@ class ConfigBackupService {
     SkillFolderCopy? folderCopy,
     Iterable<ConfigBackupResourceSource> Function()? resourceSourcesProvider,
     String? Function()? codexAgentsMdPathProvider,
+    String? Function()? antigravityPluginsPathProvider,
     CursorHooksBundle? hooksBundle,
     CursorHooksLayout? Function()? cursorHooksLayoutProvider,
   }) : _folderCopy = folderCopy ?? const SkillFolderCopy(),
@@ -68,6 +71,9 @@ class ConfigBackupService {
            resourceSourcesProvider ?? _defaultResourceSources,
        _codexAgentsMdPathProvider =
            codexAgentsMdPathProvider ?? (() => McpPaths.codexAgentsMdPath),
+       _antigravityPluginsPathProvider =
+           antigravityPluginsPathProvider ??
+           (() => McpPaths.antigravityPluginsPath),
        _hooksBundle = hooksBundle ?? const CursorHooksBundle(),
        _cursorHooksLayoutProvider =
            cursorHooksLayoutProvider ?? CursorHooksLayout.cursorUser;
@@ -76,6 +82,7 @@ class ConfigBackupService {
   final Iterable<ConfigBackupResourceSource> Function()
   _resourceSourcesProvider;
   final String? Function() _codexAgentsMdPathProvider;
+  final String? Function() _antigravityPluginsPathProvider;
   final CursorHooksBundle _hooksBundle;
   final CursorHooksLayout? Function() _cursorHooksLayoutProvider;
 
@@ -153,6 +160,10 @@ class ConfigBackupService {
           fileCount += 1;
         }
       }
+
+      fileCount += await _exportAntigravityPlugins(
+        p.join(staging.path, ConfigBackupPaths.antigravityPluginsZipDir),
+      );
 
       final manifest = ConfigBackupManifest(
         formatVersion: ConfigBackupManifest.currentFormatVersion,
@@ -253,6 +264,7 @@ class ConfigBackupService {
     }
 
     await _hashCursorHooks(addText, converter.add);
+    await _hashAntigravityPlugins(addText, converter.add);
 
     final agentsMd = _codexAgentsMdPathProvider();
     if (agentsMd != null) {
@@ -424,6 +436,8 @@ class ConfigBackupService {
         restoredFiles += 1;
       }
 
+      restoredFiles += await _importAntigravityPlugins(root);
+
       final serverCount = servers?.length ?? 0;
       return ConfigBackupImportPayload(
         servers: servers,
@@ -533,6 +547,71 @@ class ConfigBackupService {
       addText('$zipPrefix/${CursorHooksBundle.scriptsDirName}/$relativePath');
       await for (final bytes in file.openRead()) {
         addBytes(bytes);
+      }
+    }
+  }
+
+  Future<int> _exportAntigravityPlugins(String zipAbs) async {
+    final pluginsRoot = _antigravityPluginsPathProvider();
+    if (pluginsRoot == null) return 0;
+    final discovered = await AntigravityPluginInfo.scanDirectory(pluginsRoot);
+    var files = 0;
+    for (final plugin in discovered) {
+      if (plugin.isExternalOrMarketplace) continue;
+      files += await AntigravityPluginPackFilter.copyFilteredDirectory(
+        sourceDir: plugin.path,
+        targetDir: p.join(zipAbs, plugin.dirName),
+      );
+    }
+    return files;
+  }
+
+  Future<int> _importAntigravityPlugins(Directory root) async {
+    final zipAbs = p.join(root.path, ConfigBackupPaths.antigravityPluginsZipDir);
+    final pluginsRoot = _antigravityPluginsPathProvider();
+    if (pluginsRoot == null || !await Directory(zipAbs).exists()) return 0;
+    final restoredList = await AntigravityPluginInfo.scanDirectory(zipAbs);
+    var files = 0;
+    for (final plugin in restoredList) {
+      files += await AntigravityPluginPackFilter.copyFilteredDirectory(
+        sourceDir: plugin.path,
+        targetDir: p.join(pluginsRoot, plugin.dirName),
+      );
+    }
+    return files;
+  }
+
+  Future<void> _hashAntigravityPlugins(
+    void Function(String value) addText,
+    void Function(List<int> bytes) addBytes,
+  ) async {
+    final pluginsRoot = _antigravityPluginsPathProvider();
+    if (pluginsRoot == null) return;
+    final discovered = await AntigravityPluginInfo.scanDirectory(pluginsRoot);
+    for (final plugin in discovered) {
+      if (plugin.isExternalOrMarketplace) continue;
+      final pluginDir = Directory(plugin.path);
+      final files = <File>[];
+      await for (final entity in pluginDir.list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is! File) continue;
+        final rel = p.posix.joinAll(
+          p.split(p.relative(entity.path, from: pluginDir.path)),
+        );
+        if (AntigravityPluginPackFilter.shouldSkipRelativePath(rel)) continue;
+        files.add(entity);
+      }
+      files.sort((a, b) => a.path.compareTo(b.path));
+      for (final file in files) {
+        final rel = p.posix.joinAll(
+          p.split(p.relative(file.path, from: pluginDir.path)),
+        );
+        addText('${ConfigBackupPaths.antigravityPluginsZipDir}/${plugin.dirName}/$rel');
+        await for (final bytes in file.openRead()) {
+          addBytes(bytes);
+        }
       }
     }
   }

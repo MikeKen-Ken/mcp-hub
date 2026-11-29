@@ -6,8 +6,13 @@ import 'catalog_sync_document.dart';
 
 /// Last successfully synced catalog baseline for three-way merge.
 class CatalogSyncBaseStore {
+  CatalogSyncBaseStore({String? Function()? pathProvider})
+    : _pathProvider = pathProvider ?? (() => McpPaths.syncBasePath);
+
+  final String? Function() _pathProvider;
+
   Future<CatalogSyncDocument> load() async {
-    final path = McpPaths.syncBasePath;
+    final path = _pathProvider();
     if (path == null) return CatalogSyncDocument.empty;
     final file = File(path);
     if (!await file.exists()) return CatalogSyncDocument.empty;
@@ -21,7 +26,7 @@ class CatalogSyncBaseStore {
   }
 
   Future<void> save(CatalogSyncDocument doc) async {
-    final path = McpPaths.syncBasePath;
+    final path = _pathProvider();
     if (path == null) return;
     final file = File(path);
     await file.parent.create(recursive: true);

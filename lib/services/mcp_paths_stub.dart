@@ -47,6 +47,8 @@ abstract final class McpPaths {
   static String? get antigravityMcpConfigPath => null;
   static String? get antigravitySkillsPath => null;
   static String? get antigravityGeminiMdPath => null;
+  static String? get antigravityPluginsPath => null;
+  static String? get antigravityPluginsCachePath => null;
   static String? get doubaoWorkspacePath => null;
   static String? get doubaoSkillsPath => null;
   static bool get isDesktopSupported => false;

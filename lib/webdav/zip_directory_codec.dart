@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
 
+import '../common/writable_temp.dart';
 import 'zip_package_meta.dart';
 
 /// 目录 ↔ zip（条目路径相对根目录，不含外层文件夹名）。
@@ -14,6 +15,7 @@ class ZipDirectoryCodec {
     required String sourceDir,
     required String zipPath,
     bool skipDotEntries = true,
+    bool Function(String relativePosixPath)? shouldSkip,
     Map<String, List<int>> extraEntries = const {},
   }) async {
     final archive = Archive();
@@ -29,6 +31,7 @@ class ZipDirectoryCodec {
         );
         if (skipDotEntries && _hasDotSegment(rel)) continue;
         if (ZipPackageMeta.isReservedEntry(rel)) continue;
+        if (shouldSkip != null && shouldSkip(rel)) continue;
         final data = await entity.readAsBytes();
         archive.addFile(ArchiveFile(rel, data.length, data));
       }
@@ -72,6 +75,9 @@ class ZipDirectoryCodec {
   }
 
   /// 用已经在内存里的固定名 zip 字节解压，避免再打开临时文件。
+  ///
+  /// 先完整解码并落盘到临时暂存目录，确认无异常后再替换目标目录，
+  /// 避免损坏压缩包导致原有目录被提前清空。
   Future<int> extractBytes({
     required List<int> zipBytes,
     required String targetDir,
@@ -81,13 +87,52 @@ class ZipDirectoryCodec {
     if (zipBytes.isEmpty) {
       throw StateError('Archive is empty and cannot be extracted');
     }
-    final target = Directory(targetDir);
-    if (wipeTarget && await target.exists()) {
-      await target.delete(recursive: true);
-    }
-    await target.create(recursive: true);
-
     final archive = ZipDecoder().decodeBytes(zipBytes);
+    final hasAnyFile = archive.files.any((entry) => entry.isFile);
+    if (!hasAnyFile) {
+      throw StateError('Invalid or empty zip archive (no file entries found)');
+    }
+    if (wipeTarget) {
+      final staging = await WritableTemp.createDir('mcp_hub_extract');
+      try {
+        final files = await _writeArchiveEntries(
+          archive: archive,
+          destinationDir: staging.path,
+          skipDotEntries: skipDotEntries,
+        );
+        final target = Directory(targetDir);
+        await target.parent.create(recursive: true);
+        if (await target.exists()) {
+          await target.delete(recursive: true);
+        }
+        try {
+          await staging.rename(target.path);
+        } on FileSystemException {
+          await _copyDirectoryTree(staging.path, target.path);
+        }
+        return files;
+      } finally {
+        try {
+          if (await staging.exists()) {
+            await staging.delete(recursive: true);
+          }
+        } catch (_) {}
+      }
+    }
+
+    await Directory(targetDir).create(recursive: true);
+    return _writeArchiveEntries(
+      archive: archive,
+      destinationDir: targetDir,
+      skipDotEntries: skipDotEntries,
+    );
+  }
+
+  Future<int> _writeArchiveEntries({
+    required Archive archive,
+    required String destinationDir,
+    required bool skipDotEntries,
+  }) async {
     var files = 0;
     for (final entry in archive.files) {
       if (!entry.isFile) continue;
@@ -95,12 +140,26 @@ class ZipDirectoryCodec {
       if (rel.contains('..')) continue;
       if (ZipPackageMeta.isReservedEntry(rel)) continue;
       if (skipDotEntries && _hasDotSegment(rel)) continue;
-      final dest = File(p.joinAll([target.path, ...rel.split('/')]));
+      final dest = File(p.joinAll([destinationDir, ...rel.split('/')]));
       await dest.parent.create(recursive: true);
       await dest.writeAsBytes(entry.content as List<int>, flush: true);
       files += 1;
     }
     return files;
+  }
+
+  Future<void> _copyDirectoryTree(String srcDir, String dstDir) async {
+    final src = Directory(srcDir);
+    await Directory(dstDir).create(recursive: true);
+    await for (final entity in src.list(followLinks: false)) {
+      final name = p.basename(entity.path);
+      final destPath = p.join(dstDir, name);
+      if (entity is Directory) {
+        await _copyDirectoryTree(entity.path, destPath);
+      } else if (entity is File) {
+        await entity.copy(destPath);
+      }
+    }
   }
 
   bool _hasDotSegment(String relativePosixOrOs) {

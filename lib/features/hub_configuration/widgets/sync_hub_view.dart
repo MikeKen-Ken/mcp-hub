@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
 import '../../../controllers/hub_controller.dart';
+import '../../../features/antigravity_plugins/antigravity_plugins.dart';
 import '../../../features/operation_logs/operation_logs.dart';
 import '../../../features/skill_sync/skill_sync.dart';
 import '../../../services/mcp_paths.dart';
@@ -161,6 +162,10 @@ class SyncHubView extends StatelessWidget {
                 );
               },
             ),
+            const SizedBox(height: 20),
+            SectionHeader(tr('Antigravity 专属插件（跨电脑同步）', 'Antigravity Plugins (Cross-PC Sync)')),
+            const SizedBox(height: 10),
+            const AntigravityPluginsSyncCard(),
             const SizedBox(height: 20),
             SectionHeader(tr('最近动态', 'Recent Activity')),
             const SizedBox(height: 10),

@@ -8,6 +8,7 @@ import '../common/agent_platforms.dart';
 import '../common/app_locale.dart';
 import '../common/package_time.dart';
 import '../app_brand.dart';
+import '../features/antigravity_plugins/antigravity_plugins.dart';
 import '../features/config_backup/config_backup.dart';
 import '../features/hub_configuration/hub_configuration.dart';
 import '../features/operation_logs/operation_logs.dart';
@@ -92,9 +93,16 @@ class HubController extends ChangeNotifier {
       attemptStore: syncAttempts,
     );
     skillSync.addListener(_onSkillSyncChanged);
+    antigravityPlugins = AntigravityPluginSyncService(
+      loadConfig: () async => webDavConfig,
+      versionStore: _packageVersions,
+      attemptStore: syncAttempts,
+    );
+    antigravityPlugins.addListener(_onAntigravityPluginsChanged);
     hubConfiguration = HubConfigurationSession(
       webDav: webDavSync,
       skillSync: skillSync,
+      antigravityPlugins: antigravityPlugins,
       ensureReady: _ensureWebDavReadyForManualSync,
       currentMessage: () => _lastMessage,
       setMessage: (message) => _lastMessage = message,
@@ -134,6 +142,7 @@ class HubController extends ChangeNotifier {
   late final LastSyncAttemptStore syncAttempts;
   late final WebDavSyncService webDavSync;
   late final SkillSyncService skillSync;
+  late final AntigravityPluginSyncService antigravityPlugins;
   late final HubConfigurationSession hubConfiguration;
   late final ConfigBackupService configBackup;
   late final AutoConfigBackupService autoConfigBackup;
@@ -211,6 +220,8 @@ class HubController extends ChangeNotifier {
 
   void _onHubConfigurationChanged() => notifyListeners();
 
+  void _onAntigravityPluginsChanged() => notifyListeners();
+
   void _onSkillSyncChanged() {
     final status = skillSync.status;
     final finished =
@@ -237,6 +248,10 @@ class HubController extends ChangeNotifier {
       _packageVersions.get(PackageVersionStore.catalogKey),
     );
     skillSync.hydratePackageUploadedAt(_packageVersions.snapshot());
+    antigravityPlugins.hydrateUploadedAt(
+      _packageVersions.get(PackageVersionStore.antigravityPluginsKey),
+    );
+    await antigravityPlugins.initialize();
     await webDavSync.seedCatalogUploadedAtIfMissing();
     await _ensureBuiltInHubMcp();
     await _repairInvalidWorkingDirectories();
@@ -401,6 +416,7 @@ class HubController extends ChangeNotifier {
     try {
       cursorItemCounts = _cursorItemCounter.loadSync();
     } catch (_) {}
+    await antigravityPlugins.refreshLocalPlugins();
     if (notify) notifyListeners();
   }
 
@@ -950,7 +966,8 @@ class HubController extends ChangeNotifier {
   bool get isSyncBusy =>
       hubConfiguration.busy ||
       isWebDavSyncing ||
-      skillSync.status == SkillSyncStatus.syncing;
+      skillSync.status == SkillSyncStatus.syncing ||
+      antigravityPlugins.status == SkillSyncStatus.syncing;
 
   Future<DateTime?> peekRemoteCatalogUploadedAt() {
     return webDavSync.peekCatalogUploadedAt();
@@ -1365,11 +1382,13 @@ class HubController extends ChangeNotifier {
     hubMcpHost.removeListener(_onHostChanged);
     webDavSync.removeListener(_onWebDavChanged);
     skillSync.removeListener(_onSkillSyncChanged);
+    antigravityPlugins.removeListener(_onAntigravityPluginsChanged);
     hubConfiguration.removeListener(_onHubConfigurationChanged);
     autoConfigBackup.removeListener(_onAutoConfigBackupChanged);
     hubMcpHost.dispose();
     webDavSync.dispose();
     skillSync.dispose();
+    antigravityPlugins.dispose();
     hubConfiguration.dispose();
     autoConfigBackup.dispose();
     _processManager.stopAll();

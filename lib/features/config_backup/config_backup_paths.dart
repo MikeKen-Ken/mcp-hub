@@ -17,6 +17,9 @@ abstract final class ConfigBackupPaths {
   /// zip 内：Codex `AGENTS.md`（Rule 一键转换产物）。
   static const codexAgentsMdZipPath = '$resourcesRoot/codex/AGENTS.md';
 
+  /// zip 内：Antigravity 自研插件目录。
+  static const antigravityPluginsZipDir = '$resourcesRoot/antigravity/plugins';
+
   static String? localDeployPath(
     AgentResourceKind resource,
     SkillTarget target,

@@ -9,6 +9,7 @@ class PackageVersionStore {
 
   static const _key = 'mcp_hub_package_versions';
   static const catalogKey = 'catalog';
+  static const antigravityPluginsKey = 'antigravity_plugins';
 
   final Future<SharedPreferences> Function() _prefsLoader;
   final Map<String, DateTime> _times = {};

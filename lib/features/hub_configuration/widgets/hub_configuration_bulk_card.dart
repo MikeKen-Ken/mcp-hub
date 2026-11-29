@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
+import '../../../common/package_time.dart';
 import '../../../controllers/hub_controller.dart';
 import '../../../features/skill_sync/skill_sync.dart';
 import '../../../services/mcp_paths.dart';
@@ -54,6 +55,10 @@ class HubConfigurationBulkCard extends StatelessWidget {
                             load: () =>
                                 hub.peekRemoteResourceUploadedAt(resource),
                           ),
+                        RemotePackageDateQuery(
+                          label: tr('Antigravity 插件', 'Antigravity Plugins'),
+                          load: hub.antigravityPlugins.peekRemoteUploadedAt,
+                        ),
                       ],
                     );
                     if (!confirmed || !context.mounted) return;
@@ -91,6 +96,20 @@ class HubConfigurationBulkCard extends StatelessWidget {
                         'Hub 配置（MCP 清单与文件夹资源）',
                         'Hub configuration (Catalog and Folder resources)',
                       ),
+                      loadWarningBanner: () async {
+                        final remoteCatAt =
+                            await hub.peekRemoteCatalogUploadedAt();
+                        final localCatAt = hub.webDavSync.catalogUploadedAt;
+                        if (remoteCatAt != null &&
+                            (localCatAt == null ||
+                                remoteCatAt.isAfter(localCatAt))) {
+                          return tr(
+                            '远端 MCP 清单似乎比本机更新（${formatPackageTime(remoteCatAt)}），建议先点「合并 Hub 配置」再上传。',
+                            'Remote Catalog appears newer (${formatPackageTime(remoteCatAt)}). Consider running “Merge Hub configuration” before uploading.',
+                          );
+                        }
+                        return null;
+                      },
                     );
                     if (!confirmed || !context.mounted) return;
                     await _run(context, () async {
