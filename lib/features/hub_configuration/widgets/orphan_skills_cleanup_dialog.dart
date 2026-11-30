@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
 import '../../../common/agent_platforms.dart';
 import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
+import '../../../controllers/hub_controller.dart';
+import '../../../controllers/hub_maintenance_actions.dart';
 import '../../../widgets/hub_notice/hub_notice.dart';
 import '../../skill_sync/orphan_skills_cleaner.dart';
 
@@ -16,31 +19,18 @@ Future<void> showOrphanSkillsCleanupDialog(BuildContext context) async {
   if (!result.ok) {
     showHubNotice(
       context,
-      message: tr(
-        '部分清理失败（已清理 ${result.deletedSkillCount} 个 Skill）：${result.errors.join('；')}',
-        'Partially failed (cleaned ${result.deletedSkillCount} Skills): ${result.errors.join('; ')}',
-      ),
+      message: HubMaintenanceActions.formatOrphanCleanupMessage(result),
       ok: false,
     );
     return;
   }
 
-  final parts = <String>[];
-  if (result.deletedSkillCount > 0) {
-    parts.add(
-      tr(
-        '已清理 ${result.deletedSkillCount} 个多余 Skill（共 ${result.deletedDirectoryCount} 个目录）',
-        'Cleaned ${result.deletedSkillCount} extra Skills (${result.deletedDirectoryCount} directories)',
-      ),
+  if (result.deletedSkillCount > 0 || result.deletedObsoleteCodexCache) {
+    showHubNotice(
+      context,
+      message: HubMaintenanceActions.formatOrphanCleanupMessage(result),
+      ok: true,
     );
-  }
-  if (result.deletedObsoleteCodexCache) {
-    parts.add(
-      tr('已清理旧版废弃 Codex 缓存', 'Removed obsolete Codex cache directory'),
-    );
-  }
-  if (parts.isNotEmpty) {
-    showHubNotice(context, message: parts.join('；'), ok: true);
   }
 }
 
@@ -91,11 +81,21 @@ class _OrphanSkillsCleanupDialogState
     if (selectedEntries.isEmpty && !_deleteObsoleteCache) return;
 
     setState(() => _deleting = true);
-    final result = await _cleaner.deleteSelected(
-      selectedEntries: selectedEntries,
-      deleteObsoleteCodexCachePath:
-          _deleteObsoleteCache ? scan.obsoleteCodexCachePath : null,
-    );
+    HubController? hub;
+    try {
+      hub = context.read<HubController>();
+    } catch (_) {}
+    final cachePath = _deleteObsoleteCache ? scan.obsoleteCodexCachePath : null;
+    final result = hub != null
+        ? await hub.cleanOrphanSkills(
+            selectedEntries: selectedEntries,
+            deleteObsoleteCodexCachePath: cachePath,
+            cleaner: _cleaner,
+          )
+        : await _cleaner.deleteSelected(
+            selectedEntries: selectedEntries,
+            deleteObsoleteCodexCachePath: cachePath,
+          );
     if (!mounted) return;
     Navigator.of(context).pop(result);
   }

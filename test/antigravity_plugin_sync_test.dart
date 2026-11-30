@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/features/antigravity_plugins/antigravity_plugins.dart';
+import 'package:mcp_hub/features/sync_status/sync_status.dart';
 import 'package:mcp_hub/webdav/webdav_config.dart';
 import 'package:mcp_hub/webdav/webdav_zip_paths.dart';
 import 'package:mcp_hub/webdav/webdav_zip_transfer.dart';
@@ -430,6 +431,35 @@ void main() {
       File(p.join(bLayout.pluginDataDir, 'gdocs', 'bin', 'gdocs.exe'))
           .readAsStringSync(),
       'exe-b',
+    );
+  });
+
+  test('手动下载/合并远端缺失插件包时记录失败 attempt，批量允许缺失时不记录', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_plugin_attempt_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+    final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+    final attempts = LastSyncAttemptStore();
+    final service = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+      zipTransfer: _InMemoryZipTransfer(),
+      attemptStore: attempts,
+    );
+    await service.initialize();
+
+    final allowMissing = await service.pullFromWebDav(allowMissingRemote: true);
+    expect(allowMissing.ok, isTrue);
+    expect(attempts.get(LastSyncAttemptKeys.antigravityPlugins), isNull);
+
+    final manualMissing = await service.pullFromWebDav();
+    expect(manualMissing.ok, isFalse);
+    expect(attempts.get(LastSyncAttemptKeys.antigravityPlugins)?.ok, isFalse);
+    expect(
+      attempts.toStatusJson().containsKey(LastSyncAttemptKeys.antigravityPlugins),
+      isTrue,
     );
   });
 }

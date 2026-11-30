@@ -105,6 +105,18 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                         versionLabel: supported && webDavReady
                             ? currentPackageVersionLabel(pluginSync.uploadedAt)
                             : null,
+                        syncing: thisBusy,
+                        unavailableLabel: !supported
+                            ? tr(
+                                '当前平台不支持插件同步',
+                                'Plugin sync is not supported on this platform',
+                              )
+                            : (webDavReady
+                                  ? null
+                                  : tr(
+                                      'WebDAV 尚未就绪，仍可应用本地缓存',
+                                      'WebDAV is not ready; local cache can still be applied',
+                                    )),
                       ),
                     ],
                   ),
@@ -132,16 +144,18 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                 ),
               )
             else
-              Container(
-                constraints: const BoxConstraints(maxHeight: 190),
-                decoration: BoxDecoration(
-                  color: scheme.surfaceContainerLowest,
+              Material(
+                color: scheme.surfaceContainerLowest,
+                clipBehavior: Clip.antiAlias,
+                shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
+                  side: BorderSide(
                     color: scheme.outlineVariant.withValues(alpha: 0.6),
                   ),
                 ),
-                child: ListView.separated(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 190),
+                  child: ListView.separated(
                   shrinkWrap: true,
                   itemCount: pluginSync.plugins.length,
                   separatorBuilder: (_, _) => Divider(
@@ -187,6 +201,7 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                     );
                   },
                 ),
+                ),
               ),
             const SizedBox(height: 10),
             Wrap(
@@ -216,7 +231,10 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                             ],
                           );
                           if (!ok || !context.mounted) return;
-                          await _run(context, () => pluginSync.pullFromWebDav());
+                          await _run(
+                            context,
+                            hub.pullAntigravityPluginsFromWebDav,
+                          );
                         },
                   icon: const Icon(Icons.cloud_download_outlined, size: 15),
                   label: Text(tr('下载', 'Download')),
@@ -238,7 +256,10 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                             ),
                           );
                           if (!ok || !context.mounted) return;
-                          await _run(context, () => pluginSync.mergeFromWebDav());
+                          await _run(
+                            context,
+                            hub.mergeAntigravityPluginsFromWebDav,
+                          );
                         },
                   icon: const Icon(Icons.merge_outlined, size: 15),
                   label: Text(tr('合并', 'Merge')),
@@ -270,7 +291,10 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                             },
                           );
                           if (!ok || !context.mounted) return;
-                          await _run(context, () => pluginSync.pushToWebDav());
+                          await _run(
+                            context,
+                            hub.pushAntigravityPluginsToWebDav,
+                          );
                         },
                   icon: const Icon(Icons.cloud_upload_outlined, size: 15),
                   label: Text(tr('上传', 'Upload')),
@@ -282,7 +306,10 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                   ),
                   onPressed: !supported || busy || !canApply
                       ? null
-                      : () => _run(context, () => pluginSync.applyFromCache()),
+                      : () => _run(
+                          context,
+                          hub.applyAntigravityPluginsFromCache,
+                        ),
                   icon: const Icon(Icons.install_desktop_outlined, size: 15),
                   label: Text(tr('应用到 Antigravity', 'Apply to Antigravity')),
                 ),

@@ -70,6 +70,12 @@ class HubConfigurationSession extends ChangeNotifier {
     required String actionName,
     required Future<HubConfigurationResult> Function() action,
   }) async {
+    final targetLabel = _antigravityPlugins != null
+        ? tr(
+            'Hub 配置（MCP 清单 + 文件夹资源 + Antigravity）',
+            'Hub configuration (Catalog + Folders + Antigravity)',
+          )
+        : tr('Hub 配置（MCP 清单 + 文件夹资源）', 'Hub configuration (Catalog + Folders)');
     if (!_ensureReady()) {
       final msg =
           _currentMessage() ?? tr('请先配置并启用 WebDAV', 'Enable and configure WebDAV first');
@@ -78,7 +84,7 @@ class HubConfigurationSession extends ChangeNotifier {
         _logRecorder?.record(
           category: OperationLogCategory.sync,
           action: actionName,
-          target: tr('Hub 配置（MCP 清单 + 文件夹资源）', 'Hub configuration (Catalog + Folders)'),
+          target: targetLabel,
           ok: false,
           message: msg,
         ) ??
@@ -96,11 +102,14 @@ class HubConfigurationSession extends ChangeNotifier {
       await _logRecorder?.record(
         category: OperationLogCategory.sync,
         action: actionName,
-        target: tr('Hub 配置（MCP 清单 + 文件夹资源）', 'Hub configuration (Catalog + Folders)'),
+        target: targetLabel,
         ok: result.ok,
         partial: result.partial,
         message: result.message,
         durationMs: sw.elapsedMilliseconds,
+        pulledFiles: result.pulledFiles,
+        pushedFiles: result.pushedFiles,
+        packageCount: result.packageCount,
       );
       return result;
     } catch (error) {
@@ -110,7 +119,7 @@ class HubConfigurationSession extends ChangeNotifier {
       await _logRecorder?.record(
         category: OperationLogCategory.sync,
         action: actionName,
-        target: tr('Hub 配置（MCP 清单 + 文件夹资源）', 'Hub configuration (Catalog + Folders)'),
+        target: targetLabel,
         ok: false,
         message: msg,
         durationMs: sw.elapsedMilliseconds,

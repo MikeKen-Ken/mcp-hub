@@ -7,11 +7,17 @@ class HubConfigurationResult {
     required this.ok,
     required this.message,
     this.partial = false,
+    this.pulledFiles = 0,
+    this.pushedFiles = 0,
+    this.packageCount = 0,
   });
 
   final bool ok;
   final String message;
   final bool partial;
+  final int pulledFiles;
+  final int pushedFiles;
+  final int packageCount;
 }
 
 ({bool ok, String message}) catalogPackOutcome({
@@ -39,6 +45,9 @@ HubConfigurationResult combineHubConfigurationPacks({
     ok: allOk,
     partial: !allOk && (catalogOk || folders.ok),
     message: '$catalogMessage\n${folders.message}',
+    pulledFiles: folders.pulledFiles,
+    pushedFiles: folders.pushedFiles,
+    packageCount: folders.packageCount,
   );
 }
 

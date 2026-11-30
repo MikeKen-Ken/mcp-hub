@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/common/app_locale.dart';
 import 'package:mcp_hub/controllers/hub_controller.dart';
+import 'package:mcp_hub/controllers/hub_maintenance_actions.dart';
+import 'package:mcp_hub/features/antigravity_plugins/antigravity_plugins.dart';
 import 'package:mcp_hub/features/operation_logs/operation_logs.dart';
 import 'package:mcp_hub/features/skill_sync/skill_sync.dart';
 import 'package:mcp_hub/webdav/webdav_config.dart';
@@ -123,21 +125,166 @@ void main() {
       final bulk = await hub.hubConfiguration.download();
       expect(bulk.ok, isFalse);
 
-      expect(hub.operationLogs.entries.length, 3);
+      // 4. 尝试 Antigravity 插件下载/合并/上传（未配置 WebDAV -> 失败记录）
+      final agyPull = await hub.pullAntigravityPluginsFromWebDav();
+      expect(agyPull.ok, isFalse);
+      final agyMerge = await hub.mergeAntigravityPluginsFromWebDav();
+      expect(agyMerge.ok, isFalse);
+      final agyPush = await hub.pushAntigravityPluginsToWebDav();
+      expect(agyPush.ok, isFalse);
+
+      // 5. 尝试手动同步 Catalog（未配置 WebDAV -> 失败记录）
+      await hub.pullWebDavNow();
+
+      expect(hub.operationLogs.entries.length, 7);
+      expect(hub.operationLogs.entries[0].action, '下载 MCP 清单（覆盖本机）');
+      expect(hub.operationLogs.entries[0].status, OperationLogStatus.failure);
+      expect(hub.operationLogs.entries[1].target, 'Antigravity');
+      expect(hub.operationLogs.entries[1].status, OperationLogStatus.failure);
+      expect(hub.operationLogs.entries[2].target, 'Antigravity');
+      expect(hub.operationLogs.entries[3].target, 'Antigravity');
       expect(
-        hub.operationLogs.entries[0].category,
+        hub.operationLogs.entries[4].category,
         OperationLogCategory.sync,
       );
-      expect(hub.operationLogs.entries[0].status, OperationLogStatus.failure);
       expect(
-        hub.operationLogs.entries[1].category,
+        hub.operationLogs.entries[5].category,
         OperationLogCategory.convert,
       );
-      expect(hub.operationLogs.entries[1].status, OperationLogStatus.failure);
+      expect(hub.operationLogs.entries[5].status, OperationLogStatus.failure);
       expect(
-        hub.operationLogs.entries[2].category,
+        hub.operationLogs.entries[6].category,
         OperationLogCategory.sync,
       );
+    });
+
+    test('HubMaintenanceActions 记录 Antigravity 应用与多余 Skill 清理日志', () async {
+      final temp = await Directory.systemTemp.createTemp('hub_maint_logs_');
+      addTearDown(() async {
+        if (await temp.exists()) await temp.delete(recursive: true);
+      });
+
+      final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+      final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+      final cachedPlugin = Directory(p.join(cacheDir.path, 'demo-plugin'))
+        ..createSync();
+      File(
+        p.join(cachedPlugin.path, 'plugin.json'),
+      ).writeAsStringSync('{"name":"demo-plugin"}');
+
+      final orphanDir = Directory(p.join(temp.path, 'agy_skills', 'old-skill'))
+        ..createSync(recursive: true);
+      File(p.join(orphanDir.path, 'SKILL.md')).writeAsStringSync('# old');
+
+      final logStore = OperationLogStore(persistToFile: false);
+      final recorder = OperationLogRecorder(logStore);
+      final agyService = AntigravityPluginSyncService(
+        loadConfig: () async => WebDavConfig.empty,
+        pluginsDirProvider: () => pluginsDir.path,
+        cacheDirProvider: () => cacheDir.path,
+      );
+      String? lastMessage;
+      final actions = HubMaintenanceActions(
+        antigravityPlugins: agyService,
+        logRecorder: recorder,
+        setMessage: (msg) => lastMessage = msg,
+        notify: () {},
+        refreshCounts: () async {},
+      );
+
+      final applyRes = await actions.applyAntigravityPlugins();
+      expect(applyRes.ok, isTrue, reason: applyRes.message);
+      expect(lastMessage, applyRes.message);
+
+      final cleanRes = await actions.cleanOrphanSkills(
+        selectedEntries: [
+          OrphanSkillEntry(
+            name: 'old-skill',
+            locations: [
+              OrphanSkillLocation(
+                target: SkillTarget.antigravity,
+                path: orphanDir.path,
+              ),
+            ],
+          ),
+        ],
+      );
+      expect(cleanRes.ok, isTrue);
+      expect(orphanDir.existsSync(), isFalse);
+
+      expect(logStore.entries.length, 2);
+      expect(logStore.entries[0].action, '清理多余 Skill');
+      expect(logStore.entries[0].target, 'Antigravity');
+      expect(logStore.entries[0].category, OperationLogCategory.apply);
+      expect(logStore.entries[0].status, OperationLogStatus.success);
+      expect(logStore.entries[0].deployedFiles, 1);
+      expect(logStore.entries[0].packageCount, 1);
+
+      expect(logStore.entries[1].action, '应用 Antigravity 插件与配置');
+      expect(logStore.entries[1].target, 'Antigravity');
+      expect(logStore.entries[1].category, OperationLogCategory.apply);
+      expect(logStore.entries[1].status, OperationLogStatus.success);
+      expect(logStore.entries[1].packageCount, 1);
+    });
+
+    testWidgets('AntigravityPluginsSyncCard 点击同步按钮会写入最近动态（operationLogs）', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final temp = Directory.systemTemp.createTempSync('agy_card_logs_');
+      addTearDown(() {
+        if (temp.existsSync()) temp.deleteSync(recursive: true);
+      });
+      final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+      final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+      final cachedPlugin = Directory(p.join(cacheDir.path, 'demo-plugin'))
+        ..createSync();
+      File(
+        p.join(cachedPlugin.path, 'plugin.json'),
+      ).writeAsStringSync('{"name":"demo-plugin"}');
+
+      final logStore = OperationLogStore(persistToFile: false);
+      final agyService = AntigravityPluginSyncService(
+        loadConfig: () async => WebDavConfig.empty,
+        pluginsDirProvider: () => pluginsDir.path,
+        cacheDirProvider: () => cacheDir.path,
+      );
+      await tester.runAsync(agyService.initialize);
+
+      final hub = HubController(
+        initiallyLoading: false,
+        operationLogStore: logStore,
+        antigravityPluginSync: agyService,
+      );
+      addTearDown(hub.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: hub,
+          child: const MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(child: AntigravityPluginsSyncCard()),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.ensureVisible(find.text('应用到 Antigravity'));
+      await tester.tap(find.text('应用到 Antigravity'));
+      for (var i = 0; i < 100 && hub.operationLogs.entries.isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+
+      expect(hub.operationLogs.entries, isNotEmpty);
+      expect(hub.operationLogs.entries.first.action, '应用 Antigravity 插件与配置');
+      expect(hub.operationLogs.entries.first.target, 'Antigravity');
+      expect(hub.operationLogs.entries.first.status, OperationLogStatus.success);
     });
 
     testWidgets('OperationLogsScreen 展示分类、状态筛选与详情展开', (tester) async {

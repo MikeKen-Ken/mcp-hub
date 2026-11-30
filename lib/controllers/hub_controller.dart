@@ -14,6 +14,7 @@ import '../features/hub_configuration/hub_configuration.dart';
 import '../features/operation_logs/operation_logs.dart';
 import '../features/skill_sync/skill_sync.dart';
 import '../features/sync_status/sync_status.dart';
+import 'hub_maintenance_actions.dart';
 import '../models/mcp_server_entry.dart';
 import '../models/mcp_transport.dart';
 import '../services/hub_mcp_constants.dart';
@@ -41,6 +42,7 @@ class HubController extends ChangeNotifier {
     McpProcessManager? processManager,
     WebDavConfigStore? webDavConfigStore,
     OperationLogStore? operationLogStore,
+    AntigravityPluginSyncService? antigravityPluginSync,
     bool initiallyLoading = true,
   }) : _catalogStore = catalogStore ?? McpCatalogStore(),
        _repoService = repoService ?? McpRepoService(),
@@ -93,11 +95,13 @@ class HubController extends ChangeNotifier {
       attemptStore: syncAttempts,
     );
     skillSync.addListener(_onSkillSyncChanged);
-    antigravityPlugins = AntigravityPluginSyncService(
-      loadConfig: () async => webDavConfig,
-      versionStore: _packageVersions,
-      attemptStore: syncAttempts,
-    );
+    antigravityPlugins =
+        antigravityPluginSync ??
+        AntigravityPluginSyncService(
+          loadConfig: () async => webDavConfig,
+          versionStore: _packageVersions,
+          attemptStore: syncAttempts,
+        );
     antigravityPlugins.addListener(_onAntigravityPluginsChanged);
     hubConfiguration = HubConfigurationSession(
       webDav: webDavSync,
@@ -109,6 +113,13 @@ class HubController extends ChangeNotifier {
       logRecorder: _logRecorder,
     );
     hubConfiguration.addListener(_onHubConfigurationChanged);
+    _maintenance = HubMaintenanceActions(
+      antigravityPlugins: antigravityPlugins,
+      logRecorder: _logRecorder,
+      setMessage: (message) => _lastMessage = message,
+      notify: notifyListeners,
+      refreshCounts: () => refreshCursorItemCounts(),
+    );
     configBackup = ConfigBackupService();
     autoConfigBackup = AutoConfigBackupService(
       backupService: configBackup,
@@ -144,6 +155,7 @@ class HubController extends ChangeNotifier {
   late final SkillSyncService skillSync;
   late final AntigravityPluginSyncService antigravityPlugins;
   late final HubConfigurationSession hubConfiguration;
+  late final HubMaintenanceActions _maintenance;
   late final ConfigBackupService configBackup;
   late final AutoConfigBackupService autoConfigBackup;
   CursorItemCounts cursorItemCounts = CursorItemCounts.empty;
@@ -153,6 +165,7 @@ class HubController extends ChangeNotifier {
   List<McpServerEntry> _servers = [];
   WebDavConfig webDavConfig = WebDavConfig.empty;
   bool _loading;
+  bool _disposed = false;
   String? _lastMessage;
   final Map<AgentPlatformId, McpClientAlignReport?> _clientAlignReports = {};
   final Map<String, bool> _gitManaged = {};
@@ -413,10 +426,12 @@ class HubController extends ChangeNotifier {
 
   /// Re-read Cursor's installed MCP / Skill / Command / Rule / Hook counts.
   Future<void> refreshCursorItemCounts({bool notify = true}) async {
+    if (_disposed) return;
     try {
       cursorItemCounts = _cursorItemCounter.loadSync();
     } catch (_) {}
     await antigravityPlugins.refreshLocalPlugins();
+    if (_disposed) return;
     if (notify) notifyListeners();
   }
 
@@ -978,7 +993,11 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> syncWebDavNow() async {
-    if (!_ensureWebDavReadyForManualSync()) return;
+    final action = tr(
+      '同步 MCP 清单（合并并上传）',
+      'Sync MCP catalog (merge & upload)',
+    );
+    if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
     final sw = Stopwatch()..start();
     await webDavSync.syncNow();
     final ok = webDavSync.status == CatalogSyncStatus.success;
@@ -989,7 +1008,7 @@ class HubController extends ChangeNotifier {
             'Merge/upload failed: ${webDavSync.lastError ?? 'Unknown error'}',
           );
     await _logRecorder.recordWebDavCatalog(
-      action: tr('同步 MCP 清单（合并并上传）', 'Sync MCP catalog (merge & upload)'),
+      action: action,
       ok: ok,
       message: _lastMessage!,
       durationMs: sw.elapsedMilliseconds,
@@ -999,7 +1018,11 @@ class HubController extends ChangeNotifier {
 
   /// 用远端 catalog.zip 覆盖本机 MCP 清单（不合并）。
   Future<void> pullWebDavNow() async {
-    if (!_ensureWebDavReadyForManualSync()) return;
+    final action = tr(
+      '下载 MCP 清单（覆盖本机）',
+      'Download MCP catalog (replace local)',
+    );
+    if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
     final sw = Stopwatch()..start();
     await webDavSync.pullNow();
     final ok = webDavSync.status == CatalogSyncStatus.success;
@@ -1018,7 +1041,7 @@ class HubController extends ChangeNotifier {
             'Download failed: ${webDavSync.lastError ?? 'Unknown error'}',
           );
     await _logRecorder.recordWebDavCatalog(
-      action: tr('下载 MCP 清单（覆盖本机）', 'Download MCP catalog (replace local)'),
+      action: action,
       ok: ok,
       message: _lastMessage!,
       durationMs: sw.elapsedMilliseconds,
@@ -1028,7 +1051,8 @@ class HubController extends ChangeNotifier {
 
   /// 下载 catalog.zip 后与本机三路合并。
   Future<void> mergeWebDavNow() async {
-    if (!_ensureWebDavReadyForManualSync()) return;
+    final action = tr('合并 MCP 清单', 'Merge MCP catalog');
+    if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
     final sw = Stopwatch()..start();
     await webDavSync.mergeNow();
     final ok = webDavSync.status == CatalogSyncStatus.success;
@@ -1039,7 +1063,7 @@ class HubController extends ChangeNotifier {
             'Merge failed: ${webDavSync.lastError ?? 'Unknown error'}',
           );
     await _logRecorder.recordWebDavCatalog(
-      action: tr('合并 MCP 清单', 'Merge MCP catalog'),
+      action: action,
       ok: ok,
       message: _lastMessage!,
       durationMs: sw.elapsedMilliseconds,
@@ -1049,7 +1073,8 @@ class HubController extends ChangeNotifier {
 
   /// 把本机 MCP 清单打成 catalog.zip 覆盖上传。
   Future<void> pushWebDavNow() async {
-    if (!_ensureWebDavReadyForManualSync()) return;
+    final action = tr('上传 MCP 清单', 'Upload MCP catalog');
+    if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
     final sw = Stopwatch()..start();
     await webDavSync.pushNow();
     final ok = webDavSync.status == CatalogSyncStatus.success;
@@ -1060,7 +1085,7 @@ class HubController extends ChangeNotifier {
             'Upload failed: ${webDavSync.lastError ?? 'Unknown error'}',
           );
     await _logRecorder.recordWebDavCatalog(
-      action: tr('上传 MCP 清单', 'Upload MCP catalog'),
+      action: action,
       ok: ok,
       message: _lastMessage!,
       durationMs: sw.elapsedMilliseconds,
@@ -1068,9 +1093,18 @@ class HubController extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool _ensureWebDavReadyForManualSync() {
+  bool _ensureWebDavReadyForManualSync({String? catalogAction}) {
     if (!isWebDavReady) {
       _lastMessage = tr('请先启用并配置 WebDAV', 'Enable and configure WebDAV first');
+      if (catalogAction != null) {
+        unawaited(
+          _logRecorder.recordWebDavCatalog(
+            action: catalogAction,
+            ok: false,
+            message: _lastMessage!,
+          ),
+        );
+      }
       notifyListeners();
       return false;
     }
@@ -1079,6 +1113,15 @@ class HubController extends ChangeNotifier {
         '正在下载或上传，请稍候',
         'Download/upload in progress; please wait',
       );
+      if (catalogAction != null) {
+        unawaited(
+          _logRecorder.recordWebDavCatalog(
+            action: catalogAction,
+            ok: false,
+            message: _lastMessage!,
+          ),
+        );
+      }
       notifyListeners();
       return false;
     }
@@ -1291,6 +1334,28 @@ class HubController extends ChangeNotifier {
     return result;
   }
 
+  Future<SkillSyncResult> pullAntigravityPluginsFromWebDav() =>
+      _maintenance.pullAntigravityPlugins();
+
+  Future<SkillSyncResult> mergeAntigravityPluginsFromWebDav() =>
+      _maintenance.mergeAntigravityPlugins();
+
+  Future<SkillSyncResult> pushAntigravityPluginsToWebDav() =>
+      _maintenance.pushAntigravityPlugins();
+
+  Future<SkillSyncResult> applyAntigravityPluginsFromCache() =>
+      _maintenance.applyAntigravityPlugins();
+
+  Future<OrphanSkillDeleteResult> cleanOrphanSkills({
+    required List<OrphanSkillEntry> selectedEntries,
+    String? deleteObsoleteCodexCachePath,
+    OrphanSkillsCleaner cleaner = const OrphanSkillsCleaner(),
+  }) => _maintenance.cleanOrphanSkills(
+    selectedEntries: selectedEntries,
+    deleteObsoleteCodexCachePath: deleteObsoleteCodexCachePath,
+    cleaner: cleaner,
+  );
+
   Future<ConfigBackupResult> exportConfigBackup(String zipPath) async {
     final result = await _logRecorder.runBackupLogged(
       action: tr('导出配置备份', 'Export config backup'),
@@ -1391,6 +1456,7 @@ class HubController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     operationLogs.removeListener(_onOperationLogsChanged);
     if (_ownsOperationLogs) operationLogs.dispose();
     hubMcpHost.removeListener(_onHostChanged);
