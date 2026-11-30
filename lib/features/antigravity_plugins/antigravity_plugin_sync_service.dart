@@ -17,17 +17,20 @@ import '../../webdav/zip_directory_codec.dart';
 import '../../webdav/zip_package_meta.dart';
 import '../skill_sync/skill_sync_result.dart';
 import '../sync_status/sync_status.dart';
+import 'antigravity_config_sync.dart';
 import 'antigravity_plugin_deps.dart';
 import 'antigravity_plugin_entry.dart';
 import 'antigravity_plugin_pack_filter.dart';
 
 /// Cross-machine WebDAV sync and non-destructive local deployment for
-/// Antigravity custom plugins (`~/.gemini/config/plugins/`).
+/// Antigravity custom plugins (`~/.gemini/config/plugins/`) and config
+/// (`~/.gemini/config/config.json`, `sidecars/`, `antigravity/plugin_data/`).
 class AntigravityPluginSyncService extends ChangeNotifier {
   AntigravityPluginSyncService({
     required this.loadConfig,
     String? Function()? pluginsDirProvider,
     String? Function()? cacheDirProvider,
+    AntigravityConfigLayout? Function()? configLayoutProvider,
     WebDavZipTransfer? zipTransfer,
     ZipDirectoryCodec? zipCodec,
     PackageVersionStore? versionStore,
@@ -38,6 +41,11 @@ class AntigravityPluginSyncService extends ChangeNotifier {
            pluginsDirProvider ?? (() => McpPaths.antigravityPluginsPath),
        _cacheDirProvider =
            cacheDirProvider ?? (() => McpPaths.antigravityPluginsCachePath),
+       _configLayoutProvider =
+           configLayoutProvider ??
+           (pluginsDirProvider != null
+               ? (() => null)
+               : AntigravityConfigLayout.desktopDefault),
        _zipTransfer = zipTransfer ?? WebDavZipTransfer(),
        _zipCodec = zipCodec ?? const ZipDirectoryCodec(),
        _versionStore = versionStore ?? PackageVersionStore(),
@@ -47,6 +55,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   final Future<WebDavConfig> Function() loadConfig;
   final String? Function() _pluginsDirProvider;
   final String? Function() _cacheDirProvider;
+  final AntigravityConfigLayout? Function() _configLayoutProvider;
   final WebDavZipTransfer _zipTransfer;
   final ZipDirectoryCodec _zipCodec;
   final PackageVersionStore _versionStore;
@@ -57,6 +66,8 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   SkillSyncStatus status = SkillSyncStatus.idle;
   List<AntigravityPluginInfo> plugins = const [];
   List<String> cachedPluginNames = const [];
+  bool hasLocalConfig = false;
+  bool hasCachedConfig = false;
   DateTime? uploadedAt;
   SyncProgress? progress;
   String? lastMessage;
@@ -93,6 +104,14 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         : (await AntigravityPluginInfo.scanDirectory(cDir))
               .map((e) => e.dirName)
               .toList();
+    hasLocalConfig = await AntigravityConfigSync.hasLocalConfig(
+      _configLayoutProvider(),
+    );
+    hasCachedConfig =
+        cDir != null &&
+        await Directory(
+          p.join(cDir, AntigravityConfigSync.bundleDirName),
+        ).exists();
     notifyListeners();
   }
 
@@ -118,22 +137,24 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       await refreshLocalPlugins();
       final pDir = _pluginsDirProvider();
       final selected = selectedDirNames;
+      final configLayout = _configLayoutProvider();
+      final hasConfig = await AntigravityConfigSync.hasLocalConfig(configLayout);
       if (pDir == null) {
         throw StateError(tr('当前平台不支持插件同步', 'Plugin sync unsupported on this platform'));
       }
-      if (selected.isEmpty) {
+      if (selected.isEmpty && !hasConfig) {
         return SkillSyncResult(
           ok: false,
           recordAttempt: false,
           message: tr(
-            '未勾选任何要同步的 Antigravity 插件，已跳过上传（避免清空远端）',
-            'No Antigravity plugins selected for sync; upload skipped to avoid clearing remote',
+            '未勾选任何要同步的 Antigravity 插件且未发现本机配置，已跳过上传（避免清空远端）',
+            'No Antigravity plugins selected and no local config found; upload skipped to avoid clearing remote',
           ),
         );
       }
 
       progress = SyncProgress(
-        label: tr('正在打包 Antigravity 插件', 'Packaging Antigravity plugins'),
+        label: tr('正在打包 Antigravity 插件与配置', 'Packaging Antigravity plugins & config'),
         current: 0,
         total: 2,
       );
@@ -149,6 +170,17 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             targetDir: p.join(staging.path, dirName),
           );
         }
+        var configFiles = 0;
+        if (configLayout != null && hasConfig) {
+          configFiles = await AntigravityConfigSync.collectToBundleDir(
+            layout: configLayout,
+            targetConfigBundleDir: p.join(
+              staging.path,
+              AntigravityConfigSync.bundleDirName,
+            ),
+          );
+          copiedFiles += configFiles;
+        }
         final meta = ZipPackageMeta(uploadedAt: DateTime.now().toUtc());
         await _zipCodec.packDirectory(
           sourceDir: staging.path,
@@ -159,7 +191,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         );
 
         progress = SyncProgress(
-          label: tr('正在上传插件压缩包', 'Uploading plugin archive'),
+          label: tr('正在上传插件与配置压缩包', 'Uploading plugin & config archive'),
           current: 1,
           total: 2,
         );
@@ -177,8 +209,8 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           pushedFiles: copiedFiles,
           packageCount: selected.length,
           message: tr(
-            '已上传 ${selected.length} 个 Antigravity 插件（$copiedFiles 个文件，已自动排除 node_modules/.data）→ $remoteZip',
-            'Uploaded ${selected.length} Antigravity plugins ($copiedFiles files, excluded node_modules/.data) → $remoteZip',
+            '已上传 ${selected.length} 个 Antigravity 插件与配置（共 $copiedFiles 个文件，含配置 $configFiles 个，已过滤二进制/node_modules/凭据）→ $remoteZip',
+            'Uploaded ${selected.length} Antigravity plugins & config ($copiedFiles files, $configFiles config files; excluded binaries/node_modules/credentials) → $remoteZip',
           ),
         );
       } finally {
@@ -226,13 +258,16 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           final stamp = meta?.uploadedAt ?? remoteMod;
           await _rememberUploadedAt(stamp);
           await refreshLocalPlugins();
+          final cfgHint = hasCachedConfig
+              ? tr('（含插件与全局配置）', ' (including config)')
+              : '';
           return SkillSyncResult(
             ok: true,
             pulledFiles: files,
             packageCount: cachedPluginNames.length,
             message: tr(
-              '已下载 ${cachedPluginNames.length} 个 Antigravity 插件到缓存（$files 个文件${stamp == null ? '' : '，版本 ${formatPackageTime(stamp)}'}）',
-              'Downloaded ${cachedPluginNames.length} Antigravity plugins to cache ($files files)',
+              '已下载 ${cachedPluginNames.length} 个 Antigravity 插件到缓存$cfgHint（$files 个文件${stamp == null ? '' : '，版本 ${formatPackageTime(stamp)}'}）',
+              'Downloaded ${cachedPluginNames.length} Antigravity plugins to cache$cfgHint ($files files)',
             ),
           );
         },
@@ -255,6 +290,28 @@ class AntigravityPluginSyncService extends ChangeNotifier {
               sourceDir: p.join(pDir, dirName),
               targetDir: p.join(cDir, dirName),
             );
+          }
+          final configLayout = _configLayoutProvider();
+          if (configLayout != null &&
+              await AntigravityConfigSync.hasLocalConfig(configLayout)) {
+            final localConfigStaging = await WritableTemp.createDir(
+              'mcp_hub_ag_cfg_local',
+            );
+            try {
+              await AntigravityConfigSync.collectToBundleDir(
+                layout: configLayout,
+                targetConfigBundleDir: localConfigStaging.path,
+              );
+              await AntigravityConfigSync.mergeIntoBundleDir(
+                sourceConfigBundleDir: localConfigStaging.path,
+                targetConfigBundleDir: p.join(
+                  cDir,
+                  AntigravityConfigSync.bundleDirName,
+                ),
+              );
+            } finally {
+              await _safeDeleteDir(localConfigStaging);
+            }
           }
 
           final remoteZip = WebDavZipPaths.antigravityPluginsZip(config);
@@ -280,12 +337,44 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           }
 
           final meta = ZipPackageMeta.fromArchiveBytes(bytes);
-          final files = await _zipCodec.extractBytes(
-            zipBytes: bytes,
-            targetDir: cDir,
-            wipeTarget: false,
-            skipDotEntries: false,
+          final remoteStaging = await WritableTemp.createDir(
+            'mcp_hub_ag_plugins_merge',
           );
+          var files = 0;
+          try {
+            files = await _zipCodec.extractBytes(
+              zipBytes: bytes,
+              targetDir: remoteStaging.path,
+              wipeTarget: true,
+              skipDotEntries: false,
+            );
+            final remoteConfigDir = Directory(
+              p.join(remoteStaging.path, AntigravityConfigSync.bundleDirName),
+            );
+            if (await remoteConfigDir.exists()) {
+              await AntigravityConfigSync.mergeIntoBundleDir(
+                sourceConfigBundleDir: remoteConfigDir.path,
+                targetConfigBundleDir: p.join(
+                  cDir,
+                  AntigravityConfigSync.bundleDirName,
+                ),
+              );
+            }
+            await for (final entity in remoteStaging.list(followLinks: false)) {
+              if (entity is! Directory) continue;
+              final name = p.basename(entity.path);
+              if (name == AntigravityConfigSync.bundleDirName ||
+                  name.startsWith('.')) {
+                continue;
+              }
+              await AntigravityPluginPackFilter.copyFilteredDirectory(
+                sourceDir: entity.path,
+                targetDir: p.join(cDir, name),
+              );
+            }
+          } finally {
+            await _safeDeleteDir(remoteStaging);
+          }
           final stamp = meta?.uploadedAt ?? remoteMod;
           await _rememberUploadedAt(stamp);
           await refreshLocalPlugins();
@@ -294,16 +383,20 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             pulledFiles: files,
             packageCount: cachedPluginNames.length,
             message: tr(
-              '已合并 Antigravity 插件到缓存（写入 $files 个文件，当前缓存 ${cachedPluginNames.length} 个插件）',
-              'Merged Antigravity plugins into cache ($files files, ${cachedPluginNames.length} plugins cached)',
+              '已合并 Antigravity 插件与配置到缓存（写入 $files 个文件，当前缓存 ${cachedPluginNames.length} 个插件）',
+              'Merged Antigravity plugins & config into cache ($files files, ${cachedPluginNames.length} plugins cached)',
             ),
           );
         },
       );
 
-  /// Deploys cached plugins into `~/.gemini/config/plugins/<name>/` without
-  /// touching unrelated marketplace plugins or existing `.data/` state.
-  Future<SkillSyncResult> applyFromCache({bool autoInstallDeps = true}) async {
+  /// Deploys cached plugins into `~/.gemini/config/plugins/<name>/` and cached
+  /// Antigravity config into `~/.gemini/` without touching unrelated marketplace
+  /// plugins, `.data/`, binaries, credentials, or `remoteControlHostname`.
+  Future<SkillSyncResult> applyFromCache({
+    bool autoInstallDeps = true,
+    bool skipIfCacheEmpty = false,
+  }) async {
     if (status == SkillSyncStatus.syncing) {
       return SkillSyncResult(
         ok: false,
@@ -313,7 +406,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     status = SkillSyncStatus.syncing;
     lastError = null;
     progress = SyncProgress(
-      label: tr('正在应用 Antigravity 插件', 'Applying Antigravity plugins'),
+      label: tr('正在应用 Antigravity 插件与配置', 'Applying Antigravity plugins & config'),
     );
     notifyListeners();
 
@@ -324,12 +417,19 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         throw StateError(tr('当前平台不支持插件应用', 'Plugin apply unsupported on this platform'));
       }
       final cached = await AntigravityPluginInfo.scanDirectory(cDir);
-      if (cached.isEmpty) {
-        final msg = tr(
-          '插件缓存为空，请先从 WebDAV 下载或合并插件包',
-          'Plugin cache is empty; download or merge from WebDAV first',
-        );
-        lastMessage = msg;
+      final cachedConfigDir = p.join(
+        cDir,
+        AntigravityConfigSync.bundleDirName,
+      );
+      final cachedHasConfig = await Directory(cachedConfigDir).exists();
+      if (cached.isEmpty && !cachedHasConfig) {
+        final msg = skipIfCacheEmpty
+            ? ''
+            : tr(
+                '插件与配置缓存为空，请先从 WebDAV 下载或合并',
+                'Plugin & config cache is empty; download or merge from WebDAV first',
+              );
+        lastMessage = msg.isEmpty ? null : msg;
         status = SkillSyncStatus.success;
         progress = null;
         notifyListeners();
@@ -361,12 +461,25 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         }
       }
 
+      var appliedConfigFiles = 0;
+      final configLayout = _configLayoutProvider();
+      if (cachedHasConfig && configLayout != null) {
+        appliedConfigFiles = await AntigravityConfigSync.applyToLocal(
+          sourceConfigBundleDir: cachedConfigDir,
+          layout: configLayout,
+        );
+        totalFiles += appliedConfigFiles;
+      }
+
       await refreshLocalPlugins();
       final ok = depWarnings.isEmpty;
       final warnText = depWarnings.isEmpty ? '' : '；${depWarnings.join('；')}';
+      final configHint = appliedConfigFiles > 0
+          ? tr('，应用配置 $appliedConfigFiles 个', ', applied $appliedConfigFiles config files')
+          : '';
       final msg = tr(
-        '已应用 ${cached.length} 个 Antigravity 插件（$totalFiles 个文件，自动安装依赖 $installedDeps 个；已保留市场插件与 .data 数据$warnText）',
-        'Applied ${cached.length} Antigravity plugins ($totalFiles files, installed deps for $installedDeps; marketplace plugins & .data preserved$warnText)',
+        '已应用 ${cached.length} 个 Antigravity 插件（$totalFiles 个文件$configHint，自动安装依赖 $installedDeps 个；已保留市场插件、二进制与本机凭据$warnText）',
+        'Applied ${cached.length} Antigravity plugins ($totalFiles files$configHint, installed deps for $installedDeps; marketplace plugins, binaries & credentials preserved$warnText)',
       );
       lastMessage = msg;
       lastError = ok ? null : warnText;

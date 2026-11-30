@@ -56,7 +56,10 @@ class HubConfigurationBulkCard extends StatelessWidget {
                                 hub.peekRemoteResourceUploadedAt(resource),
                           ),
                         RemotePackageDateQuery(
-                          label: tr('Antigravity 插件', 'Antigravity Plugins'),
+                          label: tr(
+                            'Antigravity 插件与配置',
+                            'Antigravity Plugins & Config',
+                          ),
                           load: hub.antigravityPlugins.peekRemoteUploadedAt,
                         ),
                       ],
@@ -93,8 +96,8 @@ class HubConfigurationBulkCard extends StatelessWidget {
                     final confirmed = await confirmRemoteOverwrite(
                       context,
                       scope: tr(
-                        'Hub 配置（MCP 清单与文件夹资源）',
-                        'Hub configuration (Catalog and Folder resources)',
+                        'Hub 配置（MCP 清单、文件夹资源与 Antigravity 插件/配置）',
+                        'Hub configuration (Catalog, Folder resources, and Antigravity plugins/config)',
                       ),
                       loadWarningBanner: () async {
                         final remoteCatAt =
@@ -126,8 +129,8 @@ class HubConfigurationBulkCard extends StatelessWidget {
 
     final step2 = _PipelineStage(
       stepNumber: '2',
-      title: tr('应用到本地（Cursor）', 'Apply Locally (Cursor)'),
-      subtitle: tr('本地缓存 → Cursor 正式目录', 'Cache → Official Cursor'),
+      title: tr('应用到本地（Cursor / Antigravity）', 'Apply Locally (Cursor / Antigravity)'),
+      subtitle: tr('本地缓存 → 正式目录', 'Cache → Official directories'),
       child: FilledButton.icon(
         onPressed: !supported || busy
             ? null
@@ -365,12 +368,12 @@ Future<bool> confirmFolderResourcesApply(BuildContext context) async {
           title: Text(tr('确认应用文件夹资源？', 'Apply Folder resources?')),
           content: Text(
             tr(
-              '这会把缓存中的文件夹资源全量镜像写入 Cursor 正式目录。\n\n'
-                  '缓存中缺失的本地 Cursor 文件与目录也会被删除。\n\n'
+              '这会把缓存中的文件夹资源全量镜像写入 Cursor 正式目录，并把已缓存的 Antigravity 插件与配置应用到 ~/.gemini。\n\n'
+                  'Cursor 缓存中缺失的本地文件与目录也会被删除；Antigravity 的市场插件、二进制与本机凭据会保留。\n\n'
                   '此操作不会把 MCP 清单写入客户端配置；如需写入 MCP 请使用「写入客户端」。\n\n'
                   '此操作也不会自动转换 Codex / OpenCode；如需转换请使用「转换文件夹资源」。',
-              'This will mirror the cached Folder resources into the official Cursor directories.\n\n'
-                  'Local Cursor files and directories missing from the cache will also be deleted.\n\n'
+              'This will mirror the cached Folder resources into Cursor and apply cached Antigravity plugins/config to ~/.gemini.\n\n'
+                  'Local Cursor files missing from the cache will be deleted; Antigravity marketplace plugins, binaries, and credentials are preserved.\n\n'
                   'This does not write the Catalog into Client MCP config. Use Write to Clients for MCP.\n\n'
                   'This does not convert Codex / OpenCode; use Convert Folder resources when needed.',
             ),

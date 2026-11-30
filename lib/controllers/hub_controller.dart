@@ -1269,8 +1269,22 @@ class HubController extends ChangeNotifier {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.apply,
       action: tr('应用文件夹资源', 'Apply Folder resources'),
-      target: tr('全部资源 → Cursor', 'All resources → Cursor'),
-      run: () => skillSync.applyAllResourcesFromCache(),
+      target: tr('全部资源 → Cursor / Antigravity', 'All resources → Cursor / Antigravity'),
+      run: () async {
+        final folders = await skillSync.applyAllResourcesFromCache();
+        final agy = await antigravityPlugins.applyFromCache(
+          skipIfCacheEmpty: true,
+        );
+        final message = agy.message.isEmpty
+            ? folders.message
+            : '${folders.message}；${agy.message}';
+        return SkillSyncResult(
+          ok: folders.ok && agy.ok,
+          deployedFiles: folders.deployedFiles + agy.deployedFiles,
+          packageCount: folders.packageCount + agy.packageCount,
+          message: message,
+        );
+      },
     );
     _lastMessage = result.message;
     await refreshCursorItemCounts();

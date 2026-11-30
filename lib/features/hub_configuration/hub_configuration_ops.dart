@@ -87,7 +87,8 @@ Future<HubConfigurationResult> uploadHubConfigurationPacks({
     folders: () async {
       final res = await skillSync.pushAllResourcesToWebDav();
       if (antigravityPlugins == null ||
-          antigravityPlugins.selectedDirNames.isEmpty) {
+          (antigravityPlugins.selectedDirNames.isEmpty &&
+              !antigravityPlugins.hasLocalConfig)) {
         return res;
       }
       final pluginRes = await antigravityPlugins.pushToWebDav();
