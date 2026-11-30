@@ -72,6 +72,17 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   SyncProgress? progress;
   String? lastMessage;
   String? lastError;
+  bool _disposed = false;
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   String? get pluginsDir => _pluginsDirProvider();
   String? get cacheDir => _cacheDirProvider();
@@ -112,12 +123,12 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         await Directory(
           p.join(cDir, AntigravityConfigSync.bundleDirName),
         ).exists();
-    notifyListeners();
+    _notify();
   }
 
   Future<void> setPluginSelected(String dirName, bool selected) async {
     await _selectionStore.setSelected(dirName, selected);
-    notifyListeners();
+    _notify();
   }
 
   Future<DateTime?> peekRemoteUploadedAt() async {
@@ -158,7 +169,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         current: 0,
         total: 2,
       );
-      notifyListeners();
+      _notify();
 
       final staging = await WritableTemp.createDir('mcp_hub_ag_plugins_push');
       final zipFile = await _zipTransfer.createTempFile('mcp_hub_ag_plugins', '.zip');
@@ -195,7 +206,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           current: 1,
           total: 2,
         );
-        notifyListeners();
+        _notify();
 
         final remoteZip = WebDavZipPaths.antigravityPluginsZip(config);
         await _zipTransfer.uploadFile(
@@ -240,7 +251,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           if (bytes == null) {
             return SkillSyncResult(
               ok: allowMissingRemote,
-              recordAttempt: false,
+              recordAttempt: !allowMissingRemote,
               message: tr(
                 '远端暂无 Antigravity 插件包（$remoteZip）',
                 'No remote Antigravity plugin archive found ($remoteZip)',
@@ -327,7 +338,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             await refreshLocalPlugins();
             return SkillSyncResult(
               ok: allowMissingRemote,
-              recordAttempt: false,
+              recordAttempt: !allowMissingRemote,
               packageCount: cachedPluginNames.length,
               message: tr(
                 '远端暂无 Antigravity 插件包，已保留本地缓存项',
@@ -408,7 +419,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     progress = SyncProgress(
       label: tr('正在应用 Antigravity 插件与配置', 'Applying Antigravity plugins & config'),
     );
-    notifyListeners();
+    _notify();
 
     try {
       final pDir = _pluginsDirProvider();
@@ -432,7 +443,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         lastMessage = msg.isEmpty ? null : msg;
         status = SkillSyncStatus.success;
         progress = null;
-        notifyListeners();
+        _notify();
         return SkillSyncResult(ok: true, message: msg);
       }
 
@@ -485,7 +496,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       lastError = ok ? null : warnText;
       status = ok ? SkillSyncStatus.success : SkillSyncStatus.error;
       progress = null;
-      notifyListeners();
+      _notify();
       return SkillSyncResult(
         ok: ok,
         deployedFiles: totalFiles,
@@ -497,7 +508,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       lastMessage = lastError;
       status = SkillSyncStatus.error;
       progress = null;
-      notifyListeners();
+      _notify();
       return SkillSyncResult(ok: false, message: lastError!);
     }
   }
@@ -536,7 +547,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     status = SkillSyncStatus.syncing;
     lastError = null;
     progress = SyncProgress(label: '$activity Antigravity 插件');
-    notifyListeners();
+    _notify();
 
     try {
       final config = await loadConfig();
@@ -558,7 +569,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         );
       }
       progress = null;
-      notifyListeners();
+      _notify();
       return result;
     } catch (error) {
       lastError = '$error';
@@ -569,7 +580,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         ok: false,
       );
       progress = null;
-      notifyListeners();
+      _notify();
       return SkillSyncResult(ok: false, message: lastError!);
     }
   }

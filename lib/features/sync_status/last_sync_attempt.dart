@@ -33,5 +33,12 @@ abstract final class LastSyncAttemptKeys {
   static const hooks = 'hooks';
   static const antigravityPlugins = 'antigravity_plugins';
 
-  static const all = [catalog, skills, commands, rules, hooks];
+  static const all = [
+    catalog,
+    skills,
+    commands,
+    rules,
+    hooks,
+    antigravityPlugins,
+  ];
 }
