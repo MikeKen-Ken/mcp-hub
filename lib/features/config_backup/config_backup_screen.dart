@@ -267,10 +267,10 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
       children: [
           Text(
             tr(
-              '定期把本地 MCP 清单与 Agent 配置（Skill / Command / Rule / Hook）导出为 zip，'
-                  '以便在误下载或误上传后恢复。导出包不包含 WebDAV 密码及 MCP 仓库克隆。',
-              'Periodically export the local MCP catalog and Agent configuration (Skill / Command / Rule / Hook) to a zip '
-                  'for recovery after an accidental download or upload. WebDAV passwords and MCP repository clones are excluded.',
+              '定期把本地 MCP 清单、Agent 配置（Skill / Command / Rule / Hook）与 Antigravity 插件/配置导出为 zip，'
+                  '以便在误下载或误上传后恢复。导出包不包含 WebDAV 密码、MCP 仓库克隆、node_modules、大二进制与 accounts.json。',
+              'Periodically export the local MCP catalog, Agent configuration (Skill / Command / Rule / Hook), and Antigravity plugins/config to a zip '
+                  'for recovery after an accidental download or upload. WebDAV passwords, MCP repository clones, node_modules, large binaries, and accounts.json are excluded.',
             ),
             style: Theme.of(context).textTheme.bodySmall,
           ),

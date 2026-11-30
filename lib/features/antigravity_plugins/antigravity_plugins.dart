@@ -1,3 +1,4 @@
+export 'antigravity_config_sync.dart';
 export 'antigravity_plugin_deps.dart';
 export 'antigravity_plugin_entry.dart';
 export 'antigravity_plugin_pack_filter.dart';

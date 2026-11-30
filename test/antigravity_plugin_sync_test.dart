@@ -252,4 +252,184 @@ void main() {
     expect(mergeRes.ok, isTrue, reason: mergeRes.message);
     expect(service.cachedPluginNames, containsAll(['plugin-local', 'plugin-remote']));
   });
+
+  test('同步并合并 Antigravity 配置与 plugin_data，保护本机主机名、二进制与账号凭据', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_config_sync_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    AntigravityConfigLayout makeLayout(String rootName) {
+      final root = p.join(temp.path, rootName);
+      return AntigravityConfigLayout(
+        homeDir: root,
+        configJsonPath: p.join(root, 'config', 'config.json'),
+        sidecarsDir: p.join(root, 'config', 'sidecars'),
+        pluginDataDir: p.join(root, 'antigravity', 'plugin_data'),
+      );
+    }
+
+    final aPlugins = Directory(p.join(temp.path, 'a_plugins'))..createSync();
+    final aCache = Directory(p.join(temp.path, 'a_cache'))..createSync();
+    final aLayout = makeLayout('a_home');
+    File(aLayout.configJsonPath)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync(
+        jsonEncode({
+          'plugins': {'agy-powertools': {'enabled': true}},
+          'userSettings': {
+            'themeMode': 'THEME_MODE_DARK',
+            'remoteControlHostname': 'host-a',
+          },
+        }),
+      );
+    Directory(aLayout.sidecarsDir).createSync(recursive: true);
+    File(p.join(aLayout.sidecarsDir, 'custom.json')).writeAsStringSync('{"s":1}');
+    Directory(p.join(aLayout.pluginDataDir, 'agy-powertools'))
+        .createSync(recursive: true);
+    File(p.join(aLayout.pluginDataDir, 'agy-powertools', 'settings.json'))
+        .writeAsStringSync('{"refresh":30}');
+    File(p.join(aLayout.pluginDataDir, 'agy-powertools', 'accounts.json'))
+        .writeAsStringSync('{"secret":"a"}');
+    File(p.join(aLayout.pluginDataDir, 'agy-powertools', 'db-events-cache.json'))
+        .writeAsStringSync('{}');
+    Directory(p.join(aLayout.pluginDataDir, 'gdocs', 'bin'))
+        .createSync(recursive: true);
+    File(p.join(aLayout.pluginDataDir, 'gdocs', 'bin', 'gdocs.exe'))
+        .writeAsStringSync('exe-a');
+
+    final transfer = _InMemoryZipTransfer();
+    final serviceA = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => aPlugins.path,
+      cacheDirProvider: () => aCache.path,
+      configLayoutProvider: () => aLayout,
+      zipTransfer: transfer,
+    );
+    await serviceA.initialize();
+    expect(serviceA.hasLocalConfig, isTrue);
+
+    final pushRes = await serviceA.pushToWebDav();
+    expect(pushRes.ok, isTrue, reason: pushRes.message);
+
+    final bPlugins = Directory(p.join(temp.path, 'b_plugins'))..createSync();
+    final bCache = Directory(p.join(temp.path, 'b_cache'))..createSync();
+    final bLayout = makeLayout('b_home');
+    File(bLayout.configJsonPath)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync(
+        jsonEncode({
+          'plugins': {'local-only': {'enabled': true}},
+          'userSettings': {'remoteControlHostname': 'host-b'},
+        }),
+      );
+    Directory(p.join(bLayout.pluginDataDir, 'agy-powertools'))
+        .createSync(recursive: true);
+    File(p.join(bLayout.pluginDataDir, 'agy-powertools', 'accounts.json'))
+        .writeAsStringSync('{"secret":"b"}');
+    File(p.join(bLayout.pluginDataDir, 'agy-powertools', 'stale.json'))
+        .writeAsStringSync('remove');
+    Directory(p.join(bLayout.pluginDataDir, 'gdocs', 'bin'))
+        .createSync(recursive: true);
+    File(p.join(bLayout.pluginDataDir, 'gdocs', 'bin', 'gdocs.exe'))
+        .writeAsStringSync('exe-b');
+
+    final serviceB = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => bPlugins.path,
+      cacheDirProvider: () => bCache.path,
+      configLayoutProvider: () => bLayout,
+      zipTransfer: transfer,
+    );
+    await serviceB.initialize();
+
+    final mergeRes = await serviceB.mergeFromWebDav();
+    expect(mergeRes.ok, isTrue, reason: mergeRes.message);
+    expect(serviceB.hasCachedConfig, isTrue);
+
+    // Ensure excluded files were not pulled into cache
+    expect(
+      File(
+        p.join(
+          bCache.path,
+          AntigravityConfigSync.bundleDirName,
+          'plugin_data',
+          'agy-powertools',
+          'accounts.json',
+        ),
+      ).existsSync(),
+      isFalse,
+    );
+    expect(
+      File(
+        p.join(
+          bCache.path,
+          AntigravityConfigSync.bundleDirName,
+          'plugin_data',
+          'gdocs',
+          'bin',
+          'gdocs.exe',
+        ),
+      ).existsSync(),
+      isFalse,
+    );
+
+    final applyRes = await serviceB.applyFromCache();
+    expect(applyRes.ok, isTrue, reason: applyRes.message);
+
+    final appliedConfig =
+        jsonDecode(File(bLayout.configJsonPath).readAsStringSync())
+            as Map<String, dynamic>;
+    expect(
+      (appliedConfig['userSettings'] as Map)['remoteControlHostname'],
+      'host-b',
+    );
+    expect((appliedConfig['userSettings'] as Map)['themeMode'], 'THEME_MODE_DARK');
+    expect((appliedConfig['plugins'] as Map).containsKey('agy-powertools'), isTrue);
+    expect((appliedConfig['plugins'] as Map).containsKey('local-only'), isTrue);
+    expect(
+      File(p.join(bLayout.sidecarsDir, 'custom.json')).readAsStringSync(),
+      '{"s":1}',
+    );
+    expect(
+      File(p.join(bLayout.pluginDataDir, 'agy-powertools', 'settings.json'))
+          .readAsStringSync(),
+      '{"refresh":30}',
+    );
+    // Merge preserves local non-excluded items
+    expect(
+      File(p.join(bLayout.pluginDataDir, 'agy-powertools', 'stale.json'))
+          .existsSync(),
+      isTrue,
+    );
+    expect(
+      File(p.join(bLayout.pluginDataDir, 'agy-powertools', 'accounts.json'))
+          .readAsStringSync(),
+      '{"secret":"b"}',
+    );
+    expect(
+      File(p.join(bLayout.pluginDataDir, 'gdocs', 'bin', 'gdocs.exe'))
+          .readAsStringSync(),
+      'exe-b',
+    );
+
+    // Pull (replace cache) + apply removes stale non-excluded items while preserving binaries & credentials
+    final pullRes = await serviceB.pullFromWebDav();
+    expect(pullRes.ok, isTrue, reason: pullRes.message);
+    final applyAfterPull = await serviceB.applyFromCache();
+    expect(applyAfterPull.ok, isTrue, reason: applyAfterPull.message);
+    expect(
+      File(p.join(bLayout.pluginDataDir, 'agy-powertools', 'stale.json'))
+          .existsSync(),
+      isFalse,
+    );
+    expect(
+      File(p.join(bLayout.pluginDataDir, 'agy-powertools', 'accounts.json'))
+          .readAsStringSync(),
+      '{"secret":"b"}',
+    );
+    expect(
+      File(p.join(bLayout.pluginDataDir, 'gdocs', 'bin', 'gdocs.exe'))
+          .readAsStringSync(),
+      'exe-b',
+    );
+  });
 }

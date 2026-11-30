@@ -163,6 +163,18 @@ abstract final class McpPaths {
   static String get antigravityPluginsPath =>
       p.join(antigravityConfigDirectory, 'plugins');
 
+  /// Antigravity 主配置（`~/.gemini/config/config.json`，含插件清单与全局设置）。
+  static String get antigravityConfigJsonPath =>
+      p.join(antigravityConfigDirectory, 'config.json');
+
+  /// Antigravity Sidecar 配置目录（`~/.gemini/config/sidecars`）。
+  static String get antigravitySidecarsPath =>
+      p.join(antigravityConfigDirectory, 'sidecars');
+
+  /// Antigravity 插件持久化数据目录（`~/.gemini/antigravity/plugin_data`）。
+  static String get antigravityPluginDataPath =>
+      p.join(antigravityHomeDirectory, 'antigravity', 'plugin_data');
+
   /// Antigravity 插件 WebDAV 本地缓存目录。
   static String get antigravityPluginsCachePath =>
       p.join(agentResourcesCacheRoot, 'antigravity-plugins');

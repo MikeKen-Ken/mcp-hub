@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mcp_hub/features/antigravity_plugins/antigravity_config_sync.dart';
 import 'package:mcp_hub/features/config_backup/auto_backup_settings.dart';
 import 'package:mcp_hub/features/config_backup/auto_config_backup_service.dart';
 import 'package:mcp_hub/features/config_backup/config_backup_manifest.dart';
@@ -196,6 +197,128 @@ void main() {
         await service.contentFingerprint(servers: changedServers),
         isNot(original),
       );
+    });
+
+    test('备份导出/指纹/恢复包含过滤后的 Antigravity 插件与配置', () async {
+      final temp = await Directory.systemTemp.createTemp('backup_agy_cfg_');
+      addTearDown(() async {
+        if (await temp.exists()) await temp.delete(recursive: true);
+      });
+
+      AntigravityConfigLayout makeConfigLayout(String rootName) {
+        final home = p.join(temp.path, rootName);
+        return AntigravityConfigLayout(
+          homeDir: home,
+          configJsonPath: p.join(home, 'config', 'config.json'),
+          sidecarsDir: p.join(home, 'config', 'sidecars'),
+          pluginDataDir: p.join(home, 'antigravity', 'plugin_data'),
+        );
+      }
+
+      final srcPlugins = Directory(p.join(temp.path, 'src_plugins'))
+        ..createSync();
+      final srcCfg = makeConfigLayout('src_home');
+      File(srcCfg.configJsonPath)
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync(
+          jsonEncode({
+            'plugins': {'bat-runner': {'enabled': true}},
+            'userSettings': {'remoteControlHostname': 'host-src'},
+          }),
+        );
+      final settingFile = File(
+        p.join(srcCfg.pluginDataDir, 'agy-powertools', 'settings.json'),
+      );
+      settingFile.parent.createSync(recursive: true);
+      settingFile.writeAsStringSync('{"v":1}');
+      final binaryFile = File(
+        p.join(srcCfg.pluginDataDir, 'gdocs', 'bin', 'gdocs.exe'),
+      );
+      binaryFile.parent.createSync(recursive: true);
+      binaryFile.writeAsStringSync('exe-src');
+
+      final exporter = ConfigBackupService(
+        resourceSourcesProvider: () => const [],
+        codexAgentsMdPathProvider: () => null,
+        cursorHooksLayoutProvider: () => null,
+        antigravityPluginsPathProvider: () => srcPlugins.path,
+        antigravityConfigLayoutProvider: () => srcCfg,
+      );
+
+      final fp1 = await exporter.contentFingerprint(servers: const []);
+      settingFile.writeAsStringSync('{"v":2}');
+      final fp2 = await exporter.contentFingerprint(servers: const []);
+      expect(fp2, isNot(fp1));
+
+      final zipPath = p.join(temp.path, 'agy_backup.zip');
+      final exported = await exporter.exportToZip(
+        zipPath: zipPath,
+        servers: const [],
+      );
+      expect(exported.ok, isTrue, reason: exported.message);
+
+      final archive = ZipDecoder().decodeBytes(File(zipPath).readAsBytesSync());
+      expect(
+        archive.findFile(
+          '${ConfigBackupPaths.antigravityPluginsZipDir}/.antigravity-config/config.json',
+        ),
+        isNotNull,
+      );
+      expect(
+        archive.findFile(
+          '${ConfigBackupPaths.antigravityPluginsZipDir}/.antigravity-config/plugin_data/agy-powertools/settings.json',
+        ),
+        isNotNull,
+      );
+      expect(
+        archive.findFile(
+          '${ConfigBackupPaths.antigravityPluginsZipDir}/.antigravity-config/plugin_data/gdocs/bin/gdocs.exe',
+        ),
+        isNull,
+      );
+
+      final dstPlugins = Directory(p.join(temp.path, 'dst_plugins'))
+        ..createSync();
+      final dstCfg = makeConfigLayout('dst_home');
+      File(dstCfg.configJsonPath)
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync(
+          jsonEncode({'userSettings': {'remoteControlHostname': 'host-dst'}}),
+        );
+      final dstBinary = File(
+        p.join(dstCfg.pluginDataDir, 'gdocs', 'bin', 'gdocs.exe'),
+      );
+      dstBinary.parent.createSync(recursive: true);
+      dstBinary.writeAsStringSync('keep-dst-exe');
+
+      final importer = ConfigBackupService(
+        resourceSourcesProvider: () => const [],
+        codexAgentsMdPathProvider: () => null,
+        cursorHooksLayoutProvider: () => null,
+        antigravityPluginsPathProvider: () => dstPlugins.path,
+        antigravityConfigLayoutProvider: () => dstCfg,
+      );
+      final imported = await importer.importFromZip(zipPath);
+      expect(imported.result.ok, isTrue, reason: imported.result.message);
+
+      final restoredConfig =
+          jsonDecode(File(dstCfg.configJsonPath).readAsStringSync())
+              as Map<String, dynamic>;
+      expect(
+        (restoredConfig['userSettings'] as Map)['remoteControlHostname'],
+        'host-dst',
+      );
+      expect(
+        (restoredConfig['plugins'] as Map)['bat-runner'],
+        {'enabled': true},
+      );
+      expect(
+        File(
+          p.join(dstCfg.pluginDataDir, 'agy-powertools', 'settings.json'),
+        ).readAsStringSync(),
+        '{"v":2}',
+      );
+      expect(dstBinary.readAsStringSync(), 'keep-dst-exe');
     });
   });
 

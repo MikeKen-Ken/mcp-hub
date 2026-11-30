@@ -41,6 +41,8 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
     );
     final selectedCount = pluginSync.selectedDirNames.length;
     final cachedCount = pluginSync.cachedPluginNames.length;
+    final canPush = selectedCount > 0 || pluginSync.hasLocalConfig;
+    final canApply = cachedCount > 0 || pluginSync.hasCachedConfig;
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -112,8 +114,8 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               tr(
-                '打包时自动排除 node_modules 与 .data；换机「应用到 Antigravity」仅覆盖同步插件（保留市场插件），缺依赖时自动执行 npm install --omit=dev。',
-                'Excludes node_modules & .data when packing; applying preserves marketplace plugins and auto-runs npm install --omit=dev when needed.',
+                '同步选中插件及配置（config.json、sidecars、plugin_data）；自动跳过 node_modules、bin/*.exe、backups、缓存与 accounts.json，应用时保留本机凭据/主机名并按需安装 npm 依赖。',
+                'Syncs selected plugins and config (config.json, sidecars, plugin_data); excludes node_modules, bin/*.exe, backups, caches, and accounts.json while preserving local credentials/hostname and auto-installing npm deps.',
               ),
               style: theme.textTheme.bodySmall,
             ),
@@ -243,14 +245,14 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                 ),
                 OutlinedButton.icon(
                   style: cloudStyle,
-                  onPressed: !supported || !webDavReady || busy || selectedCount == 0
+                  onPressed: !supported || !webDavReady || busy || !canPush
                       ? null
                       : () async {
                           final ok = await confirmRemoteOverwrite(
                             context,
                             scope: tr(
-                              'Antigravity 自研插件（$selectedCount 个）',
-                              'Antigravity plugins ($selectedCount)',
+                              'Antigravity 插件（$selectedCount 个）与配置',
+                              'Antigravity plugins ($selectedCount) & config',
                             ),
                             loadWarningBanner: () async {
                               final remoteMod =
@@ -278,7 +280,7 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                     minimumSize: const Size(0, 30),
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   ),
-                  onPressed: !supported || busy || cachedCount == 0
+                  onPressed: !supported || busy || !canApply
                       ? null
                       : () => _run(context, () => pluginSync.applyFromCache()),
                   icon: const Icon(Icons.install_desktop_outlined, size: 15),
@@ -295,6 +297,13 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
               label: tr('插件目录', 'Plugins dir'),
               displayPath: McpPaths.antigravityPluginsPath,
               directoryPath: McpPaths.antigravityPluginsPath,
+              enabled: supported,
+            ),
+            DirectoryPathRow(
+              label: tr('配置与数据', 'Config & data'),
+              displayPath:
+                  '${McpPaths.antigravityConfigJsonPath}  +  ${McpPaths.antigravityPluginDataPath}',
+              directoryPath: McpPaths.antigravityPluginDataPath,
               enabled: supported,
             ),
             DirectoryPathRow(
