@@ -1346,6 +1346,12 @@ class HubController extends ChangeNotifier {
   Future<SkillSyncResult> applyAntigravityPluginsFromCache() =>
       _maintenance.applyAntigravityPlugins();
 
+  Future<SkillSyncResult> forceApplyAntigravityPluginsFromCache() =>
+      _maintenance.applyAntigravityPlugins(deferColdWhenRunning: false);
+
+  Future<SkillSyncResult> restartAntigravityAndApplyPlugins() =>
+      _maintenance.restartAntigravityAndApplyPlugins();
+
   Future<OrphanSkillDeleteResult> cleanOrphanSkills({
     required List<OrphanSkillEntry> selectedEntries,
     String? deleteObsoleteCodexCachePath,

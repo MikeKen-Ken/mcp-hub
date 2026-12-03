@@ -126,8 +126,8 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               tr(
-                '同步选中插件及配置（config.json、sidecars、plugin_data）；自动跳过 node_modules、bin/*.exe、backups、缓存与 accounts.json，应用时保留本机凭据/主机名并按需安装 npm 依赖。',
-                'Syncs selected plugins and config (config.json, sidecars, plugin_data); excludes node_modules, bin/*.exe, backups, caches, and accounts.json while preserving local credentials/hostname and auto-installing npm deps.',
+                '按字节增量 Diff 同步插件及配置（config.json、sidecars、plugin_data）：无变动跳过不重启，纯声明插件热写即生效，仅带常驻进程/配置改动在运行中暂缓。',
+                'Byte-level incremental diff for plugins and config: skips unchanged items, hot-applies declarative plugins, and defers cold process/config updates while Antigravity is running.',
               ),
               style: theme.textTheme.bodySmall,
             ),
@@ -315,6 +315,153 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                 ),
               ],
             ),
+            if (pluginSync.hasPendingColdApply) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: scheme.tertiaryContainer.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: scheme.tertiary.withValues(alpha: 0.5),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.pending_actions_outlined,
+                          size: 16,
+                          color: scheme.onTertiaryContainer,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            tr(
+                              '检测到 Antigravity 正在运行：以下 ${pluginSync.pendingColdItems.length} 项已暂缓应用（关闭 Antigravity 后将自动应用）',
+                              'Antigravity is running: ${pluginSync.pendingColdItems.length} item(s) deferred (auto-applies once closed)',
+                            ),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onTertiaryContainer,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    for (final item in pluginSync.pendingColdItems)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 2),
+                        child: Text(
+                          '• ${item.label} — ${item.reason}',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onTertiaryContainer,
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 28),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                          ),
+                          onPressed: !supported || busy
+                              ? null
+                              : () => _run(
+                                  context,
+                                  hub.restartAntigravityAndApplyPlugins,
+                                ),
+                          icon: const Icon(Icons.restart_alt, size: 15),
+                          label: Text(
+                            tr(
+                              '平滑重启 Antigravity 并应用',
+                              'Restart Antigravity & Apply',
+                            ),
+                          ),
+                        ),
+                        OutlinedButton.icon(
+                          style: cloudStyle,
+                          onPressed: !supported || busy
+                              ? null
+                              : () => _run(
+                                  context,
+                                  hub.applyAntigravityPluginsFromCache,
+                                ),
+                          icon: const Icon(Icons.refresh, size: 15),
+                          label: Text(tr('重试应用', 'Retry Apply')),
+                        ),
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(0, 28),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                          ),
+                          onPressed: !supported || busy
+                              ? null
+                              : () => _run(
+                                  context,
+                                  hub.forceApplyAntigravityPluginsFromCache,
+                                ),
+                          icon: const Icon(Icons.bolt_outlined, size: 15),
+                          label: Text(
+                            tr('强制热写（诊断）', 'Force Write (Diagnose)'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            if (!thisBusy && pluginSync.lastFailureReasons.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: scheme.errorContainer.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: scheme.error.withValues(alpha: 0.5),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      tr(
+                        '写入失败明细（可复制排查）：',
+                        'Write failure diagnostics (selectable):',
+                      ),
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: scheme.onErrorContainer,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    SelectableText(
+                      pluginSync.lastFailureReasons
+                          .map((e) => '• $e')
+                          .join('\n'),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onErrorContainer,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             OpStatusBar(
               progress: thisBusy ? pluginSync.progress : null,
               errorMessage: thisBusy ? null : pluginSync.lastError,
