@@ -462,4 +462,220 @@ void main() {
       isTrue,
     );
   });
+
+  test('零变动快速路径：Antigravity 运行中且内容一致时直接跳过且不暂缓', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_plugin_nochange_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+    final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+    final layout = AntigravityConfigLayout(
+      homeDir: p.join(temp.path, 'home'),
+      configJsonPath: p.join(temp.path, 'home', 'config', 'config.json'),
+      sidecarsDir: p.join(temp.path, 'home', 'config', 'sidecars'),
+      pluginDataDir: p.join(temp.path, 'home', 'antigravity', 'plugin_data'),
+    );
+
+    // Identical cold plugin in cache and local
+    for (final root in [pluginsDir.path, cacheDir.path]) {
+      final dir = Directory(p.join(root, 'bat-runner'))..createSync(recursive: true);
+      File(p.join(dir.path, 'plugin.json')).writeAsStringSync('{"name":"bat-runner"}');
+      File(p.join(dir.path, 'mcp_config.json')).writeAsStringSync('{"mcpServers":{}}');
+    }
+    // Identical config.json in cache and local
+    final cachedCfgDir = Directory(p.join(cacheDir.path, AntigravityConfigSync.bundleDirName))
+      ..createSync(recursive: true);
+    const cfgRaw = '{"userSettings":{"themeMode":"THEME_MODE_DARK"}}';
+    File(p.join(cachedCfgDir.path, 'config.json')).writeAsStringSync(cfgRaw);
+    File(layout.configJsonPath)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync(cfgRaw);
+
+    final service = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+      configLayoutProvider: () => layout,
+      processDetector: AntigravityProcessDetector(
+        detectFn: () async => const AntigravityRuntimeStatus(
+          isRunning: true,
+          pids: [1234],
+        ),
+      ),
+      enableAutoApplyOnExit: false,
+    );
+    await service.initialize();
+
+    final res = await service.applyFromCache();
+    expect(res.ok, isTrue, reason: res.message);
+    expect(service.hasPendingColdApply, isFalse);
+    expect(service.lastFailureReasons, isEmpty);
+    expect(res.message, contains('无需重启'));
+  });
+
+  test('热/冷分层：运行中热插件即时写入，冷插件与 config.json 暂缓至退出后生效', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_plugin_layered_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+    final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+    final layout = AntigravityConfigLayout(
+      homeDir: p.join(temp.path, 'home'),
+      configJsonPath: p.join(temp.path, 'home', 'config', 'config.json'),
+      sidecarsDir: p.join(temp.path, 'home', 'config', 'sidecars'),
+      pluginDataDir: p.join(temp.path, 'home', 'antigravity', 'plugin_data'),
+    );
+
+    // Hot plugin (no sidecars, no mcp_config.json)
+    final hotCache = Directory(p.join(cacheDir.path, 'hot-skills'))..createSync();
+    File(p.join(hotCache.path, 'plugin.json')).writeAsStringSync('{"name":"hot-skills"}');
+
+    // Cold plugin (has mcp_config.json)
+    final coldCache = Directory(p.join(cacheDir.path, 'cold-mcp'))..createSync();
+    File(p.join(coldCache.path, 'plugin.json')).writeAsStringSync('{"name":"cold-mcp"}');
+    File(p.join(coldCache.path, 'mcp_config.json')).writeAsStringSync('{"mcpServers":{}}');
+
+    // Changed config.json
+    final cfgCache = Directory(p.join(cacheDir.path, AntigravityConfigSync.bundleDirName))
+      ..createSync(recursive: true);
+    File(p.join(cfgCache.path, 'config.json')).writeAsStringSync('{"plugins":{"cold-mcp":{"enabled":true}}}');
+    File(layout.configJsonPath)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync('{"plugins":{}}');
+
+    var running = true;
+    final service = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+      configLayoutProvider: () => layout,
+      processDetector: AntigravityProcessDetector(
+        detectFn: () async => AntigravityRuntimeStatus(isRunning: running),
+      ),
+      enableAutoApplyOnExit: false,
+    );
+    await service.initialize();
+
+    final whileRunning = await service.applyFromCache();
+    expect(whileRunning.ok, isTrue, reason: whileRunning.message);
+    // Hot plugin applied immediately
+    expect(File(p.join(pluginsDir.path, 'hot-skills', 'plugin.json')).existsSync(), isTrue);
+    // Cold plugin and config.json deferred
+    expect(File(p.join(pluginsDir.path, 'cold-mcp', 'plugin.json')).existsSync(), isFalse);
+    expect(service.hasPendingColdApply, isTrue);
+    expect(
+      service.pendingColdItems.map((e) => e.id),
+      containsAll(['cold-mcp', 'config.json']),
+    );
+
+    // Once Antigravity exits, re-applying finishes cold items and clears pending list
+    running = false;
+    final afterExit = await service.applyFromCache();
+    expect(afterExit.ok, isTrue, reason: afterExit.message);
+    expect(File(p.join(pluginsDir.path, 'cold-mcp', 'plugin.json')).existsSync(), isTrue);
+    expect(File(layout.configJsonPath).readAsStringSync(), contains('cold-mcp'));
+    expect(service.hasPendingColdApply, isFalse);
+  });
+
+  test('结构化失败原因诊断：精准暴露文件占用错误码与原因', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_plugin_diag_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final src = Directory(p.join(temp.path, 'src'))..createSync();
+    final dst = Directory(p.join(temp.path, 'dst'))..createSync();
+    File(p.join(src.path, 'server.mjs')).writeAsStringSync('console.log(1);');
+
+    final plan = await AntigravityDiffSync.computeDirectoryDiff(
+      sourceDir: src.path,
+      targetDir: dst.path,
+      isExcluded: (_, {required isDirectory}) => false,
+    );
+    final report = await AntigravityDiffSync.applyDirectoryDiff(
+      sourceDir: src.path,
+      targetDir: dst.path,
+      plan: plan,
+      itemLabel: 'bat-runner',
+      antigravityRunning: true,
+      copyFileFn: (_, _) async {
+        throw const FileSystemException(
+          'The process cannot access the file',
+          'server.mjs',
+          OSError('Sharing violation', 32),
+        );
+      },
+    );
+
+    expect(report.ok, isFalse);
+    expect(report.failures.length, 1);
+    expect(report.failures.first, contains('bat-runner/server.mjs'));
+    expect(report.failures.first, contains('Win32 error 32'));
+    expect(report.failures.first, contains('Antigravity 正在运行'));
+  });
+
+  test('平滑重启并应用：支持成功关停-写入-拉起与超时安全取消', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_plugin_restart_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+    final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+    final coldCache = Directory(p.join(cacheDir.path, 'cold-mcp'))..createSync();
+    File(p.join(coldCache.path, 'plugin.json')).writeAsStringSync('{"name":"cold-mcp"}');
+    File(p.join(coldCache.path, 'mcp_config.json')).writeAsStringSync('{"mcpServers":{}}');
+
+    // Case 1: close timeout -> aborts without writing
+    final timeoutService = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+      processDetector: AntigravityProcessDetector(
+        detectFn: () async => const AntigravityRuntimeStatus(
+          isRunning: true,
+          pids: [111],
+          executablePath: 'Antigravity.exe',
+        ),
+        requestGracefulCloseFn: () async => true,
+        pollInterval: const Duration(milliseconds: 5),
+        closeTimeout: const Duration(milliseconds: 15),
+      ),
+      enableAutoApplyOnExit: false,
+    );
+    await timeoutService.initialize();
+    final timeoutRes = await timeoutService.restartAntigravityAndApply();
+    expect(timeoutRes.ok, isFalse);
+    expect(timeoutRes.message, contains('未在'));
+    expect(File(p.join(pluginsDir.path, 'cold-mcp', 'plugin.json')).existsSync(), isFalse);
+
+    // Case 2: graceful close succeeds -> writes cold plugin and relaunches
+    var isRunning = true;
+    var launchedPath = '';
+    final okService = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+      processDetector: AntigravityProcessDetector(
+        detectFn: () async => AntigravityRuntimeStatus(
+          isRunning: isRunning,
+          pids: isRunning ? const [222] : const [],
+          executablePath: 'Antigravity.exe',
+        ),
+        requestGracefulCloseFn: () async {
+          isRunning = false;
+          return true;
+        },
+        launchFn: (exe) async {
+          launchedPath = exe;
+          return true;
+        },
+        pollInterval: const Duration(milliseconds: 5),
+        closeTimeout: const Duration(milliseconds: 50),
+      ),
+      enableAutoApplyOnExit: false,
+    );
+    await okService.initialize();
+    final okRes = await okService.restartAntigravityAndApply();
+    expect(okRes.ok, isTrue, reason: okRes.message);
+    expect(launchedPath, 'Antigravity.exe');
+    expect(File(p.join(pluginsDir.path, 'cold-mcp', 'plugin.json')).existsSync(), isTrue);
+    expect(okRes.message, contains('已自动重启 Antigravity'));
+  });
 }

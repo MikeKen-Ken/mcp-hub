@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -18,9 +19,11 @@ import '../../webdav/zip_package_meta.dart';
 import '../skill_sync/skill_sync_result.dart';
 import '../sync_status/sync_status.dart';
 import 'antigravity_config_sync.dart';
+import 'antigravity_diff_sync.dart';
 import 'antigravity_plugin_deps.dart';
 import 'antigravity_plugin_entry.dart';
 import 'antigravity_plugin_pack_filter.dart';
+import 'antigravity_process_detector.dart';
 
 /// Cross-machine WebDAV sync and non-destructive local deployment for
 /// Antigravity custom plugins (`~/.gemini/config/plugins/`) and config
@@ -37,6 +40,8 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     this.attemptStore,
     AntigravityPluginSelectionStore? selectionStore,
     AntigravityPluginDeps? depsInstaller,
+    AntigravityProcessDetector? processDetector,
+    bool? enableAutoApplyOnExit,
   }) : _pluginsDirProvider =
            pluginsDirProvider ?? (() => McpPaths.antigravityPluginsPath),
        _cacheDirProvider =
@@ -50,7 +55,14 @@ class AntigravityPluginSyncService extends ChangeNotifier {
        _zipCodec = zipCodec ?? const ZipDirectoryCodec(),
        _versionStore = versionStore ?? PackageVersionStore(),
        _selectionStore = selectionStore ?? AntigravityPluginSelectionStore(),
-       _depsInstaller = depsInstaller ?? const AntigravityPluginDeps();
+       _depsInstaller = depsInstaller ?? const AntigravityPluginDeps(),
+       _processDetector =
+           processDetector ??
+           (pluginsDirProvider != null
+               ? AntigravityProcessDetector.neverRunning()
+               : const AntigravityProcessDetector.desktopDefault()),
+       _enableAutoApplyOnExit =
+           enableAutoApplyOnExit ?? (pluginsDirProvider == null);
 
   final Future<WebDavConfig> Function() loadConfig;
   final String? Function() _pluginsDirProvider;
@@ -62,17 +74,25 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   final LastSyncAttemptStore? attemptStore;
   final AntigravityPluginSelectionStore _selectionStore;
   final AntigravityPluginDeps _depsInstaller;
+  final AntigravityProcessDetector _processDetector;
+  final bool _enableAutoApplyOnExit;
 
   SkillSyncStatus status = SkillSyncStatus.idle;
   List<AntigravityPluginInfo> plugins = const [];
   List<String> cachedPluginNames = const [];
   bool hasLocalConfig = false;
   bool hasCachedConfig = false;
+  bool isAntigravityRunning = false;
+  List<AntigravityPendingItem> pendingColdItems = const [];
+  List<String> lastFailureReasons = const [];
   DateTime? uploadedAt;
   SyncProgress? progress;
   String? lastMessage;
   String? lastError;
   bool _disposed = false;
+  Timer? _exitWatchTimer;
+
+  bool get hasPendingColdApply => pendingColdItems.isNotEmpty;
 
   void _notify() {
     if (!_disposed) notifyListeners();
@@ -81,6 +101,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _stopExitWatcher();
     super.dispose();
   }
 
@@ -402,11 +423,18 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       );
 
   /// Deploys cached plugins into `~/.gemini/config/plugins/<name>/` and cached
-  /// Antigravity config into `~/.gemini/` without touching unrelated marketplace
-  /// plugins, `.data/`, binaries, credentials, or `remoteControlHostname`.
+  /// Antigravity config into `~/.gemini/` using byte-level incremental diff and
+  /// hot/cold layering:
+  /// - Zero-change plugins/config are skipped (no restart needed).
+  /// - Declarative plugins without `sidecars/`, `mcp_config.json`, or binaries
+  ///   always hot-apply immediately.
+  /// - Cold plugins (`sidecars/` / `mcp_config.json` / native binaries) and
+  ///   config (`config.json` / `sidecars` / `plugin_data`) are deferred cleanly
+  ///   while Antigravity is running (unless [deferColdWhenRunning] is `false`).
   Future<SkillSyncResult> applyFromCache({
     bool autoInstallDeps = true,
     bool skipIfCacheEmpty = false,
+    bool deferColdWhenRunning = true,
   }) async {
     if (status == SkillSyncStatus.syncing) {
       return SkillSyncResult(
@@ -416,8 +444,9 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     }
     status = SkillSyncStatus.syncing;
     lastError = null;
+    lastFailureReasons = const [];
     progress = SyncProgress(
-      label: tr('正在应用 Antigravity 插件与配置', 'Applying Antigravity plugins & config'),
+      label: tr('正在比对 Antigravity 插件与配置差异', 'Diffing Antigravity plugins & config'),
     );
     _notify();
 
@@ -434,6 +463,8 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       );
       final cachedHasConfig = await Directory(cachedConfigDir).exists();
       if (cached.isEmpty && !cachedHasConfig) {
+        pendingColdItems = const [];
+        _stopExitWatcher();
         final msg = skipIfCacheEmpty
             ? ''
             : tr(
@@ -448,52 +479,266 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       }
 
       await Directory(pDir).create(recursive: true);
-      var totalFiles = 0;
-      var installedDeps = 0;
-      final depWarnings = <String>[];
 
+      final pluginPlans = <({
+        AntigravityPluginInfo info,
+        String targetDir,
+        FileDiffPlan diff,
+        bool needsDeps,
+        bool isCold,
+      })>[];
+
+      var unchangedPlugins = 0;
       for (final item in cached) {
         final targetPluginDir = p.join(pDir, item.dirName);
-        totalFiles += await _replacePluginPreservingRuntime(
+        final diff = await AntigravityDiffSync.computeDirectoryDiff(
+          sourceDir: item.path,
+          targetDir: targetPluginDir,
+          isExcluded: _isPluginPackExcluded,
+        );
+        final needsDeps =
+            autoInstallDeps && await _needsNpmInstall(item.path, targetPluginDir);
+        if (!diff.hasChanges && !needsDeps) {
+          unchangedPlugins += 1;
+          continue;
+        }
+        final isCold = await AntigravityDiffSync.isColdPlugin(
           sourcePluginDir: item.path,
           targetPluginDir: targetPluginDir,
+          diff: diff,
         );
-        if (autoInstallDeps) {
+        pluginPlans.add((
+          info: item,
+          targetDir: targetPluginDir,
+          diff: diff,
+          needsDeps: needsDeps,
+          isCold: isCold,
+        ));
+      }
+
+      final configLayout = _configLayoutProvider();
+      final configDiff = (cachedHasConfig && configLayout != null)
+          ? await AntigravityConfigSync.inspectLocalDiff(
+              sourceConfigBundleDir: cachedConfigDir,
+              layout: configLayout,
+            )
+          : AntigravityConfigDiffSummary.empty;
+
+      if (pluginPlans.isEmpty && !configDiff.hasChanges) {
+        isAntigravityRunning = (await _processDetector.detect()).isRunning;
+        pendingColdItems = const [];
+        lastFailureReasons = const [];
+        _stopExitWatcher();
+        await refreshLocalPlugins();
+        final msg = tr(
+          'Antigravity 插件与配置均已是最新（已跳过 ${cached.length} 个无变动插件，无需重启）',
+          'Antigravity plugins & config are already up to date (skipped ${cached.length} unchanged plugins; no restart needed)',
+        );
+        lastMessage = msg;
+        status = SkillSyncStatus.success;
+        progress = null;
+        _notify();
+        return SkillSyncResult(
+          ok: true,
+          packageCount: cached.length,
+          message: msg,
+        );
+      }
+
+      progress = SyncProgress(
+        label: tr('正在应用 Antigravity 插件与配置', 'Applying Antigravity plugins & config'),
+      );
+      _notify();
+
+      final runtime = await _processDetector.detect();
+      isAntigravityRunning = runtime.isRunning;
+
+      var totalFiles = 0;
+      var appliedPlugins = 0;
+      var installedDeps = 0;
+      final failureReasons = <String>[];
+      final nextPending = <AntigravityPendingItem>[];
+
+      for (final entry in pluginPlans) {
+        if (entry.isCold && runtime.isRunning && deferColdWhenRunning) {
+          nextPending.add(
+            AntigravityPendingItem(
+              id: entry.info.dirName,
+              label: '${entry.info.title} (${entry.info.dirName})',
+              reason: tr(
+                '含常驻 Sidecar / MCP 进程或二进制（${entry.diff.changeCount} 个文件待更新），运行中覆盖会触发文件锁或代码不同步',
+                'Uses persistent Sidecar/MCP process or native binaries (${entry.diff.changeCount} file changes); writing while running risks locks or stale code',
+              ),
+              changeCount: entry.diff.changeCount,
+            ),
+          );
+          continue;
+        }
+
+        final report = await AntigravityDiffSync.applyDirectoryDiff(
+          sourceDir: entry.info.path,
+          targetDir: entry.targetDir,
+          plan: entry.diff,
+          itemLabel: entry.info.dirName,
+          antigravityRunning: runtime.isRunning,
+        );
+        totalFiles += report.appliedFiles;
+        var itemFailed = !report.ok;
+        if (!report.ok) {
+          failureReasons.addAll(report.failures);
+        }
+
+        if (entry.needsDeps) {
           final depRes = await _depsInstaller.ensureDependenciesInstalled(
-            targetPluginDir,
+            entry.targetDir,
           );
           if (depRes.ran) {
             if (depRes.ok) {
               installedDeps += 1;
             } else if (depRes.message.isNotEmpty) {
-              depWarnings.add(depRes.message);
+              itemFailed = true;
+              failureReasons.add(depRes.message);
             }
           }
+        }
+
+        if (itemFailed) {
+          nextPending.add(
+            AntigravityPendingItem(
+              id: entry.info.dirName,
+              label: '${entry.info.title} (${entry.info.dirName})',
+              reason: report.failures.isNotEmpty
+                  ? report.failures.first
+                  : failureReasons.last,
+              changeCount: entry.diff.changeCount,
+            ),
+          );
+        } else {
+          appliedPlugins += 1;
         }
       }
 
       var appliedConfigFiles = 0;
-      final configLayout = _configLayoutProvider();
-      if (cachedHasConfig && configLayout != null) {
-        appliedConfigFiles = await AntigravityConfigSync.applyToLocal(
-          sourceConfigBundleDir: cachedConfigDir,
-          layout: configLayout,
-        );
-        totalFiles += appliedConfigFiles;
+      if (configDiff.hasChanges && configLayout != null) {
+        if (runtime.isRunning && deferColdWhenRunning) {
+          if (configDiff.configJsonChanged) {
+            nextPending.add(
+              AntigravityPendingItem(
+                id: 'config.json',
+                label: 'config.json',
+                reason: tr(
+                  'Antigravity 运行中，language_server 内存态会回写覆盖 config.json',
+                  'language_server holds config.json in memory and overwrites external edits while running',
+                ),
+                changeCount: 1,
+              ),
+            );
+          }
+          if (configDiff.sidecarsDiff.hasChanges) {
+            nextPending.add(
+              AntigravityPendingItem(
+                id: 'sidecars',
+                label: 'sidecars/',
+                reason: tr(
+                  '含 ${configDiff.sidecarsDiff.changeCount} 个 Sidecar 进程文件待同步',
+                  '${configDiff.sidecarsDiff.changeCount} Sidecar file changes awaiting sync',
+                ),
+                changeCount: configDiff.sidecarsDiff.changeCount,
+              ),
+            );
+          }
+          if (configDiff.pluginDataDiff.hasChanges) {
+            nextPending.add(
+              AntigravityPendingItem(
+                id: 'plugin_data',
+                label: 'plugin_data/',
+                reason: tr(
+                  '含 ${configDiff.pluginDataDiff.changeCount} 个运行中插件数据文件待同步',
+                  '${configDiff.pluginDataDiff.changeCount} active plugin_data changes awaiting sync',
+                ),
+                changeCount: configDiff.pluginDataDiff.changeCount,
+              ),
+            );
+          }
+        } else {
+          final cfgReport = await AntigravityConfigSync.applyDiffToLocal(
+            sourceConfigBundleDir: cachedConfigDir,
+            layout: configLayout,
+            diff: configDiff,
+            antigravityRunning: runtime.isRunning,
+          );
+          appliedConfigFiles = cfgReport.appliedFiles;
+          totalFiles += appliedConfigFiles;
+          if (!cfgReport.ok) {
+            failureReasons.addAll(cfgReport.failures);
+            nextPending.add(
+              AntigravityPendingItem(
+                id: 'antigravity-config',
+                label: tr('Antigravity 配置/数据', 'Antigravity config/data'),
+                reason: cfgReport.failures.first,
+                changeCount:
+                    (configDiff.configJsonChanged ? 1 : 0) +
+                    configDiff.sidecarsDiff.changeCount +
+                    configDiff.pluginDataDiff.changeCount,
+              ),
+            );
+          }
+        }
+      }
+
+      pendingColdItems = nextPending;
+      lastFailureReasons = failureReasons;
+      if (pendingColdItems.isNotEmpty && runtime.isRunning) {
+        _startExitWatcherIfEnabled();
+      } else {
+        _stopExitWatcher();
       }
 
       await refreshLocalPlugins();
-      final ok = depWarnings.isEmpty;
-      final warnText = depWarnings.isEmpty ? '' : '；${depWarnings.join('；')}';
-      final configHint = appliedConfigFiles > 0
-          ? tr('，应用配置 $appliedConfigFiles 个', ', applied $appliedConfigFiles config files')
-          : '';
-      final msg = tr(
-        '已应用 ${cached.length} 个 Antigravity 插件（$totalFiles 个文件$configHint，自动安装依赖 $installedDeps 个；已保留市场插件、二进制与本机凭据$warnText）',
-        'Applied ${cached.length} Antigravity plugins ($totalFiles files$configHint, installed deps for $installedDeps; marketplace plugins, binaries & credentials preserved$warnText)',
-      );
+
+      final ok = failureReasons.isEmpty;
+      final parts = <String>[];
+      if (appliedPlugins > 0 || appliedConfigFiles > 0) {
+        final cfgHint = appliedConfigFiles > 0
+            ? tr('（含配置 $appliedConfigFiles 个）', ' (incl. $appliedConfigFiles config files)')
+            : '';
+        final depsHint = installedDeps > 0
+            ? tr('，安装依赖 $installedDeps 个', ', installed deps for $installedDeps')
+            : '';
+        parts.add(
+          tr(
+            '已增量应用 $appliedPlugins 个插件 / $totalFiles 个文件$cfgHint$depsHint',
+            'Incrementally applied $appliedPlugins plugins / $totalFiles files$cfgHint$depsHint',
+          ),
+        );
+      }
+      if (unchangedPlugins > 0) {
+        parts.add(
+          tr('跳过 $unchangedPlugins 个无变动插件', 'skipped $unchangedPlugins unchanged'),
+        );
+      }
+      if (pendingColdItems.isNotEmpty && ok) {
+        parts.add(
+          tr(
+            '以下 ${pendingColdItems.length} 项因 Antigravity 运行中已暂缓（关闭后自动应用或点「平滑重启并应用」）',
+            '${pendingColdItems.length} cold item(s) deferred while Antigravity is running (auto-applies on exit or click Restart & Apply)',
+          ),
+        );
+      }
+      if (!ok) {
+        parts.add(
+          tr(
+            '失败原因（${failureReasons.length} 项）：${failureReasons.join('；')}',
+            'Failure reasons (${failureReasons.length}): ${failureReasons.join('; ')}',
+          ),
+        );
+      }
+
+      final msg = parts.isEmpty
+          ? tr('已应用 Antigravity 插件与配置', 'Applied Antigravity plugins & config')
+          : parts.join('；');
       lastMessage = msg;
-      lastError = ok ? null : warnText;
+      lastError = ok ? null : failureReasons.join('\n');
       status = ok ? SkillSyncStatus.success : SkillSyncStatus.error;
       progress = null;
       _notify();
@@ -506,6 +751,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     } catch (error) {
       lastError = '$error';
       lastMessage = lastError;
+      lastFailureReasons = [lastError!];
       status = SkillSyncStatus.error;
       progress = null;
       _notify();
@@ -513,24 +759,90 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     }
   }
 
-  Future<int> _replacePluginPreservingRuntime({
-    required String sourcePluginDir,
-    required String targetPluginDir,
+  /// Gracefully closes Antigravity (if running), applies all pending updates,
+  /// and relaunches Antigravity automatically.
+  Future<SkillSyncResult> restartAntigravityAndApply({
+    bool autoInstallDeps = true,
   }) async {
-    final target = Directory(targetPluginDir);
-    if (await target.exists()) {
-      await for (final entity in target.list(followLinks: false)) {
-        final name = p.basename(entity.path).toLowerCase();
-        if (name == '.data' || name == 'node_modules') continue;
-        await entity.delete(recursive: true);
-      }
-    } else {
-      await target.create(recursive: true);
+    if (status == SkillSyncStatus.syncing) {
+      return SkillSyncResult(
+        ok: false,
+        message: tr('已有插件同步任务进行中，请稍候', 'Plugin sync is already in progress'),
+      );
     }
-    return AntigravityPluginPackFilter.copyFilteredDirectory(
-      sourceDir: sourcePluginDir,
-      targetDir: targetPluginDir,
+
+    _stopExitWatcher();
+    SkillSyncResult? innerResult;
+    final restartRes = await _processDetector.restartAround(() async {
+      innerResult = await applyFromCache(
+        autoInstallDeps: autoInstallDeps,
+        deferColdWhenRunning: false,
+      );
+      return (ok: innerResult!.ok, message: innerResult!.message);
+    });
+
+    final runtime = await _processDetector.detect();
+    isAntigravityRunning = runtime.isRunning;
+
+    if (innerResult == null) {
+      lastError = restartRes.message;
+      lastMessage = restartRes.message;
+      lastFailureReasons = [restartRes.message];
+      status = SkillSyncStatus.error;
+      _notify();
+      return SkillSyncResult(ok: false, message: restartRes.message);
+    }
+
+    lastMessage = restartRes.message;
+    lastError = restartRes.ok ? null : (lastError ?? restartRes.message);
+    status = restartRes.ok ? SkillSyncStatus.success : SkillSyncStatus.error;
+    _notify();
+    return SkillSyncResult(
+      ok: restartRes.ok,
+      deployedFiles: innerResult!.deployedFiles,
+      packageCount: innerResult!.packageCount,
+      message: restartRes.message,
     );
+  }
+
+  static bool _isPluginPackExcluded(
+    List<String> relParts, {
+    required bool isDirectory,
+  }) {
+    if (relParts.isEmpty) return false;
+    return AntigravityPluginPackFilter.shouldSkipRelativePath(
+      p.posix.joinAll(relParts),
+    );
+  }
+
+  Future<bool> _needsNpmInstall(String sourceDir, String targetDir) async {
+    final srcPkg = File(p.join(sourceDir, 'package.json'));
+    final dstPkg = File(p.join(targetDir, 'package.json'));
+    final hasPkg = await srcPkg.exists() || await dstPkg.exists();
+    if (!hasPkg) return false;
+    return !await Directory(p.join(targetDir, 'node_modules')).exists();
+  }
+
+  void _startExitWatcherIfEnabled() {
+    if (!_enableAutoApplyOnExit || _disposed) return;
+    if (_exitWatchTimer != null && _exitWatchTimer!.isActive) return;
+    _exitWatchTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
+      if (_disposed || !hasPendingColdApply || status == SkillSyncStatus.syncing) {
+        if (!hasPendingColdApply) _stopExitWatcher();
+        return;
+      }
+      final runtime = await _processDetector.detect();
+      isAntigravityRunning = runtime.isRunning;
+      if (!runtime.isRunning) {
+        _stopExitWatcher();
+        await applyFromCache(deferColdWhenRunning: false);
+      }
+    });
+  }
+
+  void _stopExitWatcher() {
+    _exitWatchTimer?.cancel();
+    _exitWatchTimer = null;
   }
 
   Future<SkillSyncResult> _run({

@@ -66,15 +66,36 @@ class HubMaintenanceActions {
     return result;
   }
 
-  Future<SkillSyncResult> applyAntigravityPlugins() async {
+  Future<SkillSyncResult> applyAntigravityPlugins({
+    bool deferColdWhenRunning = true,
+  }) async {
+    final result = await logRecorder.runSkillSyncLogged(
+      category: OperationLogCategory.apply,
+      action: deferColdWhenRunning
+          ? tr('应用 Antigravity 插件与配置', 'Apply Antigravity plugins & config')
+          : tr(
+              '尝试直接写入 Antigravity 插件与配置',
+              'Force-apply Antigravity plugins & config',
+            ),
+      target: 'Antigravity',
+      run: () => antigravityPlugins.applyFromCache(
+        deferColdWhenRunning: deferColdWhenRunning,
+      ),
+    );
+    setMessage(result.message);
+    await refreshCounts();
+    return result;
+  }
+
+  Future<SkillSyncResult> restartAntigravityAndApplyPlugins() async {
     final result = await logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.apply,
       action: tr(
-        '应用 Antigravity 插件与配置',
-        'Apply Antigravity plugins & config',
+        '平滑重启 Antigravity 并应用更新',
+        'Restart Antigravity and apply updates',
       ),
       target: 'Antigravity',
-      run: () => antigravityPlugins.applyFromCache(),
+      run: () => antigravityPlugins.restartAntigravityAndApply(),
     );
     setMessage(result.message);
     await refreshCounts();

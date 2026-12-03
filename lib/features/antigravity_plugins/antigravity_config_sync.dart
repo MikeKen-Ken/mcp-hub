@@ -4,6 +4,27 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../../services/mcp_paths.dart';
+import 'antigravity_diff_sync.dart';
+
+/// Byte-level diff summary between cached `.antigravity-config` and local host.
+class AntigravityConfigDiffSummary {
+  const AntigravityConfigDiffSummary({
+    this.configJsonChanged = false,
+    this.nextConfigJson,
+    this.sidecarsDiff = FileDiffPlan.empty,
+    this.pluginDataDiff = FileDiffPlan.empty,
+  });
+
+  static const empty = AntigravityConfigDiffSummary();
+
+  final bool configJsonChanged;
+  final String? nextConfigJson;
+  final FileDiffPlan sidecarsDiff;
+  final FileDiffPlan pluginDataDiff;
+
+  bool get hasChanges =>
+      configJsonChanged || sidecarsDiff.hasChanges || pluginDataDiff.hasChanges;
+}
 
 /// 本机 Antigravity 配置文件与插件数据路径集合。
 class AntigravityConfigLayout {
@@ -323,38 +344,173 @@ abstract final class AntigravityConfigSync {
     return written;
   }
 
+  /// 对比缓存配置包与本机差异，供增量部署与冷/热分层判断使用。
+  static Future<AntigravityConfigDiffSummary> inspectLocalDiff({
+    required String sourceConfigBundleDir,
+    required AntigravityConfigLayout layout,
+  }) async {
+    if (!await Directory(sourceConfigBundleDir).exists()) {
+      return AntigravityConfigDiffSummary.empty;
+    }
+
+    var configChanged = false;
+    String? nextConfigJson;
+    final cachedConfig = File(p.join(sourceConfigBundleDir, configJsonRelative));
+    if (await cachedConfig.exists()) {
+      final dest = File(layout.configJsonPath);
+      final existing = await dest.exists() ? await dest.readAsString() : null;
+      final candidate = applyConfigJsonToTarget(
+        sourceRaw: await cachedConfig.readAsString(),
+        existingTargetRaw: existing,
+      );
+      if (existing == null || !_configContentEquals(existing, candidate)) {
+        configChanged = true;
+        nextConfigJson = candidate;
+      }
+    }
+
+    final sidecarsSrc = p.join(sourceConfigBundleDir, sidecarsRelative);
+    final sidecarsDiff = await Directory(sidecarsSrc).exists()
+        ? await AntigravityDiffSync.computeDirectoryDiff(
+            sourceDir: sidecarsSrc,
+            targetDir: layout.sidecarsDir,
+            isExcluded: isSidecarExcluded,
+          )
+        : FileDiffPlan.empty;
+
+    final pluginDataSrc = p.join(sourceConfigBundleDir, pluginDataRelative);
+    final pluginDataDiff = await Directory(pluginDataSrc).exists()
+        ? await AntigravityDiffSync.computeDirectoryDiff(
+            sourceDir: pluginDataSrc,
+            targetDir: layout.pluginDataDir,
+            isExcluded: isPluginDataExcluded,
+          )
+        : FileDiffPlan.empty;
+
+    return AntigravityConfigDiffSummary(
+      configJsonChanged: configChanged,
+      nextConfigJson: nextConfigJson,
+      sidecarsDiff: sidecarsDiff,
+      pluginDataDiff: pluginDataDiff,
+    );
+  }
+
+  /// 按 [diff] 增量应用配置，逐项捕获文件占用与权限错误并返回详细诊断。
+  static Future<DiffApplyReport> applyDiffToLocal({
+    required String sourceConfigBundleDir,
+    required AntigravityConfigLayout layout,
+    required AntigravityConfigDiffSummary diff,
+    required bool antigravityRunning,
+  }) async {
+    if (!diff.hasChanges) return const DiffApplyReport();
+
+    var written = 0;
+    var deleted = 0;
+    var unchanged =
+        diff.sidecarsDiff.unchangedCount + diff.pluginDataDiff.unchangedCount;
+    final failures = <String>[];
+
+    if (diff.configJsonChanged && diff.nextConfigJson != null) {
+      final dest = File(layout.configJsonPath);
+      try {
+        await dest.parent.create(recursive: true);
+        await dest.writeAsString(diff.nextConfigJson!, flush: true);
+        written += 1;
+      } catch (error) {
+        failures.add(
+          AntigravityDiffSync.describeApplyError(
+            error,
+            itemLabel: 'Antigravity 配置',
+            relativePath: configJsonRelative,
+            antigravityRunning: antigravityRunning,
+          ),
+        );
+      }
+    }
+
+    if (diff.sidecarsDiff.hasChanges) {
+      final report = await AntigravityDiffSync.applyDirectoryDiff(
+        sourceDir: p.join(sourceConfigBundleDir, sidecarsRelative),
+        targetDir: layout.sidecarsDir,
+        plan: diff.sidecarsDiff,
+        itemLabel: sidecarsRelative,
+        antigravityRunning: antigravityRunning,
+      );
+      written += report.writtenFiles;
+      deleted += report.deletedFiles;
+      failures.addAll(report.failures);
+    }
+
+    if (diff.pluginDataDiff.hasChanges) {
+      final report = await AntigravityDiffSync.applyDirectoryDiff(
+        sourceDir: p.join(sourceConfigBundleDir, pluginDataRelative),
+        targetDir: layout.pluginDataDir,
+        plan: diff.pluginDataDiff,
+        itemLabel: pluginDataRelative,
+        antigravityRunning: antigravityRunning,
+      );
+      written += report.writtenFiles;
+      deleted += report.deletedFiles;
+      failures.addAll(report.failures);
+    }
+
+    return DiffApplyReport(
+      writtenFiles: written,
+      deletedFiles: deleted,
+      unchangedFiles: unchanged,
+      failures: failures,
+    );
+  }
+
   /// 将缓存中的 [sourceConfigBundleDir] 应用到本机（保留本机排除的二进制、凭据、缓存与 `remoteControlHostname`）。
   static Future<int> applyToLocal({
     required String sourceConfigBundleDir,
     required AntigravityConfigLayout layout,
   }) async {
-    if (!await Directory(sourceConfigBundleDir).exists()) return 0;
-    var written = 0;
-
-    final cachedConfig = File(p.join(sourceConfigBundleDir, configJsonRelative));
-    if (await cachedConfig.exists()) {
-      final dest = File(layout.configJsonPath);
-      await dest.parent.create(recursive: true);
-      final existing = await dest.exists() ? await dest.readAsString() : null;
-      final next = applyConfigJsonToTarget(
-        sourceRaw: await cachedConfig.readAsString(),
-        existingTargetRaw: existing,
-      );
-      await dest.writeAsString(next, flush: true);
-      written += 1;
+    final diff = await inspectLocalDiff(
+      sourceConfigBundleDir: sourceConfigBundleDir,
+      layout: layout,
+    );
+    if (!diff.hasChanges) return 0;
+    final report = await applyDiffToLocal(
+      sourceConfigBundleDir: sourceConfigBundleDir,
+      layout: layout,
+      diff: diff,
+      antigravityRunning: false,
+    );
+    if (!report.ok) {
+      throw FileSystemException(report.failures.join('；'), layout.homeDir);
     }
+    return report.appliedFiles;
+  }
 
-    written += await _mirrorPreservingExcluded(
-      sourceDir: p.join(sourceConfigBundleDir, sidecarsRelative),
-      targetDir: layout.sidecarsDir,
-      isExcluded: isSidecarExcluded,
-    );
-    written += await _mirrorPreservingExcluded(
-      sourceDir: p.join(sourceConfigBundleDir, pluginDataRelative),
-      targetDir: layout.pluginDataDir,
-      isExcluded: isPluginDataExcluded,
-    );
-    return written;
+  static bool _configContentEquals(String a, String b) {
+    if (a.trim() == b.trim()) return true;
+    try {
+      return _jsonDeepEquals(jsonDecode(a), jsonDecode(b));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static bool _jsonDeepEquals(Object? a, Object? b) {
+    if (identical(a, b)) return true;
+    if (a is Map && b is Map) {
+      if (a.length != b.length) return false;
+      for (final entry in a.entries) {
+        if (!b.containsKey(entry.key)) return false;
+        if (!_jsonDeepEquals(entry.value, b[entry.key])) return false;
+      }
+      return true;
+    }
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!_jsonDeepEquals(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    return a == b;
   }
 
   /// 从备份还原时非破坏性合并到本机（保留本机多余设置、二进制、凭据与 `remoteControlHostname`）。
@@ -464,120 +620,5 @@ abstract final class AntigravityConfigSync {
       copied += 1;
     }
     return copied;
-  }
-
-  static Future<int> _mirrorPreservingExcluded({
-    required String sourceDir,
-    required String targetDir,
-    required bool Function(List<String> segments, {required bool isDirectory})
-    isExcluded,
-  }) async {
-    final source = Directory(sourceDir);
-    if (!await source.exists()) return 0;
-
-    await Directory(targetDir).create(recursive: true);
-    final copied = await _copyFilteredDir(
-      sourceDir: sourceDir,
-      targetDir: targetDir,
-      isExcluded: isExcluded,
-    );
-    await _pruneExtrasPreservingExcluded(
-      currentSourceDir: sourceDir,
-      currentTargetDir: targetDir,
-      targetRoot: targetDir,
-      isExcluded: isExcluded,
-    );
-    return copied;
-  }
-
-  static Future<void> _pruneExtrasPreservingExcluded({
-    required String currentSourceDir,
-    required String currentTargetDir,
-    required String targetRoot,
-    required bool Function(List<String> segments, {required bool isDirectory})
-    isExcluded,
-  }) async {
-    final target = Directory(currentTargetDir);
-    if (!await target.exists()) return;
-
-    await for (final entity in target.list(followLinks: false)) {
-      final name = p.basename(entity.path);
-      final relParts = p.split(p.relative(entity.path, from: targetRoot));
-      final isDir = entity is Directory;
-      if (isExcluded(relParts, isDirectory: isDir)) continue;
-
-      final counterpart = p.join(currentSourceDir, name);
-      if (isDir) {
-        if (!await Directory(counterpart).exists()) {
-          if (!await _containsExcludedDescendant(
-            dir: entity,
-            targetRoot: targetRoot,
-            isExcluded: isExcluded,
-          )) {
-            await entity.delete(recursive: true);
-          } else {
-            await _deleteNonExcludedInside(
-              dir: entity,
-              targetRoot: targetRoot,
-              isExcluded: isExcluded,
-            );
-          }
-        } else {
-          await _pruneExtrasPreservingExcluded(
-            currentSourceDir: counterpart,
-            currentTargetDir: entity.path,
-            targetRoot: targetRoot,
-            isExcluded: isExcluded,
-          );
-        }
-      } else if (entity is File) {
-        if (!await File(counterpart).exists()) {
-          await entity.delete();
-        }
-      }
-    }
-  }
-
-  static Future<bool> _containsExcludedDescendant({
-    required Directory dir,
-    required String targetRoot,
-    required bool Function(List<String> segments, {required bool isDirectory})
-    isExcluded,
-  }) async {
-    await for (final entity in dir.list(recursive: true, followLinks: false)) {
-      final relParts = p.split(p.relative(entity.path, from: targetRoot));
-      if (isExcluded(relParts, isDirectory: entity is Directory)) return true;
-    }
-    return false;
-  }
-
-  static Future<void> _deleteNonExcludedInside({
-    required Directory dir,
-    required String targetRoot,
-    required bool Function(List<String> segments, {required bool isDirectory})
-    isExcluded,
-  }) async {
-    await for (final entity in dir.list(followLinks: false)) {
-      final relParts = p.split(p.relative(entity.path, from: targetRoot));
-      final isDir = entity is Directory;
-      if (isExcluded(relParts, isDirectory: isDir)) continue;
-      if (isDir) {
-        if (!await _containsExcludedDescendant(
-          dir: entity,
-          targetRoot: targetRoot,
-          isExcluded: isExcluded,
-        )) {
-          await entity.delete(recursive: true);
-        } else {
-          await _deleteNonExcludedInside(
-            dir: entity,
-            targetRoot: targetRoot,
-            isExcluded: isExcluded,
-          );
-        }
-      } else if (entity is File) {
-        await entity.delete();
-      }
-    }
   }
 }
