@@ -126,8 +126,8 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               tr(
-                '按字节增量 Diff 同步插件及配置（config.json、sidecars、plugin_data）：无变动跳过不重启，纯声明插件热写即生效，仅带常驻进程/配置改动在运行中暂缓。',
-                'Byte-level incremental diff for plugins and config: skips unchanged items, hot-applies declarative plugins, and defers cold process/config updates while Antigravity is running.',
+                '按字节增量 Diff 直接写入插件及配置（config.json、sidecars、plugin_data）：无变动自动跳过，仅在遇到真实文件占用或写入失败时暂缓并展示原因。',
+                'Byte-level incremental diff writes plugins & config directly: skips unchanged files and only defers with exact diagnostics when a real file lock or write error occurs.',
               ),
               style: theme.textTheme.bodySmall,
             ),
@@ -339,10 +339,15 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            tr(
-                              '检测到 Antigravity 正在运行：以下 ${pluginSync.pendingColdItems.length} 项已暂缓应用（关闭 Antigravity 后将自动应用）',
-                              'Antigravity is running: ${pluginSync.pendingColdItems.length} item(s) deferred (auto-applies once closed)',
-                            ),
+                            pluginSync.lastFailureReasons.isNotEmpty
+                                ? tr(
+                                    '以下 ${pluginSync.pendingColdItems.length} 项写入失败并已暂缓（关闭 Antigravity 后将自动重试）',
+                                    '${pluginSync.pendingColdItems.length} item(s) failed to write and were deferred (auto-retries on exit)',
+                                  )
+                                : tr(
+                                    '检测到 Antigravity 正在运行：以下 ${pluginSync.pendingColdItems.length} 项已暂缓应用（关闭 Antigravity 后将自动应用）',
+                                    'Antigravity is running: ${pluginSync.pendingColdItems.length} item(s) deferred (auto-applies once closed)',
+                                  ),
                             style: theme.textTheme.bodySmall?.copyWith(
                               fontWeight: FontWeight.w600,
                               color: scheme.onTertiaryContainer,
@@ -399,25 +404,6 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                                 ),
                           icon: const Icon(Icons.refresh, size: 15),
                           label: Text(tr('重试应用', 'Retry Apply')),
-                        ),
-                        TextButton.icon(
-                          style: TextButton.styleFrom(
-                            minimumSize: const Size(0, 28),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 4,
-                            ),
-                          ),
-                          onPressed: !supported || busy
-                              ? null
-                              : () => _run(
-                                  context,
-                                  hub.forceApplyAntigravityPluginsFromCache,
-                                ),
-                          icon: const Icon(Icons.bolt_outlined, size: 15),
-                          label: Text(
-                            tr('强制热写（诊断）', 'Force Write (Diagnose)'),
-                          ),
                         ),
                       ],
                     ),
