@@ -67,16 +67,16 @@ class HubMaintenanceActions {
   }
 
   Future<SkillSyncResult> applyAntigravityPlugins({
-    bool deferColdWhenRunning = true,
+    bool deferColdWhenRunning = false,
   }) async {
     final result = await logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.apply,
       action: deferColdWhenRunning
-          ? tr('应用 Antigravity 插件与配置', 'Apply Antigravity plugins & config')
-          : tr(
-              '尝试直接写入 Antigravity 插件与配置',
-              'Force-apply Antigravity plugins & config',
-            ),
+          ? tr(
+              '保守应用 Antigravity 插件与配置',
+              'Apply Antigravity plugins & config (defer cold)',
+            )
+          : tr('应用 Antigravity 插件与配置', 'Apply Antigravity plugins & config'),
       target: 'Antigravity',
       run: () => antigravityPlugins.applyFromCache(
         deferColdWhenRunning: deferColdWhenRunning,

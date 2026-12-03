@@ -513,7 +513,55 @@ void main() {
     expect(res.message, contains('无需重启'));
   });
 
-  test('热/冷分层：运行中热插件即时写入，冷插件与 config.json 暂缓至退出后生效', () async {
+  test('默认直接增量热写：Antigravity 运行中时一次直接写入并附带非阻塞重启提示', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_plugin_direct_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+    final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+    final layout = AntigravityConfigLayout(
+      homeDir: p.join(temp.path, 'home'),
+      configJsonPath: p.join(temp.path, 'home', 'config', 'config.json'),
+      sidecarsDir: p.join(temp.path, 'home', 'config', 'sidecars'),
+      pluginDataDir: p.join(temp.path, 'home', 'antigravity', 'plugin_data'),
+    );
+
+    final hotCache = Directory(p.join(cacheDir.path, 'hot-skills'))..createSync();
+    File(p.join(hotCache.path, 'plugin.json')).writeAsStringSync('{"name":"hot-skills"}');
+
+    final coldCache = Directory(p.join(cacheDir.path, 'cold-mcp'))..createSync();
+    File(p.join(coldCache.path, 'plugin.json')).writeAsStringSync('{"name":"cold-mcp"}');
+    File(p.join(coldCache.path, 'mcp_config.json')).writeAsStringSync('{"mcpServers":{}}');
+
+    final cfgCache = Directory(p.join(cacheDir.path, AntigravityConfigSync.bundleDirName))
+      ..createSync(recursive: true);
+    File(p.join(cfgCache.path, 'config.json')).writeAsStringSync('{"plugins":{"cold-mcp":{"enabled":true}}}');
+    File(layout.configJsonPath)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync('{"plugins":{}}');
+
+    final service = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+      configLayoutProvider: () => layout,
+      processDetector: AntigravityProcessDetector(
+        detectFn: () async => const AntigravityRuntimeStatus(isRunning: true),
+      ),
+      enableAutoApplyOnExit: false,
+    );
+    await service.initialize();
+
+    final res = await service.applyFromCache();
+    expect(res.ok, isTrue, reason: res.message);
+    expect(File(p.join(pluginsDir.path, 'hot-skills', 'plugin.json')).existsSync(), isTrue);
+    expect(File(p.join(pluginsDir.path, 'cold-mcp', 'plugin.json')).existsSync(), isTrue);
+    expect(File(layout.configJsonPath).readAsStringSync(), contains('cold-mcp'));
+    expect(service.hasPendingColdApply, isFalse);
+    expect(res.message, contains('已直接写入'));
+  });
+
+  test('热/冷分层（保守模式）：运行中热插件即时写入，冷插件与 config.json 暂缓至退出后生效', () async {
     final temp = await Directory.systemTemp.createTemp('ag_plugin_layered_');
     addTearDown(() async => temp.delete(recursive: true));
 
@@ -556,7 +604,7 @@ void main() {
     );
     await service.initialize();
 
-    final whileRunning = await service.applyFromCache();
+    final whileRunning = await service.applyFromCache(deferColdWhenRunning: true);
     expect(whileRunning.ok, isTrue, reason: whileRunning.message);
     // Hot plugin applied immediately
     expect(File(p.join(pluginsDir.path, 'hot-skills', 'plugin.json')).existsSync(), isTrue);
@@ -570,7 +618,7 @@ void main() {
 
     // Once Antigravity exits, re-applying finishes cold items and clears pending list
     running = false;
-    final afterExit = await service.applyFromCache();
+    final afterExit = await service.applyFromCache(deferColdWhenRunning: true);
     expect(afterExit.ok, isTrue, reason: afterExit.message);
     expect(File(p.join(pluginsDir.path, 'cold-mcp', 'plugin.json')).existsSync(), isTrue);
     expect(File(layout.configJsonPath).readAsStringSync(), contains('cold-mcp'));

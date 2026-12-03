@@ -423,18 +423,19 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       );
 
   /// Deploys cached plugins into `~/.gemini/config/plugins/<name>/` and cached
-  /// Antigravity config into `~/.gemini/` using byte-level incremental diff and
-  /// hot/cold layering:
+  /// Antigravity config into `~/.gemini/` using byte-level incremental diff:
   /// - Zero-change plugins/config are skipped (no restart needed).
-  /// - Declarative plugins without `sidecars/`, `mcp_config.json`, or binaries
-  ///   always hot-apply immediately.
-  /// - Cold plugins (`sidecars/` / `mcp_config.json` / native binaries) and
-  ///   config (`config.json` / `sidecars` / `plugin_data`) are deferred cleanly
-  ///   while Antigravity is running (unless [deferColdWhenRunning] is `false`).
+  /// - By default (`deferColdWhenRunning: false`), attempts direct incremental
+  ///   writes for all changed plugins & config so 1-click sync succeeds when
+  ///   files are unlocked; only failing/locked items fall back to
+  ///   [pendingColdItems] with exact Win32 diagnostics.
+  /// - Pass `deferColdWhenRunning: true` to conservatively defer cold items
+  ///   (`sidecars/`, `mcp_config.json`, binaries, `config.json`, `plugin_data/`)
+  ///   before attempting writes while Antigravity is running.
   Future<SkillSyncResult> applyFromCache({
     bool autoInstallDeps = true,
     bool skipIfCacheEmpty = false,
-    bool deferColdWhenRunning = true,
+    bool deferColdWhenRunning = false,
   }) async {
     if (status == SkillSyncStatus.syncing) {
       return SkillSyncResult(
@@ -556,6 +557,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       var totalFiles = 0;
       var appliedPlugins = 0;
       var installedDeps = 0;
+      var wroteColdWhileRunning = false;
       final failureReasons = <String>[];
       final nextPending = <AntigravityPendingItem>[];
 
@@ -615,6 +617,9 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           );
         } else {
           appliedPlugins += 1;
+          if (entry.isCold && runtime.isRunning) {
+            wroteColdWhileRunning = true;
+          }
         }
       }
 
@@ -682,6 +687,8 @@ class AntigravityPluginSyncService extends ChangeNotifier {
                     configDiff.pluginDataDiff.changeCount,
               ),
             );
+          } else if (runtime.isRunning) {
+            wroteColdWhileRunning = true;
           }
         }
       }
@@ -722,6 +729,13 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           tr(
             '以下 ${pendingColdItems.length} 项因 Antigravity 运行中已暂缓（关闭后自动应用或点「平滑重启并应用」）',
             '${pendingColdItems.length} cold item(s) deferred while Antigravity is running (auto-applies on exit or click Restart & Apply)',
+          ),
+        );
+      } else if (ok && pendingColdItems.isEmpty && wroteColdWhileRunning) {
+        parts.add(
+          tr(
+            '检测到 Antigravity 运行中：已直接写入，如个别 Sidecar / 配置未立即生效可重启 Antigravity',
+            'Antigravity is running: written directly; restart Antigravity if Sidecar/config changes do not take effect immediately',
           ),
         );
       }
