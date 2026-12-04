@@ -55,6 +55,7 @@ class _HomeScreenState extends State<HomeScreen> {
       (hub) => hub.isWebDavReady,
     );
     final refreshCounts = context.read<HubController>().refreshCursorItemCounts;
+    final operationLogs = context.read<HubController>().operationLogs;
 
     return Scaffold(
       body: AnimatedSwitcher(
@@ -79,6 +80,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         serverCount: serverCount,
                         logFailureCount: failureCount,
                         webDavReady: webDavReady,
+                        operationLogs: operationLogs,
                         onOpenWebDavSettings: () => _selectDestination(
                           HubDestination.settings,
                           settingsTab: 1,

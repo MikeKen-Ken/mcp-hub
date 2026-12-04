@@ -13,7 +13,7 @@ import 'folder_resource_sync_card.dart';
 import 'hub_configuration_bulk_card.dart';
 import 'section_header.dart';
 
-/// 「同步中心」主视图：顶部 KPI 概览 + 三步同步流程 + 清单与文件夹资源矩阵 + 最近日志。
+/// 「同步中心」主视图：顶部 KPI 概览 + 三步同步流程 + 清单与文件夹资源矩阵。
 class SyncHubView extends StatelessWidget {
   const SyncHubView({
     super.key,
@@ -166,10 +166,6 @@ class SyncHubView extends StatelessWidget {
             SectionHeader(tr('Antigravity 专属插件（跨电脑同步）', 'Antigravity Plugins (Cross-PC Sync)')),
             const SizedBox(height: 10),
             const AntigravityPluginsSyncCard(),
-            const SizedBox(height: 20),
-            SectionHeader(tr('最近动态', 'Recent Activity')),
-            const SizedBox(height: 10),
-            RecentOperationLogsCard(onViewAll: onOpenLogs),
             const SizedBox(height: 16),
             Text(
               tr(

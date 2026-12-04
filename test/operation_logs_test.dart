@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mcp_hub/app.dart';
 import 'package:mcp_hub/common/app_locale.dart';
 import 'package:mcp_hub/controllers/hub_controller.dart';
 import 'package:mcp_hub/controllers/hub_maintenance_actions.dart';
@@ -339,6 +340,142 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('Open Code：失败（路径无效）'), findsOneWidget);
       expect(find.text('复制详情'), findsOneWidget);
+    });
+  });
+
+  group('SidebarRecentLogsPanel 侧边栏最近日志', () {
+    testWidgets('侧边栏展示空态并随日志写入实时更新，支持点击查看详情与跳转全部日志', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final store = OperationLogStore(persistToFile: false);
+      final recorder = OperationLogRecorder(store);
+      final hub = HubController(
+        initiallyLoading: false,
+        operationLogStore: store,
+      );
+      addTearDown(hub.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: hub,
+          child: const McpHubApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 首页不再在底部渲染冗余的 RecentOperationLogsCard
+      expect(find.byType(RecentOperationLogsCard), findsNothing);
+      expect(find.byType(SidebarRecentLogsPanel), findsOneWidget);
+      expect(find.text('最近日志'), findsOneWidget);
+      expect(find.textContaining('暂无操作记录'), findsOneWidget);
+
+      // 实时追加三条不同状态日志：成功、部分失败、失败
+      await recorder.record(
+        category: OperationLogCategory.sync,
+        action: '上传 Hub 配置',
+        target: 'WebDAV',
+        ok: true,
+        message: '已上传 8 个配置包',
+        pushedFiles: 8,
+        durationMs: 420,
+      );
+      await recorder.record(
+        category: OperationLogCategory.convert,
+        action: '转换文件夹资源',
+        target: '全部资源',
+        ok: false,
+        message: 'Codex：已转换 3 条；Open Code：失败（目录无权限）',
+        deployedFiles: 3,
+        durationMs: 180,
+      );
+      await recorder.record(
+        category: OperationLogCategory.apply,
+        action: '应用 Antigravity 插件',
+        target: 'Antigravity',
+        ok: false,
+        message: '目标进程占用，部分文件写入失败',
+        durationMs: 95,
+      );
+      await tester.pumpAndSettle();
+
+      final panelFinder = find.byType(SidebarRecentLogsPanel);
+      expect(find.textContaining('暂无操作记录'), findsNothing);
+      expect(
+        find.descendant(of: panelFinder, matching: find.text('全部 3')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: panelFinder, matching: find.text('上传 Hub 配置')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: panelFinder, matching: find.text('转换文件夹资源')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: panelFinder,
+          matching: find.text('应用 Antigravity 插件'),
+        ),
+        findsOneWidget,
+      );
+
+      // 点击某条日志打开详情弹窗
+      await tester.tap(
+        find.descendant(of: panelFinder, matching: find.text('转换文件夹资源')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('转换文件夹资源 · 全部资源'), findsOneWidget);
+      expect(find.textContaining('Open Code：失败（目录无权限）'), findsOneWidget);
+      expect(find.text('复制详情'), findsOneWidget);
+      expect(find.text('查看全部日志'), findsOneWidget);
+
+      // 点击「查看全部日志」跳转到日志中心页
+      await tester.tap(find.text('查看全部日志'));
+      await tester.pumpAndSettle();
+      expect(find.text('全部类型'), findsOneWidget);
+
+      // 切回同步中心，再直接点击侧边栏「全部 3」跳转
+      await tester.tap(find.text('同步中心').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('全部 3'));
+      await tester.pumpAndSettle();
+      expect(find.text('全部类型'), findsOneWidget);
+    });
+
+    testWidgets('窄窗口与矮桌面窗口下侧边栏自适应且无布局溢出', (tester) async {
+      final store = OperationLogStore(persistToFile: false);
+      final recorder = OperationLogRecorder(store);
+      await recorder.record(
+        category: OperationLogCategory.sync,
+        action: '下载 Skill',
+        target: 'Cursor',
+        ok: true,
+        message: '已下载 4 个文件',
+      );
+      final hub = HubController(
+        initiallyLoading: false,
+        operationLogStore: store,
+      );
+      addTearDown(hub.dispose);
+
+      await tester.binding.setSurfaceSize(const Size(640, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: hub,
+          child: const McpHubApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(SidebarRecentLogsPanel), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      await tester.binding.setSurfaceSize(const Size(1280, 420));
+      await tester.pumpAndSettle();
+      expect(find.byType(SidebarRecentLogsPanel), findsNothing);
+      expect(tester.takeException(), isNull);
     });
   });
 }
