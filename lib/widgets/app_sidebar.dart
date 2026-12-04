@@ -6,6 +6,7 @@ import '../common/app_motion.dart';
 import '../common/app_theme.dart';
 import '../common/app_theme_mode.dart';
 import '../features/app_update/app_update_screen.dart';
+import '../features/operation_logs/operation_logs.dart';
 
 enum HubDestination {
   sync,
@@ -46,6 +47,7 @@ class AppSidebar extends StatelessWidget {
     required this.logFailureCount,
     required this.webDavReady,
     required this.onOpenWebDavSettings,
+    this.operationLogs,
   });
 
   final HubDestination selected;
@@ -55,6 +57,7 @@ class AppSidebar extends StatelessWidget {
   final int logFailureCount;
   final bool webDavReady;
   final VoidCallback onOpenWebDavSettings;
+  final OperationLogStore? operationLogs;
 
   @override
   Widget build(BuildContext context) {
@@ -63,7 +66,7 @@ class AppSidebar extends StatelessWidget {
     final themePref = AppThemeMode.current;
 
     return Container(
-      width: compact ? 64 : 224,
+      width: compact ? 64 : 248,
       color: AppTheme.sidebarBg(context),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -104,32 +107,75 @@ class AppSidebar extends StatelessWidget {
                   ),
           ),
           const Divider(),
-          const SizedBox(height: 10),
           Expanded(
-            child: ListView(
-              padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 10),
-              children: [
-                for (final dest in HubDestination.values)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
-                    child: _SidebarNavItem(
-                      destination: dest,
-                      selected: dest == selected,
-                      compact: compact,
-                      badgeText: switch (dest) {
-                        HubDestination.mcp => '$serverCount',
-                        HubDestination.logs when logFailureCount > 0 =>
-                          '$logFailureCount',
-                        _ => null,
-                      },
-                      badgeAlert:
-                          dest == HubDestination.logs && logFailureCount > 0,
-                      onTap: () => onSelect(dest),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final showLogsPanel =
+                    !compact &&
+                    operationLogs != null &&
+                    constraints.maxHeight >= 300;
+                final navItems = <Widget>[
+                  for (final dest in HubDestination.values)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: _SidebarNavItem(
+                        destination: dest,
+                        selected: dest == selected,
+                        compact: compact,
+                        badgeText: switch (dest) {
+                          HubDestination.mcp => '$serverCount',
+                          HubDestination.logs when logFailureCount > 0 =>
+                            '$logFailureCount',
+                          _ => null,
+                        },
+                        badgeAlert:
+                            dest == HubDestination.logs && logFailureCount > 0,
+                        onTap: () => onSelect(dest),
+                      ),
                     ),
+                ];
+
+                if (showLogsPanel) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 10, 10, 8),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: navItems,
+                        ),
+                      ),
+                      const Divider(),
+                      Expanded(
+                        child: ListenableBuilder(
+                          listenable: operationLogs!,
+                          builder: (context, _) => SidebarRecentLogsPanel(
+                            entries: operationLogs!.entries,
+                            totalCount: operationLogs!.length,
+                            onOpenAll: () => onSelect(HubDestination.logs),
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                }
+
+                return ListView(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: compact ? 8 : 10,
+                    vertical: 10,
                   ),
-              ],
+                  children: navItems,
+                );
+              },
             ),
           ),
+          if (compact && operationLogs != null)
+            _CompactLatestLogIndicator(
+              operationLogs: operationLogs!,
+              onTap: () => onSelect(HubDestination.logs),
+            ),
           const Divider(),
           if (compact)
             Padding(
@@ -371,5 +417,55 @@ class _SidebarNavItem extends StatelessWidget {
     );
 
     return compact ? Tooltip(message: destination.label, child: item) : item;
+  }
+}
+
+class _CompactLatestLogIndicator extends StatelessWidget {
+  const _CompactLatestLogIndicator({
+    required this.operationLogs,
+    required this.onTap,
+  });
+
+  final OperationLogStore operationLogs;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: operationLogs,
+      builder: (context, _) {
+        final latest = operationLogs.latest;
+        final color = latest == null
+            ? scheme.onSurfaceVariant.withValues(alpha: 0.45)
+            : switch (latest.status) {
+                OperationLogStatus.success => AppTheme.success(context),
+                OperationLogStatus.partial => AppTheme.warning(context),
+                OperationLogStatus.failure => scheme.error,
+              };
+        final tooltip = latest == null
+            ? tr('暂无操作日志', 'No operation logs yet')
+            : '${latest.status.label} · ${latest.action}\n${latest.summary}';
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Center(
+            child: Tooltip(
+              message: tooltip,
+              child: IconButton(
+                onPressed: onTap,
+                icon: Container(
+                  width: 10,
+                  height: 10,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: color,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 }
