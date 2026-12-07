@@ -4,7 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:webdav_client/webdav_client.dart';
 
-import '../../common/writable_temp.dart';
+import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
 import '../../webdav/webdav_zip_transfer.dart';
@@ -17,10 +17,19 @@ class SkillFolderTransferResult {
   const SkillFolderTransferResult({
     required this.fileCount,
     this.uploadedAt,
+    this.skipped = false,
   });
 
   final int fileCount;
   final DateTime? uploadedAt;
+  final bool skipped;
+}
+
+class SkillFolderPushResult {
+  const SkillFolderPushResult({required this.fileCount, this.skipped = false});
+
+  final int fileCount;
+  final bool skipped;
 }
 
 /// WebDAV 与本地 Skill 文件夹之间的压缩包下载/上传/合并。
@@ -29,13 +38,21 @@ class SkillWebDavFolderSync {
     WebDavZipTransfer? zipTransfer,
     ZipDirectoryCodec? zipCodec,
     SkillFolderCopy? folderCopy,
+    PackageSyncStateStore? syncStateStore,
   }) : _zipTransfer = zipTransfer ?? WebDavZipTransfer(),
        _zipCodec = zipCodec ?? const ZipDirectoryCodec(),
-       _folderCopy = folderCopy ?? const SkillFolderCopy();
+       _folderCopy = folderCopy ?? const SkillFolderCopy(),
+       _syncStateStore = syncStateStore ?? PackageSyncStateStore();
 
   final WebDavZipTransfer _zipTransfer;
   final ZipDirectoryCodec _zipCodec;
   final SkillFolderCopy _folderCopy;
+  final PackageSyncStateStore _syncStateStore;
+  final Map<String, bool> _lastPushSkippedByResource = {};
+
+  bool consumePushSkipped(String resourceWireName) {
+    return _lastPushSkippedByResource.remove(resourceWireName) ?? false;
+  }
 
   Client? clientFor(WebDavConfig config) => _zipTransfer.clientFor(config);
 
@@ -75,17 +92,61 @@ class SkillWebDavFolderSync {
     required String resourceWireName,
     required String targetWireName,
     required String localDir,
+    bool force = false,
     void Function(int done, int total)? onProgress,
   }) async {
     onProgress?.call(0, 1);
     final zipRemote = remoteResourceZip(config, resourceWireName);
+    final scope = PackageSyncStateStore.scopeFor(config);
+    final remoteStat = await _safeReadRemoteStat(client, zipRemote);
+    final saved = _syncStateStore.get(resourceWireName);
+
+    if (!force &&
+        remoteStat?.fingerprint != null &&
+        saved != null &&
+        saved.configScope == scope &&
+        saved.cacheMatchesRemote &&
+        saved.remoteFingerprint == remoteStat!.fingerprint &&
+        saved.localCacheHash != null &&
+        await io.Directory(localDir).exists()) {
+      final cachedEntries = await _zipCodec.collectDirectoryEntries(
+        sourceDir: localDir,
+      );
+      final currentCacheHash = await _zipCodec.computeEntriesHash(cachedEntries);
+      if (currentCacheHash == saved.localCacheHash) {
+        onProgress?.call(1, 1);
+        return SkillFolderTransferResult(
+          fileCount: cachedEntries.length,
+          uploadedAt: remoteStat.modifiedAt,
+          skipped: true,
+        );
+      }
+    }
+
     final extracted = await _downloadZipToDir(
       client: client,
       remoteZip: zipRemote,
+      remoteStat: remoteStat,
       localDir: localDir,
       wipeTarget: true,
     );
     if (extracted != null) {
+      final newEntries = await _zipCodec.collectDirectoryEntries(
+        sourceDir: localDir,
+      );
+      final newCacheHash = await _zipCodec.computeEntriesHash(newEntries);
+      await _syncStateStore.save(
+        resourceWireName,
+        PackageSyncState(
+          configScope: scope,
+          lastUploadedHash: saved?.configScope == scope
+              ? saved?.lastUploadedHash
+              : null,
+          remoteFingerprint: remoteStat?.fingerprint,
+          localCacheHash: newCacheHash,
+          cacheMatchesRemote: true,
+        ),
+      );
       onProgress?.call(1, 1);
       return extracted;
     }
@@ -107,50 +168,88 @@ class SkillWebDavFolderSync {
     required String resourceWireName,
     required String targetWireName,
     required String localDir,
+    bool force = false,
+    bool allowSkipIfRemoteUnchanged = true,
     void Function(int done, int total)? onProgress,
   }) async {
     onProgress?.call(0, 1);
-    final staging = await WritableTemp.createDir(
-      'mcp_hub_merge_$resourceWireName',
+    final zipRemote = remoteResourceZip(config, resourceWireName);
+    final scope = PackageSyncStateStore.scopeFor(config);
+    final remoteStat = await _safeReadRemoteStat(client, zipRemote);
+    final saved = _syncStateStore.get(resourceWireName);
+
+    if (!force &&
+        allowSkipIfRemoteUnchanged &&
+        remoteStat?.fingerprint != null &&
+        saved != null &&
+        saved.configScope == scope &&
+        saved.remoteFingerprint == remoteStat!.fingerprint &&
+        await io.Directory(localDir).exists()) {
+      final localEntries = await _zipCodec.collectDirectoryEntries(
+        sourceDir: localDir,
+      );
+      onProgress?.call(1, 1);
+      return SkillFolderTransferResult(
+        fileCount: localEntries.length,
+        uploadedAt: remoteStat.modifiedAt,
+        skipped: true,
+      );
+    }
+
+    final extracted = await _downloadZipToDir(
+      client: client,
+      remoteZip: zipRemote,
+      remoteStat: remoteStat,
+      localDir: localDir,
+      wipeTarget: false,
+    );
+    if (extracted != null) {
+      final mergedEntries = await _zipCodec.collectDirectoryEntries(
+        sourceDir: localDir,
+      );
+      final mergedHash = await _zipCodec.computeEntriesHash(mergedEntries);
+      await _syncStateStore.save(
+        resourceWireName,
+        PackageSyncState(
+          configScope: scope,
+          lastUploadedHash: saved?.configScope == scope
+              ? saved?.lastUploadedHash
+              : null,
+          remoteFingerprint: remoteStat?.fingerprint,
+          localCacheHash: mergedHash,
+          cacheMatchesRemote: false,
+        ),
+      );
+      onProgress?.call(1, 1);
+      return extracted;
+    }
+
+    debugPrint('未找到 $zipRemote，回退旧目录树合并');
+    final staging = await io.Directory.systemTemp.createTemp(
+      'mcp_hub_merge_legacy_$resourceWireName',
     );
     try {
-      final zipRemote = remoteResourceZip(config, resourceWireName);
-      final extracted = await _downloadZipToDir(
+      await _pullLegacyTree(
         client: client,
-        remoteZip: zipRemote,
+        remoteDir: remoteResourceDir(
+          config,
+          resourceWireName,
+          targetWireName,
+        ),
         localDir: staging.path,
-        wipeTarget: true,
+        onProgress: onProgress,
       );
-      if (extracted == null) {
-        debugPrint('未找到 $zipRemote，回退旧目录树合并');
-        await _pullLegacyTree(
-          client: client,
-          remoteDir: remoteResourceDir(
-            config,
-            resourceWireName,
-            targetWireName,
-          ),
-          localDir: staging.path,
-          onProgress: onProgress,
-        );
-      }
       await io.Directory(localDir).create(recursive: true);
       if (!await staging.exists()) {
         onProgress?.call(1, 1);
-        return SkillFolderTransferResult(
-          fileCount: 0,
-          uploadedAt: extracted?.uploadedAt,
-        );
+        return const SkillFolderTransferResult(fileCount: 0);
       }
       final copied = await _folderCopy.copyContents(
         sourceDir: staging.path,
         targetDir: localDir,
       );
       onProgress?.call(1, 1);
-      return SkillFolderTransferResult(
-        fileCount: copied.copiedFiles,
-        uploadedAt: extracted?.uploadedAt,
-      );
+      return SkillFolderTransferResult(fileCount: copied.copiedFiles);
     } finally {
       try {
         if (await staging.exists()) await staging.delete(recursive: true);
@@ -166,74 +265,131 @@ class SkillWebDavFolderSync {
     required String localDir,
     void Function(int done, int total)? onProgress,
   }) async {
+    final result = await pushFolderDetailed(
+      client: client,
+      config: config,
+      resourceWireName: resourceWireName,
+      localDir: localDir,
+      onProgress: onProgress,
+    );
+    return result.fileCount;
+  }
+
+  Future<SkillFolderPushResult> pushFolderDetailed({
+    required Client client,
+    required WebDavConfig config,
+    required String resourceWireName,
+    required String localDir,
+    bool force = false,
+    void Function(int done, int total)? onProgress,
+  }) async {
+    _lastPushSkippedByResource.remove(resourceWireName);
     onProgress?.call(0, 2);
     final local = io.Directory(localDir);
     if (!await local.exists()) {
       await local.create(recursive: true);
     }
-    final zipFile = await _zipTransfer.createTempFile(
-      'mcp_hub_$resourceWireName',
-      '.zip',
+
+    final entries = await _zipCodec.collectDirectoryEntries(
+      sourceDir: localDir,
     );
-    try {
-      final meta = ZipPackageMeta(uploadedAt: DateTime.now().toUtc());
-      await _zipCodec.packDirectory(
-        sourceDir: localDir,
-        zipPath: zipFile.path,
-        extraEntries: {ZipPackageMeta.entryName: meta.toUtf8Json()},
-      );
-      onProgress?.call(1, 2);
-      await _zipTransfer.uploadFile(
-        client: client,
-        localPath: zipFile.path,
-        remotePath: remoteResourceZip(config, resourceWireName),
-      );
-      onProgress?.call(2, 2);
-      return await _countPackedFiles(localDir);
-    } finally {
-      try {
-        if (await zipFile.exists()) await zipFile.delete();
-      } catch (_) {}
+    final localHash = await _zipCodec.computeEntriesHash(entries);
+    final scope = PackageSyncStateStore.scopeFor(config);
+    final remoteZip = remoteResourceZip(config, resourceWireName);
+    final saved = _syncStateStore.get(resourceWireName);
+
+    if (!force &&
+        saved != null &&
+        saved.configScope == scope &&
+        saved.lastUploadedHash == localHash &&
+        saved.remoteFingerprint != null) {
+      final remoteStat = await _safeReadRemoteStat(client, remoteZip);
+      if (remoteStat?.fingerprint != null &&
+          remoteStat!.fingerprint == saved.remoteFingerprint) {
+        _lastPushSkippedByResource[resourceWireName] = true;
+        onProgress?.call(2, 2);
+        return SkillFolderPushResult(fileCount: entries.length, skipped: true);
+      }
     }
+
+    final meta = ZipPackageMeta(uploadedAt: DateTime.now().toUtc());
+    final packed = await _zipCodec.packEntriesToBytes(
+      entries: entries,
+      extraEntries: {ZipPackageMeta.entryName: meta.toUtf8Json()},
+    );
+    onProgress?.call(1, 2);
+    await _zipTransfer.uploadBytes(
+      client: client,
+      bytes: packed.bytes,
+      remotePath: remoteZip,
+    );
+    final afterStat = await _safeReadRemoteStat(
+      client,
+      remoteZip,
+      forceRefresh: true,
+    );
+    await _syncStateStore.save(
+      resourceWireName,
+      PackageSyncState(
+        configScope: scope,
+        lastUploadedHash: localHash,
+        remoteFingerprint: afterStat?.fingerprint,
+        localCacheHash: saved?.configScope == scope
+            ? saved?.localCacheHash
+            : null,
+        cacheMatchesRemote: saved?.configScope == scope
+            ? (saved?.cacheMatchesRemote ?? false)
+            : false,
+      ),
+    );
+    _lastPushSkippedByResource[resourceWireName] = false;
+    onProgress?.call(2, 2);
+    return SkillFolderPushResult(fileCount: packed.fileCount);
   }
 
   Future<SkillFolderTransferResult?> _downloadZipToDir({
     required Client client,
     required String remoteZip,
+    required RemoteFileStat? remoteStat,
     required String localDir,
     required bool wipeTarget,
   }) async {
-    final remoteModified = await _zipTransfer.readRemoteModifiedAt(
-      client: client,
-      remotePath: remoteZip,
-    );
+    final remoteModified =
+        remoteStat?.modifiedAt ??
+        await _zipTransfer.readRemoteModifiedAt(
+          client: client,
+          remotePath: remoteZip,
+        );
     final bytes = await _zipTransfer.downloadBytes(
       client: client,
       remotePath: remoteZip,
     );
     if (bytes == null) return null;
-    final meta = ZipPackageMeta.fromArchiveBytes(bytes);
-    final files = await _zipCodec.extractBytes(
+    final extracted = await _zipCodec.extractBytesWithMeta(
       zipBytes: bytes,
       targetDir: localDir,
       wipeTarget: wipeTarget,
     );
     return SkillFolderTransferResult(
-      fileCount: files,
-      uploadedAt: meta?.uploadedAt ?? remoteModified,
+      fileCount: extracted.fileCount,
+      uploadedAt: extracted.meta?.uploadedAt ?? remoteModified,
     );
   }
 
-  Future<int> _countPackedFiles(String localDir) async {
-    final dir = io.Directory(localDir);
-    if (!await dir.exists()) return 0;
-    var count = 0;
-    await for (final entity in dir.list(recursive: true, followLinks: false)) {
-      if (entity is! io.File) continue;
-      if (p.basename(entity.path).startsWith('.')) continue;
-      count += 1;
+  Future<RemoteFileStat?> _safeReadRemoteStat(
+    Client client,
+    String remotePath, {
+    bool forceRefresh = false,
+  }) async {
+    try {
+      return await _zipTransfer.readRemoteStat(
+        client: client,
+        remotePath: remotePath,
+        forceRefresh: forceRefresh,
+      );
+    } catch (_) {
+      return null;
     }
-    return count;
   }
 
   /// 旧 `{remote}/{resource}/cursor` 目录树，仅当压缩包不存在时使用。

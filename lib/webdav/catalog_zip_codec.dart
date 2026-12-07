@@ -15,20 +15,24 @@ class CatalogZipCodec {
 
   final ZipDirectoryCodec _zipCodec;
 
+  Future<Uint8List> encodeDocumentBytes(CatalogSyncDocument doc) {
+    final jsonUtf8 = utf8.encode(
+      const JsonEncoder.withIndent('  ').convert(doc.toJson()),
+    );
+    return _zipCodec.packJsonEntry(
+      entryName: WebDavZipPaths.catalogEntryName,
+      jsonUtf8: jsonUtf8,
+    );
+  }
+
   Future<void> writeDocument({
     required CatalogSyncDocument doc,
     required String zipPath,
   }) async {
-    final jsonUtf8 = utf8.encode(
-      const JsonEncoder.withIndent('  ').convert(doc.toJson()),
-    );
-    final bytes = await _zipCodec.packJsonEntry(
-      entryName: WebDavZipPaths.catalogEntryName,
-      jsonUtf8: jsonUtf8,
-    );
+    final bytes = await encodeDocumentBytes(doc);
     final out = File(zipPath);
     await out.parent.create(recursive: true);
-    await out.writeAsBytes(bytes, flush: true);
+    await out.writeAsBytes(bytes, flush: false);
   }
 
   Future<CatalogSyncDocument> readDocument(String zipPath) async {

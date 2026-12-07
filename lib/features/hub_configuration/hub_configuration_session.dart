@@ -21,6 +21,7 @@ class HubConfigurationSession extends ChangeNotifier {
     required this._currentMessage,
     required this._setMessage,
     this._logRecorder,
+    this._prefetchRemoteIndex,
   });
 
   final WebDavSyncService _webDav;
@@ -30,6 +31,7 @@ class HubConfigurationSession extends ChangeNotifier {
   final String? Function() _currentMessage;
   final void Function(String message) _setMessage;
   final OperationLogRecorder? _logRecorder;
+  final Future<void> Function()? _prefetchRemoteIndex;
 
   bool busy = false;
 
@@ -40,6 +42,7 @@ class HubConfigurationSession extends ChangeNotifier {
         webDav: _webDav,
         skillSync: _skillSync,
         antigravityPlugins: _antigravityPlugins,
+        beforeSync: _prefetchRemoteIndex,
       ),
     );
   }
@@ -51,6 +54,7 @@ class HubConfigurationSession extends ChangeNotifier {
         webDav: _webDav,
         skillSync: _skillSync,
         antigravityPlugins: _antigravityPlugins,
+        beforeSync: _prefetchRemoteIndex,
       ),
     );
   }
@@ -62,6 +66,7 @@ class HubConfigurationSession extends ChangeNotifier {
         webDav: _webDav,
         skillSync: _skillSync,
         antigravityPlugins: _antigravityPlugins,
+        beforeSync: _prefetchRemoteIndex,
       ),
     );
   }

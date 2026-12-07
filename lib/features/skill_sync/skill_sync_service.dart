@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -8,6 +10,7 @@ import '../../common/package_time.dart';
 import '../../common/sync_progress.dart';
 import '../../common/writable_temp.dart';
 import '../../services/mcp_paths.dart';
+import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/package_version_store.dart';
 import '../../webdav/webdav_config.dart';
 import '../sync_status/sync_status.dart';
@@ -46,10 +49,13 @@ class SkillSyncService extends ChangeNotifier {
     CursorToCodexHooksConverter? hooksConverter,
     CursorHooksBundle? hooksBundle,
     PackageVersionStore? versionStore,
+    PackageSyncStateStore? syncStateStore,
     this._attemptStore,
     @visibleForTesting this.cachePathResolver,
     @visibleForTesting this.deployPathResolver,
-  }) : _folderSync = folderSync ?? SkillWebDavFolderSync(),
+  }) : _folderSync =
+           folderSync ??
+           SkillWebDavFolderSync(syncStateStore: syncStateStore),
        _folderCopy = folderCopy ?? const SkillFolderCopy(),
        _hooksBundle = hooksBundle ?? const CursorHooksBundle(),
        _conversion = ResourceConversion(
@@ -602,24 +608,30 @@ class SkillSyncService extends ChangeNotifier {
             ' (remote version ${formatPackageTime(pulled.uploadedAt)})',
           );
     final noOp = pulled.fileCount == 0 && pulled.uploadedAt == null;
+    final skipHint = pulled.skipped ? tr('（无变动已跳过）', ' (unchanged, skipped)') : '';
     return SkillSyncResult(
       ok: true,
       target: target,
-      pulledFiles: pulled.fileCount,
+      pulledFiles: pulled.skipped ? 0 : pulled.fileCount,
       packageCount: packages,
-      recordAttempt: !noOp,
-      message: tr(
-        '已将 Cursor ${resource.label} 压缩包下载到缓存：'
-            '${pulled.fileCount} 个文件'
-            '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
-            '$versionHint'
-            ' → $cachePath（正式目录未动，请按需点击「应用到 Cursor」）',
-        'Downloaded the Cursor ${resource.label} archive to the cache: '
-            '${pulled.fileCount} files'
-            '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
-            '$versionHint'
-            ' → $cachePath (official directory unchanged; use “Apply to Cursor”)',
-      ),
+      recordAttempt: !noOp && !pulled.skipped,
+      message: pulled.skipped
+          ? tr(
+              'Cursor ${resource.label} 无变动，已跳过下载$skipHint（本地缓存 ${pulled.fileCount} 个文件）',
+              'Cursor ${resource.label} unchanged; download skipped (${pulled.fileCount} cached files)',
+            )
+          : tr(
+              '已将 Cursor ${resource.label} 压缩包下载到缓存：'
+                  '${pulled.fileCount} 个文件'
+                  '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
+                  '$versionHint'
+                  ' → $cachePath（正式目录未动，请按需点击「应用到 Cursor」）',
+              'Downloaded the Cursor ${resource.label} archive to the cache: '
+                  '${pulled.fileCount} files'
+                  '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
+                  '$versionHint'
+                  ' → $cachePath (official directory unchanged; use “Apply to Cursor”)',
+            ),
     );
   }
 
@@ -644,6 +656,7 @@ class SkillSyncService extends ChangeNotifier {
     }
     // Seed unsynced local official Cursor items into cache first so that a
     // subsequent "Apply to Cursor" mirror never deletes local-only additions.
+    final cacheExistedBeforeSeed = await Directory(cachePath).exists();
     await _seedCacheFromOfficialCursor(resource, target, cachePath);
     final merged = await _folderSync.mergeFolder(
       client: client,
@@ -651,6 +664,7 @@ class SkillSyncService extends ChangeNotifier {
       resourceWireName: resource.wireName,
       targetWireName: target.wireName,
       localDir: cachePath,
+      allowSkipIfRemoteUnchanged: cacheExistedBeforeSeed,
       onProgress: (done, total) =>
           _reportProgress(tr('正在合并 ${resource.label}', 'Merging ${resource.label}'), done, total),
     );
@@ -667,20 +681,26 @@ class SkillSyncService extends ChangeNotifier {
     return SkillSyncResult(
       ok: true,
       target: target,
-      pulledFiles: merged.fileCount,
+      pulledFiles: merged.skipped ? 0 : merged.fileCount,
       packageCount: packages,
-      message: tr(
-        '已将 Cursor ${resource.label} 合并到缓存：'
-            '写入 ${merged.fileCount} 个文件'
-            '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
-            '$versionHint'
-            ' → $cachePath（保留缓存原有项；正式目录未动）',
-        'Merged Cursor ${resource.label} into the cache: '
-            '${merged.fileCount} files written'
-            '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
-            '$versionHint'
-            ' → $cachePath (extra cache items were kept; official directory unchanged)',
-      ),
+      recordAttempt: !merged.skipped,
+      message: merged.skipped
+          ? tr(
+              '远端 Cursor ${resource.label} 无变动，已跳过下载（已保留本地缓存与增量项）',
+              'Remote Cursor ${resource.label} unchanged; download skipped (local cache & additions kept)',
+            )
+          : tr(
+              '已将 Cursor ${resource.label} 合并到缓存：'
+                  '写入 ${merged.fileCount} 个文件'
+                  '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
+                  '$versionHint'
+                  ' → $cachePath（保留缓存原有项；正式目录未动）',
+              'Merged Cursor ${resource.label} into the cache: '
+                  '${merged.fileCount} files written'
+                  '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
+                  '$versionHint'
+                  ' → $cachePath (extra cache items were kept; official directory unchanged)',
+            ),
     );
   }
 
@@ -845,7 +865,7 @@ class SkillSyncService extends ChangeNotifier {
         config,
         resource.wireName,
       );
-      final pushed = await _folderSync.pushFolder(
+      final pushedCount = await _folderSync.pushFolder(
         client: client,
         config: config,
         resourceWireName: resource.wireName,
@@ -853,22 +873,36 @@ class SkillSyncService extends ChangeNotifier {
         onProgress: (done, total) =>
             _reportProgress(tr('正在上传 ${resource.label}', 'Uploading ${resource.label}'), done, total),
       );
-      final uploadedAt = DateTime.now().toUtc();
-      await _rememberPackageUploadedAt(resource, uploadedAt);
+      final skipped = _folderSync.consumePushSkipped(resource.wireName);
       final packages = resource == AgentResourceKind.skill
           ? await _folderCopy.countSkillPackages(localDir)
           : 0;
+      if (skipped) {
+        return SkillSyncResult(
+          ok: true,
+          target: target,
+          pushedFiles: 0,
+          packageCount: packages,
+          recordAttempt: false,
+          message: tr(
+            '${resource.label} 无变动，已跳过上传（$pushedCount 个文件）',
+            '${resource.label} unchanged; upload skipped ($pushedCount files)',
+          ),
+        );
+      }
+      final uploadedAt = DateTime.now().toUtc();
+      await _rememberPackageUploadedAt(resource, uploadedAt);
       return SkillSyncResult(
         ok: true,
         target: target,
-        pushedFiles: pushed,
+        pushedFiles: pushedCount,
         packageCount: packages,
         message: tr(
-          '已从 Cursor 正式目录打包并上传 ${resource.label}：$pushed 个文件'
+          '已从 Cursor 正式目录打包并上传 ${resource.label}：$pushedCount 个文件'
               '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
               '（版本 ${formatPackageTime(uploadedAt)}）'
               ' → $remoteZip（已覆盖同名压缩包）',
-          'Packaged and uploaded ${resource.label} from the official Cursor directory: $pushed files'
+          'Packaged and uploaded ${resource.label} from the official Cursor directory: $pushedCount files'
               '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
               ' (version ${formatPackageTime(uploadedAt)})'
               ' → $remoteZip (same-name archive replaced)',
@@ -898,45 +932,90 @@ class SkillSyncService extends ChangeNotifier {
       null,
       () async {
         final kinds = resource == null ? AgentResourceKind.values : [resource];
+        final tasks = <({AgentResourceKind kind, SkillTarget target})>[
+          for (final kind in kinds)
+            for (final target in kind.webDavTargets)
+              (kind: kind, target: target),
+        ];
+        if (tasks.isEmpty) {
+          return SkillSyncResult(ok: true, message: emptyMessage);
+        }
+
+        final outcomes = List<({SkillSyncResult? result, Object? error})?>.filled(
+          tasks.length,
+          null,
+        );
+        var completed = 0;
+        final queue = Queue<int>.from(List.generate(tasks.length, (i) => i));
+        final workerCount = tasks.length < 3 ? tasks.length : 3;
+        _reportProgress(activity, 0, tasks.length);
+
+        Future<void> worker() async {
+          while (queue.isNotEmpty) {
+            final index = queue.removeFirst();
+            final task = tasks[index];
+            try {
+              final res = await each(task.kind, task.target);
+              outcomes[index] = (result: res, error: null);
+            } catch (error) {
+              outcomes[index] = (result: null, error: error);
+            } finally {
+              completed += 1;
+              _reportProgress(
+                '$activity ${task.kind.label}',
+                completed,
+                tasks.length,
+              );
+            }
+          }
+        }
+
+        await Future.wait(List.generate(workerCount, (_) => worker()));
+
         var pulledFiles = 0;
         var pushedFiles = 0;
         var deployedFiles = 0;
         var packageCount = 0;
         final parts = <String>[];
         var allOk = true;
-        var any = false;
-        for (final kind in kinds) {
-          for (final target in kind.webDavTargets) {
-            any = true;
-            try {
-              final one = await each(kind, target);
-              pulledFiles += one.pulledFiles;
-              pushedFiles += one.pushedFiles;
-              deployedFiles += one.deployedFiles;
-              packageCount += one.packageCount;
-              parts.add(one.message);
-              if (!one.ok) allOk = false;
-              _rememberResourceOutcome(kind, one.ok, one.message);
-              await recordResourceWebDavAttempt(
-                store: _attemptStore,
-                activity: activity,
-                packageKey: kind.wireName,
-                ok: one.ok,
-                recordAttempt: one.recordAttempt,
-              );
-            } catch (error) {
-              allOk = false;
-              parts.add(tr('${kind.label}/${target.label}：失败（$error）', '${kind.label}/${target.label}: failed ($error)'));
-              debugPrint('$activity ${kind.label} ${target.label} 失败: $error');
-              _rememberResourceOutcome(kind, false, '$error');
-              await recordResourceWebDavAttempt(
-                store: _attemptStore,
-                activity: activity,
-                packageKey: kind.wireName,
-                ok: false,
-                recordAttempt: true,
-              );
-            }
+
+        for (var i = 0; i < tasks.length; i++) {
+          final task = tasks[i];
+          final outcome = outcomes[i]!;
+          if (outcome.error != null) {
+            final error = outcome.error!;
+            allOk = false;
+            parts.add(
+              tr(
+                '${task.kind.label}/${task.target.label}：失败（$error）',
+                '${task.kind.label}/${task.target.label}: failed ($error)',
+              ),
+            );
+            debugPrint('$activity ${task.kind.label} ${task.target.label} 失败: $error');
+            _rememberResourceOutcome(task.kind, false, '$error');
+            await recordResourceWebDavAttempt(
+              store: _attemptStore,
+              activity: activity,
+              packageKey: task.kind.wireName,
+              ok: false,
+              recordAttempt: true,
+            );
+          } else {
+            final one = outcome.result!;
+            pulledFiles += one.pulledFiles;
+            pushedFiles += one.pushedFiles;
+            deployedFiles += one.deployedFiles;
+            packageCount += one.packageCount;
+            parts.add(one.message);
+            if (!one.ok) allOk = false;
+            _rememberResourceOutcome(task.kind, one.ok, one.message);
+            await recordResourceWebDavAttempt(
+              store: _attemptStore,
+              activity: activity,
+              packageKey: task.kind.wireName,
+              ok: one.ok,
+              recordAttempt: one.recordAttempt,
+            );
           }
         }
         return SkillSyncResult(
@@ -945,7 +1024,7 @@ class SkillSyncService extends ChangeNotifier {
           pushedFiles: pushedFiles,
           deployedFiles: deployedFiles,
           packageCount: packageCount,
-          message: !any || parts.isEmpty ? emptyMessage : parts.join('；'),
+          message: parts.isEmpty ? emptyMessage : parts.join('；'),
         );
       },
       activity: activity,

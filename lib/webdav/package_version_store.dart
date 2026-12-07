@@ -13,6 +13,7 @@ class PackageVersionStore {
 
   final Future<SharedPreferences> Function() _prefsLoader;
   final Map<String, DateTime> _times = {};
+  Future<void> _writeChain = Future<void>.value();
 
   DateTime? get(String key) => _times[key];
 
@@ -34,17 +35,17 @@ class PackageVersionStore {
     } catch (_) {}
   }
 
-  Future<void> save(String key, DateTime time) async {
+  Future<void> save(String key, DateTime time) {
     _times[key] = time.toUtc();
-    try {
-      final prefs = await _prefsLoader();
-      await prefs.setString(
-        _key,
-        jsonEncode({
-          for (final e in _times.entries)
-            e.key: e.value.toUtc().toIso8601String(),
-        }),
-      );
-    } catch (_) {}
+    final payload = jsonEncode({
+      for (final e in _times.entries) e.key: e.value.toUtc().toIso8601String(),
+    });
+    _writeChain = _writeChain.then((_) async {
+      try {
+        final prefs = await _prefsLoader();
+        await prefs.setString(_key, payload);
+      } catch (_) {}
+    });
+    return _writeChain;
   }
 }
