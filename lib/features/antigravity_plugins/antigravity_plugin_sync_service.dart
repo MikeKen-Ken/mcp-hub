@@ -10,6 +10,7 @@ import '../../common/package_time.dart';
 import '../../common/sync_progress.dart';
 import '../../common/writable_temp.dart';
 import '../../services/mcp_paths.dart';
+import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/package_version_store.dart';
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
@@ -37,6 +38,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     WebDavZipTransfer? zipTransfer,
     ZipDirectoryCodec? zipCodec,
     PackageVersionStore? versionStore,
+    PackageSyncStateStore? syncStateStore,
     this.attemptStore,
     AntigravityPluginSelectionStore? selectionStore,
     AntigravityPluginDeps? depsInstaller,
@@ -54,6 +56,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
        _zipTransfer = zipTransfer ?? WebDavZipTransfer(),
        _zipCodec = zipCodec ?? const ZipDirectoryCodec(),
        _versionStore = versionStore ?? PackageVersionStore(),
+       _syncStateStore = syncStateStore ?? PackageSyncStateStore(),
        _selectionStore = selectionStore ?? AntigravityPluginSelectionStore(),
        _depsInstaller = depsInstaller ?? const AntigravityPluginDeps(),
        _processDetector =
@@ -71,6 +74,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   final WebDavZipTransfer _zipTransfer;
   final ZipDirectoryCodec _zipCodec;
   final PackageVersionStore _versionStore;
+  final PackageSyncStateStore _syncStateStore;
   final LastSyncAttemptStore? attemptStore;
   final AntigravityPluginSelectionStore _selectionStore;
   final AntigravityPluginDeps _depsInstaller;
@@ -163,7 +167,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     );
   }
 
-  Future<SkillSyncResult> pushToWebDav() => _run(
+  Future<SkillSyncResult> pushToWebDav({bool force = false}) => _run(
     activity: tr('上传', 'Upload'),
     action: (client, config) async {
       await refreshLocalPlugins();
@@ -186,73 +190,119 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       }
 
       progress = SyncProgress(
-        label: tr('正在打包 Antigravity 插件与配置', 'Packaging Antigravity plugins & config'),
+        label: tr('正在扫描 Antigravity 插件与配置', 'Scanning Antigravity plugins & config'),
         current: 0,
         total: 2,
       );
       _notify();
 
-      final staging = await WritableTemp.createDir('mcp_hub_ag_plugins_push');
-      final zipFile = await _zipTransfer.createTempFile('mcp_hub_ag_plugins', '.zip');
-      try {
-        var copiedFiles = 0;
-        for (final dirName in selected) {
-          copiedFiles += await AntigravityPluginPackFilter.copyFilteredDirectory(
-            sourceDir: p.join(pDir, dirName),
-            targetDir: p.join(staging.path, dirName),
-          );
-        }
-        var configFiles = 0;
-        if (configLayout != null && hasConfig) {
-          configFiles = await AntigravityConfigSync.collectToBundleDir(
-            layout: configLayout,
-            targetConfigBundleDir: p.join(
-              staging.path,
-              AntigravityConfigSync.bundleDirName,
-            ),
-          );
-          copiedFiles += configFiles;
-        }
-        final meta = ZipPackageMeta(uploadedAt: DateTime.now().toUtc());
-        await _zipCodec.packDirectory(
-          sourceDir: staging.path,
-          zipPath: zipFile.path,
+      final entries = <ZipSourceEntry>[];
+      for (final dirName in selected) {
+        final pluginEntries = await _zipCodec.collectDirectoryEntries(
+          sourceDir: p.join(pDir, dirName),
           skipDotEntries: false,
           shouldSkip: AntigravityPluginPackFilter.shouldSkipRelativePath,
-          extraEntries: {ZipPackageMeta.entryName: meta.toUtf8Json()},
         );
-
-        progress = SyncProgress(
-          label: tr('正在上传插件与配置压缩包', 'Uploading plugin & config archive'),
-          current: 1,
-          total: 2,
-        );
-        _notify();
-
-        final remoteZip = WebDavZipPaths.antigravityPluginsZip(config);
-        await _zipTransfer.uploadFile(
-          client: client,
-          localPath: zipFile.path,
-          remotePath: remoteZip,
-        );
-        await _rememberUploadedAt(meta.uploadedAt);
-        return SkillSyncResult(
-          ok: true,
-          pushedFiles: copiedFiles,
-          packageCount: selected.length,
-          message: tr(
-            '已上传 ${selected.length} 个 Antigravity 插件与配置（共 $copiedFiles 个文件，含配置 $configFiles 个，已过滤二进制/node_modules/凭据）→ $remoteZip',
-            'Uploaded ${selected.length} Antigravity plugins & config ($copiedFiles files, $configFiles config files; excluded binaries/node_modules/credentials) → $remoteZip',
-          ),
-        );
-      } finally {
-        await _safeDeleteDir(staging);
-        await _safeDeleteFile(zipFile);
+        for (final entry in pluginEntries) {
+          entries.add(
+            ZipSourceEntry(
+              relativePath: '$dirName/${entry.relativePath}',
+              filePath: entry.filePath,
+              bytes: entry.bytes,
+            ),
+          );
+        }
       }
+      var configFiles = 0;
+      if (configLayout != null && hasConfig) {
+        final cfgEntries = await AntigravityConfigSync.collectBundleEntries(
+          layout: configLayout,
+        );
+        configFiles = cfgEntries.length;
+        entries.addAll(cfgEntries);
+      }
+      entries.sort((a, b) => a.relativePath.compareTo(b.relativePath));
+
+      final localHash = await _zipCodec.computeEntriesHash(entries);
+      final scope = PackageSyncStateStore.scopeFor(config);
+      final remoteZip = WebDavZipPaths.antigravityPluginsZip(config);
+      final saved = _syncStateStore.get(PackageVersionStore.antigravityPluginsKey);
+
+      if (!force &&
+          saved != null &&
+          saved.configScope == scope &&
+          saved.lastUploadedHash == localHash &&
+          saved.remoteFingerprint != null) {
+        final remoteStat = await _safeReadRemoteStat(client, remoteZip);
+        if (remoteStat?.fingerprint != null &&
+            remoteStat!.fingerprint == saved.remoteFingerprint) {
+          return SkillSyncResult(
+            ok: true,
+            pushedFiles: 0,
+            packageCount: selected.length,
+            recordAttempt: false,
+            message: tr(
+              'Antigravity 插件与配置无变动，已跳过上传（${selected.length} 个插件，${entries.length} 个文件）',
+              'Antigravity plugins & config unchanged; upload skipped (${selected.length} plugins, ${entries.length} files)',
+            ),
+          );
+        }
+      }
+
+      final meta = ZipPackageMeta(uploadedAt: DateTime.now().toUtc());
+      final packed = await _zipCodec.packEntriesToBytes(
+        entries: entries,
+        extraEntries: {ZipPackageMeta.entryName: meta.toUtf8Json()},
+      );
+
+      progress = SyncProgress(
+        label: tr('正在上传插件与配置压缩包', 'Uploading plugin & config archive'),
+        current: 1,
+        total: 2,
+      );
+      _notify();
+
+      await _zipTransfer.uploadBytes(
+        client: client,
+        bytes: packed.bytes,
+        remotePath: remoteZip,
+      );
+      final afterStat = await _safeReadRemoteStat(
+        client,
+        remoteZip,
+        forceRefresh: true,
+      );
+      await _syncStateStore.save(
+        PackageVersionStore.antigravityPluginsKey,
+        PackageSyncState(
+          configScope: scope,
+          lastUploadedHash: localHash,
+          remoteFingerprint: afterStat?.fingerprint,
+          localCacheHash: saved?.configScope == scope
+              ? saved?.localCacheHash
+              : null,
+          cacheMatchesRemote: saved?.configScope == scope
+              ? (saved?.cacheMatchesRemote ?? false)
+              : false,
+        ),
+      );
+      await _rememberUploadedAt(meta.uploadedAt);
+      return SkillSyncResult(
+        ok: true,
+        pushedFiles: packed.fileCount,
+        packageCount: selected.length,
+        message: tr(
+          '已上传 ${selected.length} 个 Antigravity 插件与配置（共 ${packed.fileCount} 个文件，含配置 $configFiles 个，已过滤二进制/node_modules/凭据）→ $remoteZip',
+          'Uploaded ${selected.length} Antigravity plugins & config (${packed.fileCount} files, $configFiles config files; excluded binaries/node_modules/credentials) → $remoteZip',
+        ),
+      );
     },
   );
 
-  Future<SkillSyncResult> pullFromWebDav({bool allowMissingRemote = false}) =>
+  Future<SkillSyncResult> pullFromWebDav({
+    bool allowMissingRemote = false,
+    bool force = false,
+  }) =>
       _run(
         activity: tr('下载', 'Download'),
         action: (client, config) async {
@@ -261,10 +311,43 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             throw StateError(tr('当前平台不支持插件同步', 'Plugin sync unsupported on this platform'));
           }
           final remoteZip = WebDavZipPaths.antigravityPluginsZip(config);
-          final remoteMod = await _zipTransfer.readRemoteModifiedAt(
-            client: client,
-            remotePath: remoteZip,
+          final scope = PackageSyncStateStore.scopeFor(config);
+          final remoteStat = await _safeReadRemoteStat(client, remoteZip);
+          final saved = _syncStateStore.get(
+            PackageVersionStore.antigravityPluginsKey,
           );
+
+          if (!force &&
+              remoteStat?.fingerprint != null &&
+              saved != null &&
+              saved.configScope == scope &&
+              saved.cacheMatchesRemote &&
+              saved.remoteFingerprint == remoteStat!.fingerprint &&
+              saved.localCacheHash != null &&
+              await Directory(cDir).exists()) {
+            final cacheEntries = await _zipCodec.collectDirectoryEntries(
+              sourceDir: cDir,
+              skipDotEntries: false,
+            );
+            final currentCacheHash = await _zipCodec.computeEntriesHash(
+              cacheEntries,
+            );
+            if (currentCacheHash == saved.localCacheHash) {
+              await refreshLocalPlugins();
+              return SkillSyncResult(
+                ok: true,
+                pulledFiles: 0,
+                packageCount: cachedPluginNames.length,
+                recordAttempt: false,
+                message: tr(
+                  'Antigravity 插件与配置无变动，已跳过下载（缓存 ${cachedPluginNames.length} 个插件）',
+                  'Antigravity plugins & config unchanged; download skipped (${cachedPluginNames.length} plugins cached)',
+                ),
+              );
+            }
+          }
+
+          final remoteMod = remoteStat?.modifiedAt;
           final bytes = await _zipTransfer.downloadBytes(
             client: client,
             remotePath: remoteZip,
@@ -280,14 +363,30 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             );
           }
 
-          final meta = ZipPackageMeta.fromArchiveBytes(bytes);
-          final files = await _zipCodec.extractBytes(
+          final extracted = await _zipCodec.extractBytesWithMeta(
             zipBytes: bytes,
             targetDir: cDir,
             wipeTarget: true,
             skipDotEntries: false,
           );
-          final stamp = meta?.uploadedAt ?? remoteMod;
+          final cacheEntries = await _zipCodec.collectDirectoryEntries(
+            sourceDir: cDir,
+            skipDotEntries: false,
+          );
+          final cacheHash = await _zipCodec.computeEntriesHash(cacheEntries);
+          await _syncStateStore.save(
+            PackageVersionStore.antigravityPluginsKey,
+            PackageSyncState(
+              configScope: scope,
+              lastUploadedHash: saved?.configScope == scope
+                  ? saved?.lastUploadedHash
+                  : null,
+              remoteFingerprint: remoteStat?.fingerprint,
+              localCacheHash: cacheHash,
+              cacheMatchesRemote: true,
+            ),
+          );
+          final stamp = extracted.meta?.uploadedAt ?? remoteMod;
           await _rememberUploadedAt(stamp);
           await refreshLocalPlugins();
           final cfgHint = hasCachedConfig
@@ -295,17 +394,20 @@ class AntigravityPluginSyncService extends ChangeNotifier {
               : '';
           return SkillSyncResult(
             ok: true,
-            pulledFiles: files,
+            pulledFiles: extracted.fileCount,
             packageCount: cachedPluginNames.length,
             message: tr(
-              '已下载 ${cachedPluginNames.length} 个 Antigravity 插件到缓存$cfgHint（$files 个文件${stamp == null ? '' : '，版本 ${formatPackageTime(stamp)}'}）',
-              'Downloaded ${cachedPluginNames.length} Antigravity plugins to cache$cfgHint ($files files)',
+              '已下载 ${cachedPluginNames.length} 个 Antigravity 插件到缓存$cfgHint（${extracted.fileCount} 个文件${stamp == null ? '' : '，版本 ${formatPackageTime(stamp)}'}）',
+              'Downloaded ${cachedPluginNames.length} Antigravity plugins to cache$cfgHint (${extracted.fileCount} files)',
             ),
           );
         },
       );
 
-  Future<SkillSyncResult> mergeFromWebDav({bool allowMissingRemote = false}) =>
+  Future<SkillSyncResult> mergeFromWebDav({
+    bool allowMissingRemote = false,
+    bool force = false,
+  }) =>
       _run(
         activity: tr('合并', 'Merge'),
         action: (client, config) async {
@@ -316,6 +418,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             throw StateError(tr('当前平台不支持插件同步', 'Plugin sync unsupported on this platform'));
           }
 
+          final cacheExistedBeforeSeed = await Directory(cDir).exists();
           await Directory(cDir).create(recursive: true);
           for (final dirName in selectedDirNames) {
             await AntigravityPluginPackFilter.copyFilteredDirectory(
@@ -347,10 +450,32 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           }
 
           final remoteZip = WebDavZipPaths.antigravityPluginsZip(config);
-          final remoteMod = await _zipTransfer.readRemoteModifiedAt(
-            client: client,
-            remotePath: remoteZip,
+          final scope = PackageSyncStateStore.scopeFor(config);
+          final remoteStat = await _safeReadRemoteStat(client, remoteZip);
+          final saved = _syncStateStore.get(
+            PackageVersionStore.antigravityPluginsKey,
           );
+
+          if (!force &&
+              cacheExistedBeforeSeed &&
+              remoteStat?.fingerprint != null &&
+              saved != null &&
+              saved.configScope == scope &&
+              saved.remoteFingerprint == remoteStat!.fingerprint) {
+            await refreshLocalPlugins();
+            return SkillSyncResult(
+              ok: true,
+              pulledFiles: 0,
+              packageCount: cachedPluginNames.length,
+              recordAttempt: false,
+              message: tr(
+                '远端 Antigravity 插件包无变动，已跳过下载（已保留本地缓存，当前 ${cachedPluginNames.length} 个插件）',
+                'Remote Antigravity plugin archive unchanged; download skipped (${cachedPluginNames.length} plugins cached)',
+              ),
+            );
+          }
+
+          final remoteMod = remoteStat?.modifiedAt;
           final bytes = await _zipTransfer.downloadBytes(
             client: client,
             remotePath: remoteZip,
@@ -368,18 +493,20 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             );
           }
 
-          final meta = ZipPackageMeta.fromArchiveBytes(bytes);
           final remoteStaging = await WritableTemp.createDir(
             'mcp_hub_ag_plugins_merge',
           );
           var files = 0;
+          ZipPackageMeta? meta;
           try {
-            files = await _zipCodec.extractBytes(
+            final extracted = await _zipCodec.extractBytesWithMeta(
               zipBytes: bytes,
               targetDir: remoteStaging.path,
               wipeTarget: true,
               skipDotEntries: false,
             );
+            files = extracted.fileCount;
+            meta = extracted.meta;
             final remoteConfigDir = Directory(
               p.join(remoteStaging.path, AntigravityConfigSync.bundleDirName),
             );
@@ -407,6 +534,23 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           } finally {
             await _safeDeleteDir(remoteStaging);
           }
+          final cacheEntries = await _zipCodec.collectDirectoryEntries(
+            sourceDir: cDir,
+            skipDotEntries: false,
+          );
+          final cacheHash = await _zipCodec.computeEntriesHash(cacheEntries);
+          await _syncStateStore.save(
+            PackageVersionStore.antigravityPluginsKey,
+            PackageSyncState(
+              configScope: scope,
+              lastUploadedHash: saved?.configScope == scope
+                  ? saved?.lastUploadedHash
+                  : null,
+              remoteFingerprint: remoteStat?.fingerprint,
+              localCacheHash: cacheHash,
+              cacheMatchesRemote: false,
+            ),
+          );
           final stamp = meta?.uploadedAt ?? remoteMod;
           await _rememberUploadedAt(stamp);
           await refreshLocalPlugins();
@@ -911,6 +1055,22 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     }
   }
 
+  Future<RemoteFileStat?> _safeReadRemoteStat(
+    Client client,
+    String remotePath, {
+    bool forceRefresh = false,
+  }) async {
+    try {
+      return await _zipTransfer.readRemoteStat(
+        client: client,
+        remotePath: remotePath,
+        forceRefresh: forceRefresh,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _rememberUploadedAt(DateTime? time) async {
     if (time == null) return;
     uploadedAt = time;
@@ -920,12 +1080,6 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   Future<void> _safeDeleteDir(Directory dir) async {
     try {
       if (await dir.exists()) await dir.delete(recursive: true);
-    } catch (_) {}
-  }
-
-  Future<void> _safeDeleteFile(File file) async {
-    try {
-      if (await file.exists()) await file.delete();
     } catch (_) {}
   }
 }

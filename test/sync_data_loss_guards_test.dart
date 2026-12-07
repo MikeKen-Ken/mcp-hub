@@ -26,6 +26,15 @@ class _InMemoryCatalogTransfer extends WebDavZipTransfer {
       config.isConfigured ? newClient(config.serverUrl) : null;
 
   @override
+  Future<void> uploadBytes({
+    required Client client,
+    required Uint8List bytes,
+    required String remotePath,
+  }) async {
+    files[remotePath] = Uint8List.fromList(bytes);
+  }
+
+  @override
   Future<void> uploadFile({
     required Client client,
     required String localPath,
@@ -43,6 +52,13 @@ class _InMemoryCatalogTransfer extends WebDavZipTransfer {
     if (data == null) return null;
     return Uint8List.fromList(data);
   }
+
+  @override
+  Future<RemoteFileStat?> readRemoteStat({
+    required Client client,
+    required String remotePath,
+    bool forceRefresh = false,
+  }) async => null;
 
   @override
   Future<DateTime?> readRemoteModifiedAt({

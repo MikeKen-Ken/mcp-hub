@@ -30,9 +30,11 @@ import '../services/mcp_server_runtime_resolver.dart';
 import '../services/repo_name.dart';
 import '../webdav/catalog_sync_document.dart';
 import '../webdav/catalog_sync_mapper.dart';
+import '../webdav/package_sync_state_store.dart';
 import '../webdav/package_version_store.dart';
 import '../webdav/webdav_config.dart';
 import '../webdav/webdav_sync_service.dart';
+import '../webdav/webdav_zip_transfer.dart';
 
 /// App-wide Hub state: catalog, toggles, clone, process, client config, WebDAV.
 class HubController extends ChangeNotifier {
@@ -60,12 +62,16 @@ class HubController extends ChangeNotifier {
     hubMcpHost = HubMcpHost(this);
     hubMcpHost.addListener(_onHostChanged);
     _packageVersions = PackageVersionStore();
+    _packageSyncStates = PackageSyncStateStore();
+    _zipTransfer = WebDavZipTransfer();
     syncAttempts = LastSyncAttemptStore();
     webDavSync = WebDavSyncService(
       loadConfig: () async => webDavConfig,
       loadLocalDocument: () async => CatalogSyncMapper.toDocument(_servers),
       applyDocument: _applySyncDocument,
+      zipTransfer: _zipTransfer,
       versionStore: _packageVersions,
+      syncStateStore: _packageSyncStates,
       attemptStore: syncAttempts,
       onAutoSyncLogged: ({
         required action,
@@ -91,7 +97,12 @@ class HubController extends ChangeNotifier {
     webDavSync.addListener(_onWebDavChanged);
     skillSync = SkillSyncService(
       loadConfig: () async => webDavConfig,
+      folderSync: SkillWebDavFolderSync(
+        zipTransfer: _zipTransfer,
+        syncStateStore: _packageSyncStates,
+      ),
       versionStore: _packageVersions,
+      syncStateStore: _packageSyncStates,
       attemptStore: syncAttempts,
     );
     skillSync.addListener(_onSkillSyncChanged);
@@ -99,7 +110,9 @@ class HubController extends ChangeNotifier {
         antigravityPluginSync ??
         AntigravityPluginSyncService(
           loadConfig: () async => webDavConfig,
+          zipTransfer: _zipTransfer,
           versionStore: _packageVersions,
+          syncStateStore: _packageSyncStates,
           attemptStore: syncAttempts,
         );
     antigravityPlugins.addListener(_onAntigravityPluginsChanged);
@@ -111,6 +124,7 @@ class HubController extends ChangeNotifier {
       currentMessage: () => _lastMessage,
       setMessage: (message) => _lastMessage = message,
       logRecorder: _logRecorder,
+      prefetchRemoteIndex: () => _zipTransfer.prefetchRemoteRoot(webDavConfig),
     );
     hubConfiguration.addListener(_onHubConfigurationChanged);
     _maintenance = HubMaintenanceActions(
@@ -150,6 +164,8 @@ class HubController extends ChangeNotifier {
   late final OperationLogRecorder _logRecorder;
   late final HubMcpHost hubMcpHost;
   late final PackageVersionStore _packageVersions;
+  late final PackageSyncStateStore _packageSyncStates;
+  late final WebDavZipTransfer _zipTransfer;
   late final LastSyncAttemptStore syncAttempts;
   late final WebDavSyncService webDavSync;
   late final SkillSyncService skillSync;
@@ -256,6 +272,7 @@ class HubController extends ChangeNotifier {
     webDavConfig = await _webDavConfigStore.load();
     _servers = await _catalogStore.load();
     await _packageVersions.load();
+    await _packageSyncStates.load();
     await syncAttempts.load();
     webDavSync.hydrateCatalogUploadedAt(
       _packageVersions.get(PackageVersionStore.catalogKey),
@@ -1027,15 +1044,20 @@ class HubController extends ChangeNotifier {
     await webDavSync.pullNow();
     final ok = webDavSync.status == CatalogSyncStatus.success;
     _lastMessage = ok
-        ? (webDavSync.catalogUploadedAt == null
+        ? (webDavSync.lastOpSkipped
               ? tr(
-                  '已从 WebDAV 下载并覆盖本机 MCP 清单',
-                  'Downloaded and replaced the MCP catalog from WebDAV',
+                  'MCP 清单无变动，已跳过下载',
+                  'MCP catalog unchanged; download skipped',
                 )
-              : tr(
-                  '已从 WebDAV 下载并覆盖本机 MCP 清单（远端版本 ${formatPackageTime(webDavSync.catalogUploadedAt)}）',
-                  'Downloaded and replaced the MCP catalog from WebDAV (remote version ${formatPackageTime(webDavSync.catalogUploadedAt)})',
-                ))
+              : (webDavSync.catalogUploadedAt == null
+                    ? tr(
+                        '已从 WebDAV 下载并覆盖本机 MCP 清单',
+                        'Downloaded and replaced the MCP catalog from WebDAV',
+                      )
+                    : tr(
+                        '已从 WebDAV 下载并覆盖本机 MCP 清单（远端版本 ${formatPackageTime(webDavSync.catalogUploadedAt)}）',
+                        'Downloaded and replaced the MCP catalog from WebDAV (remote version ${formatPackageTime(webDavSync.catalogUploadedAt)})',
+                      )))
         : tr(
             '下载失败：${webDavSync.lastError ?? tr('未知错误', 'Unknown error')}',
             'Download failed: ${webDavSync.lastError ?? 'Unknown error'}',
@@ -1057,7 +1079,9 @@ class HubController extends ChangeNotifier {
     await webDavSync.mergeNow();
     final ok = webDavSync.status == CatalogSyncStatus.success;
     _lastMessage = ok
-        ? tr('已从 WebDAV 合并 MCP 清单', 'Merged the MCP catalog from WebDAV')
+        ? (webDavSync.lastOpSkipped
+              ? tr('MCP 清单无变动，已跳过合并', 'MCP catalog unchanged; merge skipped')
+              : tr('已从 WebDAV 合并 MCP 清单', 'Merged the MCP catalog from WebDAV'))
         : tr(
             '合并失败：${webDavSync.lastError ?? tr('未知错误', 'Unknown error')}',
             'Merge failed: ${webDavSync.lastError ?? 'Unknown error'}',
@@ -1079,7 +1103,9 @@ class HubController extends ChangeNotifier {
     await webDavSync.pushNow();
     final ok = webDavSync.status == CatalogSyncStatus.success;
     _lastMessage = ok
-        ? tr('已将 MCP 清单压缩包上传到 WebDAV', 'Uploaded the MCP catalog archive to WebDAV')
+        ? (webDavSync.lastOpSkipped
+              ? tr('MCP 清单无变动，已跳过上传', 'MCP catalog unchanged; upload skipped')
+              : tr('已将 MCP 清单压缩包上传到 WebDAV', 'Uploaded the MCP catalog archive to WebDAV'))
         : tr(
             '上传失败：${webDavSync.lastError ?? tr('未知错误', 'Unknown error')}',
             'Upload failed: ${webDavSync.lastError ?? 'Unknown error'}',

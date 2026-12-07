@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:webdav_client/webdav_client.dart';
 
@@ -12,6 +13,7 @@ import 'catalog_merge.dart';
 import 'catalog_sync_base_store.dart';
 import 'catalog_sync_document.dart';
 import 'catalog_zip_codec.dart';
+import 'package_sync_state_store.dart';
 import 'package_version_store.dart';
 import 'webdav_config.dart';
 import 'webdav_zip_paths.dart';
@@ -29,12 +31,14 @@ class WebDavSyncService extends ChangeNotifier {
     CatalogZipCodec? catalogZip,
     WebDavZipTransfer? zipTransfer,
     PackageVersionStore? versionStore,
+    PackageSyncStateStore? syncStateStore,
     this._attemptStore,
     this.onAutoSyncLogged,
   }) : _baseStore = baseStore ?? CatalogSyncBaseStore(),
        _catalogZip = catalogZip ?? CatalogZipCodec(),
        _zipTransfer = zipTransfer ?? WebDavZipTransfer(),
-       _versionStore = versionStore ?? PackageVersionStore();
+       _versionStore = versionStore ?? PackageVersionStore(),
+       _syncStateStore = syncStateStore ?? PackageSyncStateStore();
 
   final Future<WebDavConfig> Function() _loadConfig;
   final Future<CatalogSyncDocument> Function() _loadLocalDocument;
@@ -43,6 +47,7 @@ class WebDavSyncService extends ChangeNotifier {
   final CatalogZipCodec _catalogZip;
   final WebDavZipTransfer _zipTransfer;
   final PackageVersionStore _versionStore;
+  final PackageSyncStateStore _syncStateStore;
   final LastSyncAttemptStore? _attemptStore;
   final void Function({
     required String action,
@@ -59,6 +64,7 @@ class WebDavSyncService extends ChangeNotifier {
   DateTime? catalogUploadedAt;
   SyncProgress? progress;
   String? lastAction;
+  bool lastOpSkipped = false;
 
   Timer? _debounceTimer;
   Timer? _pollTimer;
@@ -147,7 +153,7 @@ class WebDavSyncService extends ChangeNotifier {
     await pushNow();
   }
 
-  Future<void> pushNow({bool automatic = false}) async {
+  Future<void> pushNow({bool automatic = false, bool force = false}) async {
     if (_inFlight) return;
     final config = await _loadConfig();
     if (!config.enabled || !config.isConfigured) return;
@@ -155,10 +161,11 @@ class WebDavSyncService extends ChangeNotifier {
     if (client == null) return;
 
     _inFlight = true;
+    lastOpSkipped = false;
     final sw = Stopwatch()..start();
     lastAction = tr('上传', 'Upload');
     progress = SyncProgress(
-      label: tr('正在打包 MCP 清单', 'Packaging MCP catalog'),
+      label: tr('正在检查 MCP 清单变更', 'Checking MCP catalog changes'),
       current: 0,
       total: 2,
     );
@@ -170,6 +177,41 @@ class WebDavSyncService extends ChangeNotifier {
         updatedAt: DateTime.now().millisecondsSinceEpoch,
         tombstones: {...local.tombstones, ..._tombstones},
       );
+      final scope = PackageSyncStateStore.scopeFor(config);
+      final localHash = _catalogContentHash(doc);
+      final zipRemote = WebDavZipPaths.catalogZip(config);
+      if (!force) {
+        final saved = _syncStateStore.get(PackageVersionStore.catalogKey);
+        if (saved != null &&
+            saved.configScope == scope &&
+            saved.lastUploadedHash == localHash &&
+            saved.remoteFingerprint != null) {
+          final remoteStat = await _safeReadRemoteStat(client, zipRemote);
+          if (remoteStat?.fingerprint != null &&
+              remoteStat!.fingerprint == saved.remoteFingerprint) {
+            lastOpSkipped = true;
+            lastError = null;
+            progress = SyncProgress(
+              label: tr('MCP 清单无变动，已跳过上传', 'MCP catalog unchanged; upload skipped'),
+              current: 2,
+              total: 2,
+            );
+            await _rememberAttempt(
+              ok: true,
+              shouldRecord: shouldRecordWebDavAttempt(
+                ok: true,
+                isWebDavActivity: true,
+                automatic: automatic,
+                noOpSuccess: true,
+                dataChanged: false,
+              ),
+            );
+            _setStatus(CatalogSyncStatus.success);
+            return;
+          }
+        }
+      }
+
       progress = SyncProgress(
         label: tr('正在上传压缩包', 'Uploading archive'),
         current: 1,
@@ -179,6 +221,20 @@ class WebDavSyncService extends ChangeNotifier {
       await _writeCatalogZip(client, config, doc);
       await _baseStore.save(doc);
       _tombstones = Map<String, int>.from(doc.tombstones);
+      final afterStat = await _safeReadRemoteStat(
+        client,
+        zipRemote,
+        forceRefresh: true,
+      );
+      await _syncStateStore.save(
+        PackageVersionStore.catalogKey,
+        PackageSyncState(
+          configScope: scope,
+          lastUploadedHash: localHash,
+          remoteFingerprint: afterStat?.fingerprint,
+          localCacheHash: localHash,
+        ),
+      );
       await _rememberCatalogUploadedAt(
         dateTimeFromEpochMs(doc.updatedAt) ?? DateTime.now(),
       );
@@ -234,18 +290,19 @@ class WebDavSyncService extends ChangeNotifier {
   }
 
   /// 用远端压缩包覆盖本机清单（不合并）。
-  Future<void> pullNow() async {
-    await _pullRemote(merge: false);
+  Future<void> pullNow({bool force = false}) async {
+    await _pullRemote(merge: false, force: force);
   }
 
   /// 下载压缩包后与本机做三路合并。
-  Future<void> mergeNow({bool automatic = false}) async {
-    await _pullRemote(merge: true, automatic: automatic);
+  Future<void> mergeNow({bool automatic = false, bool force = false}) async {
+    await _pullRemote(merge: true, automatic: automatic, force: force);
   }
 
   Future<void> _pullRemote({
     required bool merge,
     bool automatic = false,
+    bool force = false,
   }) async {
     if (_inFlight) return;
     final config = await _loadConfig();
@@ -254,17 +311,65 @@ class WebDavSyncService extends ChangeNotifier {
     if (client == null) return;
 
     _inFlight = true;
+    lastOpSkipped = false;
     final sw = Stopwatch()..start();
     lastAction = merge ? tr('合并', 'Merge') : tr('下载', 'Download');
     progress = SyncProgress(
       label: merge
-          ? tr('正在下载并合并 MCP 清单', 'Downloading and merging MCP catalog')
-          : tr('正在下载 MCP 清单', 'Downloading MCP catalog'),
+          ? tr('正在检查并合并 MCP 清单', 'Checking and merging MCP catalog')
+          : tr('正在检查并下载 MCP 清单', 'Checking and downloading MCP catalog'),
       current: 0,
       total: 3,
     );
     _setStatus(CatalogSyncStatus.syncing);
     try {
+      final zipRemote = WebDavZipPaths.catalogZip(config);
+      final scope = PackageSyncStateStore.scopeFor(config);
+      final remoteStat = await _safeReadRemoteStat(client, zipRemote);
+      final localRaw = await _loadLocalDocument();
+      final local = localRaw.copyWith(
+        tombstones: {...localRaw.tombstones, ..._tombstones},
+      );
+      final localHash = _catalogContentHash(local);
+      final saved = _syncStateStore.get(PackageVersionStore.catalogKey);
+
+      if (!force &&
+          remoteStat?.fingerprint != null &&
+          saved != null &&
+          saved.configScope == scope &&
+          saved.remoteFingerprint == remoteStat!.fingerprint) {
+        final canSkipMerge = merge && saved.lastUploadedHash == localHash;
+        final canSkipPull =
+            !merge &&
+            (saved.localCacheHash == localHash ||
+                saved.lastUploadedHash == localHash) &&
+            local.servers.isNotEmpty;
+        if (canSkipMerge || canSkipPull) {
+          lastOpSkipped = true;
+          lastError = null;
+          if (remoteStat.modifiedAt != null) {
+            await _rememberCatalogUploadedAt(remoteStat.modifiedAt);
+          }
+          progress = SyncProgress(
+            label: tr('MCP 清单无变动，已跳过', 'MCP catalog unchanged; skipped'),
+            current: 3,
+            total: 3,
+          );
+          await _rememberAttempt(
+            ok: true,
+            shouldRecord: shouldRecordWebDavAttempt(
+              ok: true,
+              isWebDavActivity: true,
+              automatic: automatic,
+              noOpSuccess: true,
+              dataChanged: false,
+            ),
+          );
+          _setStatus(CatalogSyncStatus.success);
+          return;
+        }
+      }
+
       final remote = await _readRemoteCatalog(client, config);
       if (!merge && remote == null) {
         lastError = null;
@@ -285,10 +390,6 @@ class WebDavSyncService extends ChangeNotifier {
         total: 3,
       );
       notifyListeners();
-      final localRaw = await _loadLocalDocument();
-      final local = localRaw.copyWith(
-        tombstones: {...localRaw.tombstones, ..._tombstones},
-      );
       final CatalogSyncDocument next;
       if (merge) {
         final base = await _baseStore.load();
@@ -304,16 +405,26 @@ class WebDavSyncService extends ChangeNotifier {
       notifyListeners();
       await _applyDocument(next);
       _tombstones = Map<String, int>.from(next.tombstones);
-      if (merge && !_sameDoc(next, remoteDoc)) {
+      final uploadedBack = merge && !_sameDoc(next, remoteDoc);
+      if (uploadedBack) {
         await _writeCatalogZip(client, config, next);
       }
       await _baseStore.save(next);
+      final finalStat = uploadedBack
+          ? await _safeReadRemoteStat(client, zipRemote, forceRefresh: true)
+          : (remoteStat ?? await _safeReadRemoteStat(client, zipRemote));
+      final nextHash = _catalogContentHash(next);
+      await _syncStateStore.save(
+        PackageVersionStore.catalogKey,
+        PackageSyncState(
+          configScope: scope,
+          lastUploadedHash: nextHash,
+          remoteFingerprint: finalStat?.fingerprint,
+          localCacheHash: nextHash,
+        ),
+      );
       await _rememberCatalogUploadedAt(
-        dateTimeFromEpochMs(remoteDoc.updatedAt) ??
-            await _zipTransfer.readRemoteModifiedAt(
-              client: client,
-              remotePath: WebDavZipPaths.catalogZip(config),
-            ),
+        dateTimeFromEpochMs(remoteDoc.updatedAt) ?? finalStat?.modifiedAt,
       );
       lastError = null;
       progress = SyncProgress(
@@ -321,8 +432,7 @@ class WebDavSyncService extends ChangeNotifier {
         current: 3,
         total: 3,
       );
-      final dataChanged =
-          !_sameDoc(next, local) || (merge && !_sameDoc(next, remoteDoc));
+      final dataChanged = !_sameDoc(next, local) || uploadedBack;
       await _rememberAttempt(
         ok: true,
         shouldRecord: shouldRecordWebDavAttempt(
@@ -368,6 +478,34 @@ class WebDavSyncService extends ChangeNotifier {
     }
   }
 
+  Future<RemoteFileStat?> _safeReadRemoteStat(
+    Client client,
+    String remotePath, {
+    bool forceRefresh = false,
+  }) async {
+    try {
+      return await _zipTransfer.readRemoteStat(
+        client: client,
+        remotePath: remotePath,
+        forceRefresh: forceRefresh,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _catalogContentHash(CatalogSyncDocument doc) {
+    final sortedServers = List<SyncableServer>.from(doc.servers)
+      ..sort((a, b) => a.id.compareTo(b.id));
+    final sortedTombKeys = doc.tombstones.keys.toList()..sort();
+    final canonical = {
+      'version': doc.version,
+      'servers': [for (final s in sortedServers) s.toJson()],
+      'tombstones': {for (final k in sortedTombKeys) k: doc.tombstones[k]},
+    };
+    return sha256.convert(utf8.encode(jsonEncode(canonical))).toString();
+  }
+
   Future<void> _rememberAttempt({
     required bool ok,
     required bool shouldRecord,
@@ -393,19 +531,12 @@ class WebDavSyncService extends ChangeNotifier {
     WebDavConfig config,
     CatalogSyncDocument doc,
   ) async {
-    final tmp = await _zipTransfer.createTempFile('mcp_hub_catalog', '.zip');
-    try {
-      await _catalogZip.writeDocument(doc: doc, zipPath: tmp.path);
-      await _zipTransfer.uploadFile(
-        client: client,
-        localPath: tmp.path,
-        remotePath: WebDavZipPaths.catalogZip(config),
-      );
-    } finally {
-      try {
-        if (await tmp.exists()) await tmp.delete();
-      } catch (_) {}
-    }
+    final bytes = await _catalogZip.encodeDocumentBytes(doc);
+    await _zipTransfer.uploadBytes(
+      client: client,
+      bytes: bytes,
+      remotePath: WebDavZipPaths.catalogZip(config),
+    );
   }
 
   Future<CatalogSyncDocument?> _readRemoteCatalog(

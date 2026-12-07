@@ -51,34 +51,48 @@ HubConfigurationResult combineHubConfigurationPacks({
   );
 }
 
-/// Run Catalog then Folder resources. Continue after a Catalog error. No rollback.
+/// Run Catalog and Folder resources concurrently. Continue after errors. No rollback.
 Future<HubConfigurationResult> runHubConfigurationPacks({
   required Future<({bool ok, String message})> Function() catalog,
   required Future<SkillSyncResult> Function() folders,
+  Future<void> Function()? beforeSync,
 }) async {
-  var catalogOk = false;
-  var catalogMessage = tr('MCP 清单未执行', 'Catalog did not run');
-  try {
-    final outcome = await catalog();
-    catalogOk = outcome.ok;
-    catalogMessage = outcome.message;
-  } catch (error) {
-    catalogMessage = tr('MCP 清单失败：$error', 'Catalog failed: $error');
+  if (beforeSync != null) {
+    try {
+      await beforeSync();
+    } catch (_) {}
   }
 
-  late final SkillSyncResult folderResult;
-  try {
-    folderResult = await folders();
-  } catch (error) {
-    folderResult = SkillSyncResult(
-      ok: false,
-      message: tr('文件夹资源失败：$error', 'Folder resources failed: $error'),
-    );
+  Future<({bool ok, String message})> runCatalog() async {
+    try {
+      return await catalog();
+    } catch (error) {
+      return (
+        ok: false,
+        message: tr('MCP 清单失败：$error', 'Catalog failed: $error'),
+      );
+    }
   }
+
+  Future<SkillSyncResult> runFolders() async {
+    try {
+      return await folders();
+    } catch (error) {
+      return SkillSyncResult(
+        ok: false,
+        message: tr('文件夹资源失败：$error', 'Folder resources failed: $error'),
+      );
+    }
+  }
+
+  final catalogFuture = runCatalog();
+  final foldersFuture = runFolders();
+  final catalogOutcome = await catalogFuture;
+  final folderResult = await foldersFuture;
 
   return combineHubConfigurationPacks(
-    catalogOk: catalogOk,
-    catalogMessage: catalogMessage,
+    catalogOk: catalogOutcome.ok,
+    catalogMessage: catalogOutcome.message,
     folders: folderResult,
   );
 }

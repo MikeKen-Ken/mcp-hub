@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
 import '../../services/mcp_paths.dart';
+import '../../webdav/zip_directory_codec.dart';
 import 'antigravity_diff_sync.dart';
 
 /// Byte-level diff summary between cached `.antigravity-config` and local host.
@@ -305,6 +307,63 @@ abstract final class AntigravityConfigSync {
       isExcluded: isPluginDataExcluded,
     );
     return copied;
+  }
+
+  /// 直接收集可打包条目到内存列表，避免先全量拷贝到 staging 临时目录。
+  static Future<List<ZipSourceEntry>> collectBundleEntries({
+    required AntigravityConfigLayout layout,
+    String bundlePrefix = bundleDirName,
+  }) async {
+    final entries = <ZipSourceEntry>[];
+    final configFile = File(layout.configJsonPath);
+    if (await configFile.exists()) {
+      final sanitized = sanitizeConfigJsonForExport(
+        await configFile.readAsString(),
+      );
+      entries.add(
+        ZipSourceEntry(
+          relativePath: '$bundlePrefix/$configJsonRelative',
+          bytes: Uint8List.fromList(utf8.encode(sanitized)),
+        ),
+      );
+    }
+    await _collectFilteredEntries(
+      sourceDir: layout.sidecarsDir,
+      relativePrefix: '$bundlePrefix/$sidecarsRelative',
+      isExcluded: isSidecarExcluded,
+      out: entries,
+    );
+    await _collectFilteredEntries(
+      sourceDir: layout.pluginDataDir,
+      relativePrefix: '$bundlePrefix/$pluginDataRelative',
+      isExcluded: isPluginDataExcluded,
+      out: entries,
+    );
+    entries.sort((a, b) => a.relativePath.compareTo(b.relativePath));
+    return entries;
+  }
+
+  static Future<void> _collectFilteredEntries({
+    required String sourceDir,
+    required String relativePrefix,
+    required bool Function(List<String> segments, {required bool isDirectory})
+    isExcluded,
+    required List<ZipSourceEntry> out,
+  }) async {
+    final source = Directory(sourceDir);
+    if (!await source.exists()) return;
+    await for (final entity in source.list(recursive: true, followLinks: false)) {
+      if (entity is! File) continue;
+      final relParts = p.split(p.relative(entity.path, from: source.path));
+      if (isExcluded(relParts, isDirectory: false)) continue;
+      final relPosix = p.posix.joinAll(relParts);
+      out.add(
+        ZipSourceEntry(
+          relativePath: '$relativePrefix/$relPosix',
+          filePath: entity.path,
+        ),
+      );
+    }
   }
 
   /// 将 [sourceConfigBundleDir] 合并到 [targetConfigBundleDir]（保留已有项，深度合并 `config.json`）。

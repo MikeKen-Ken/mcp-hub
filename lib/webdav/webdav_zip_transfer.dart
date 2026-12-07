@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:io' as io;
 
 import 'package:flutter/foundation.dart';
@@ -5,43 +7,256 @@ import 'package:webdav_client/webdav_client.dart';
 
 import '../common/writable_temp.dart';
 import 'webdav_config.dart';
+import 'webdav_zip_paths.dart';
 
-/// 把单个本地文件覆盖上传 / 下载到 WebDAV（用于固定名 zip）。
+/// 远端 WebDAV 文件的元信息快照（供增量比对与缓存跳过使用）。
+class RemoteFileStat {
+  const RemoteFileStat({this.eTag, this.size, this.modifiedAt});
+
+  final String? eTag;
+  final int? size;
+  final DateTime? modifiedAt;
+
+  String? get fingerprint {
+    final tag = eTag?.trim();
+    if (tag != null && tag.isNotEmpty) {
+      return size != null ? 'etag:$tag|size:$size' : 'etag:$tag';
+    }
+    if (modifiedAt != null) {
+      return 'mtime:${modifiedAt!.toUtc().millisecondsSinceEpoch}|size:${size ?? -1}';
+    }
+    return null;
+  }
+}
+
+class _ConcurrencyGate {
+  _ConcurrencyGate(this.maxConcurrent) : assert(maxConcurrent > 0);
+
+  final int maxConcurrent;
+  int _active = 0;
+  final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
+
+  Future<T> run<T>(Future<T> Function() action) async {
+    if (_active >= maxConcurrent) {
+      final waiter = Completer<void>();
+      _waiters.add(waiter);
+      await waiter.future;
+    }
+    _active += 1;
+    try {
+      return await action();
+    } finally {
+      _active -= 1;
+      if (_waiters.isNotEmpty) {
+        _waiters.removeFirst().complete();
+      }
+    }
+  }
+}
+
+class _DirCacheEntry {
+  _DirCacheEntry(this.entries, this.cachedAt);
+
+  final Map<String, RemoteFileStat> entries;
+  final DateTime cachedAt;
+}
+
+/// 把单个本地文件或内存字节流覆盖上传 / 下载到 WebDAV（用于固定名 zip）。
 class WebDavZipTransfer {
+  WebDavZipTransfer({
+    int maxConcurrentTransfers = 3,
+    this.dirCacheTtl = const Duration(seconds: 5),
+  }) : _transferGate = _ConcurrencyGate(maxConcurrentTransfers);
+
+  final _ConcurrencyGate _transferGate;
+  final Duration dirCacheTtl;
+
+  String? _cachedClientKey;
+  Client? _cachedClient;
+
+  final Map<String, _DirCacheEntry> _dirCache = {};
+  final Map<String, Future<Map<String, RemoteFileStat>>> _pendingDirReads = {};
+  final Set<String> _ensuredDirs = {};
+
   Client? clientFor(WebDavConfig config) {
     if (!config.isConfigured) return null;
     var url = config.serverUrl.trim();
     if (!url.endsWith('/')) url = '$url/';
+    final user = config.username.trim();
+    final key = '$url|$user|${config.password}';
+    final existing = _cachedClient;
+    if (existing != null && _cachedClientKey == key) {
+      return existing;
+    }
     final client = newClient(
       url,
-      user: config.username.trim(),
+      user: user,
       password: config.password,
       debug: false,
     );
     client.setReceiveTimeout(120000);
     client.setSendTimeout(120000);
+    _cachedClientKey = key;
+    _cachedClient = client;
     return client;
   }
 
-  Future<void> ensureParentDir(Client client, String path) async {
+  Future<void> ensureParentDir(
+    Client client,
+    String path, {
+    bool force = false,
+  }) async {
     final idx = path.lastIndexOf('/');
     if (idx <= 0) return;
     final dir = path.substring(0, idx);
     if (dir.isEmpty || dir == '/') return;
+    final cacheKey = '${identityHashCode(client)}|$dir';
+    if (!force && _ensuredDirs.contains(cacheKey)) {
+      return;
+    }
     try {
       await client.mkdirAll(dir);
+      _ensuredDirs.add(cacheKey);
     } catch (_) {
       // 目录可能已存在
+      _ensuredDirs.add(cacheKey);
     }
+  }
+
+  Future<void> uploadBytes({
+    required Client client,
+    required Uint8List bytes,
+    required String remotePath,
+  }) {
+    return _transferGate.run(() async {
+      final parentKey = _parentCacheKey(client, remotePath);
+      final usedCachedDir = parentKey != null && _ensuredDirs.contains(parentKey);
+      await ensureParentDir(client, remotePath);
+      try {
+        await client.write(remotePath, bytes);
+      } catch (error) {
+        if (usedCachedDir && _looksLikeMissingParentDir(error)) {
+          await ensureParentDir(client, remotePath, force: true);
+          await client.write(remotePath, bytes);
+        } else {
+          rethrow;
+        }
+      }
+      invalidateDirCacheForPath(client, remotePath);
+    });
   }
 
   Future<void> uploadFile({
     required Client client,
     required String localPath,
     required String remotePath,
+  }) {
+    return _transferGate.run(() async {
+      final parentKey = _parentCacheKey(client, remotePath);
+      final usedCachedDir = parentKey != null && _ensuredDirs.contains(parentKey);
+      await ensureParentDir(client, remotePath);
+      try {
+        await client.writeFromFile(localPath, remotePath);
+      } catch (error) {
+        if (usedCachedDir && _looksLikeMissingParentDir(error)) {
+          await ensureParentDir(client, remotePath, force: true);
+          await client.writeFromFile(localPath, remotePath);
+        } else {
+          rethrow;
+        }
+      }
+      invalidateDirCacheForPath(client, remotePath);
+    });
+  }
+
+  /// 一次 `PROPFIND` 读取整个远端目录，并做并发去重与短时缓存。
+  Future<Map<String, RemoteFileStat>> listRemoteDir({
+    required Client client,
+    required String dir,
+    bool forceRefresh = false,
   }) async {
-    await ensureParentDir(client, remotePath);
-    await client.writeFromFile(localPath, remotePath);
+    final normalizedDir = _normalizeDir(dir);
+    final cacheKey = '${identityHashCode(client)}|$normalizedDir';
+
+    if (!forceRefresh) {
+      final cached = _dirCache[cacheKey];
+      if (cached != null &&
+          DateTime.now().difference(cached.cachedAt) <= dirCacheTtl) {
+        return cached.entries;
+      }
+      final pending = _pendingDirReads[cacheKey];
+      if (pending != null) return pending;
+    }
+
+    final future = () async {
+      try {
+        final entries = await client.readDir(normalizedDir);
+        final result = <String, RemoteFileStat>{};
+        for (final entry in entries) {
+          final name = _resolveEntryName(entry.name, entry.path);
+          if (name == null || name.isEmpty) continue;
+          result[name] = RemoteFileStat(
+            eTag: entry.eTag,
+            size: entry.size,
+            modifiedAt: entry.mTime,
+          );
+        }
+        _dirCache[cacheKey] = _DirCacheEntry(result, DateTime.now());
+        return result;
+      } catch (error) {
+        if (isRemoteNotFound(error)) {
+          const empty = <String, RemoteFileStat>{};
+          _dirCache[cacheKey] = _DirCacheEntry(empty, DateTime.now());
+          return empty;
+        }
+        rethrow;
+      } finally {
+        _pendingDirReads.remove(cacheKey);
+      }
+    }();
+
+    _pendingDirReads[cacheKey] = future;
+    return future;
+  }
+
+  /// 预热同步根目录一次 `PROPFIND` 快照，让多包并行时共用同一份元数据。
+  Future<void> prefetchRemoteRoot(WebDavConfig config) async {
+    if (!config.enabled || !config.isConfigured) return;
+    final client = clientFor(config);
+    if (client == null) return;
+    try {
+      await listRemoteDir(
+        client: client,
+        dir: WebDavZipPaths.remoteRoot(config),
+        forceRefresh: true,
+      );
+    } catch (_) {
+      // 预热失败不阻断后续单独处理与精准报错
+    }
+  }
+
+  void invalidateDirCacheForPath(Client client, String remotePath) {
+    final parent = _parentDir(remotePath);
+    final cacheKey = '${identityHashCode(client)}|$parent';
+    _dirCache.remove(cacheKey);
+  }
+
+  Future<RemoteFileStat?> readRemoteStat({
+    required Client client,
+    required String remotePath,
+    bool forceRefresh = false,
+  }) async {
+    final normalized = remotePath.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '');
+    final slash = normalized.lastIndexOf('/');
+    final dir = slash <= 0 ? '/' : normalized.substring(0, slash);
+    final name = slash < 0 ? normalized : normalized.substring(slash + 1);
+    if (name.isEmpty) return null;
+    final entries = await listRemoteDir(
+      client: client,
+      dir: dir,
+      forceRefresh: forceRefresh,
+    );
+    return entries[name];
   }
 
   /// 读取远端文件的 Last-Modified；不存在则返回 null。
@@ -49,42 +264,27 @@ class WebDavZipTransfer {
     required Client client,
     required String remotePath,
   }) async {
-    final normalized = remotePath.replaceAll(RegExp(r'/+$'), '');
-    final slash = normalized.lastIndexOf('/');
-    final dir = slash <= 0 ? '/' : normalized.substring(0, slash);
-    final name = slash <= 0 ? normalized : normalized.substring(slash + 1);
-    try {
-      final entries = await client.readDir(dir);
-      for (final entry in entries) {
-        final entryName = entry.name;
-        final entryPath = (entry.path ?? '').replaceAll('\\', '/');
-        final matchesName = entryName == name;
-        final matchesPath =
-            entryPath == normalized || entryPath.endsWith('/$name');
-        if (matchesName || matchesPath) return entry.mTime;
-      }
-      return null;
-    } catch (error) {
-      if (isRemoteNotFound(error)) return null;
-      rethrow;
-    }
+    final stat = await readRemoteStat(client: client, remotePath: remotePath);
+    return stat?.modifiedAt;
   }
 
   /// 下载固定名 zip 的完整字节；远端不存在返回 null。
   Future<Uint8List?> downloadBytes({
     required Client client,
     required String remotePath,
-  }) async {
-    try {
-      final bytes = await client.read(remotePath);
-      if (bytes.isEmpty) {
-        throw StateError('远端压缩包为空：$remotePath');
+  }) {
+    return _transferGate.run(() async {
+      try {
+        final bytes = await client.read(remotePath);
+        if (bytes.isEmpty) {
+          throw StateError('远端压缩包为空：$remotePath');
+        }
+        return Uint8List.fromList(bytes);
+      } catch (error) {
+        if (isRemoteNotFound(error)) return null;
+        throw StateError('下载远端压缩包失败：$remotePath（$error）');
       }
-      return Uint8List.fromList(bytes);
-    } catch (error) {
-      if (isRemoteNotFound(error)) return null;
-      throw StateError('下载远端压缩包失败：$remotePath（$error）');
-    }
+    });
   }
 
   /// HTTP/WebDAV 的远端缺失；本机 [FileSystemException] 不算远端 404。
@@ -104,5 +304,44 @@ class WebDavZipTransfer {
 
   Future<io.File> createTempFile(String prefix, String extension) async {
     return WritableTemp.createFile(prefix, extension);
+  }
+
+  static String _normalizeDir(String dir) {
+    final cleaned = dir.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '');
+    return cleaned.isEmpty ? '/' : cleaned;
+  }
+
+  static String _parentDir(String remotePath) {
+    final normalized = remotePath
+        .replaceAll('\\', '/')
+        .replaceAll(RegExp(r'/+$'), '');
+    final slash = normalized.lastIndexOf('/');
+    return slash <= 0 ? '/' : normalized.substring(0, slash);
+  }
+
+  static String? _parentCacheKey(Client client, String remotePath) {
+    final idx = remotePath.lastIndexOf('/');
+    if (idx <= 0) return null;
+    final dir = remotePath.substring(0, idx);
+    if (dir.isEmpty || dir == '/') return null;
+    return '${identityHashCode(client)}|$dir';
+  }
+
+  static String? _resolveEntryName(String? entryName, String? entryPath) {
+    if (entryName != null && entryName.isNotEmpty) return entryName;
+    if (entryPath == null || entryPath.isEmpty) return null;
+    final normalized = entryPath
+        .replaceAll('\\', '/')
+        .replaceAll(RegExp(r'/+$'), '');
+    final slash = normalized.lastIndexOf('/');
+    return slash < 0 ? normalized : normalized.substring(slash + 1);
+  }
+
+  static bool _looksLikeMissingParentDir(Object error) {
+    final message = error.toString().toLowerCase();
+    return message.contains('404') ||
+        message.contains('409') ||
+        message.contains('not found') ||
+        message.contains('conflict');
   }
 }
