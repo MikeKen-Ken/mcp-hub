@@ -26,6 +26,8 @@ import 'skill_sync_result.dart';
 import 'skill_target.dart';
 import 'skill_webdav_folder_sync.dart';
 import 'antigravity_conversion.dart';
+import 'cursor_conversion.dart';
+import 'convert/cursor_rule_markdown.dart';
 import 'deepseek_conversion.dart';
 import 'doubao_conversion.dart';
 import 'workbuddy_conversion.dart';
@@ -77,6 +79,7 @@ class SkillSyncService extends ChangeNotifier {
   final DoubaoConversion _doubaoConversion = const DoubaoConversion();
   final AntigravityConversion _antigravityConversion =
       const AntigravityConversion();
+  final CursorConversion _cursorConversion = const CursorConversion();
   final PackageVersionStore _versionStore;
   final LastSyncAttemptStore? _attemptStore;
   final String? Function(AgentResourceKind resource, SkillTarget target)?
@@ -96,19 +99,19 @@ class SkillSyncService extends ChangeNotifier {
   final Map<AgentResourceKind, String> resourceFailures = {};
   DateTime? _progressStamp;
   static String get _codexNotOnWebDavMessage => tr(
-    'WebDAV 仅下载/上传 Cursor 目录；Codex / Open Code 由本机从 Cursor 转换生成，'
-        '请使用「一键转换」或先将缓存「应用到 Cursor」',
-    'WebDAV only downloads/uploads Cursor directories; Codex / OpenCode files are generated locally from Cursor. '
-        'Use “One-click conversion”, or first “Apply to Cursor” from the cache.',
+    'WebDAV 仅下载/上传 Antigravity（~/.gemini）主源目录；其余客户端由本机从 Antigravity 转换生成，'
+        '请使用「转换」或先将缓存「应用到 Antigravity」',
+    'WebDAV only downloads/uploads Antigravity (~/.gemini) directories; other clients are generated locally from Antigravity. '
+        'Use “Convert”, or first “Apply to Antigravity” from the cache.',
   );
   String? cachePathFor(SkillTarget target) => switch (target) {
+    SkillTarget.antigravity => McpPaths.antigravitySkillsCachePath,
     SkillTarget.cursor => McpPaths.cursorSkillsCachePath,
     SkillTarget.codex => McpPaths.codexSkillsCachePath,
     SkillTarget.openCode => McpPaths.openCodeSkillsPath,
     SkillTarget.workBuddy ||
     SkillTarget.workBuddyAi ||
     SkillTarget.deepSeekHarness ||
-    SkillTarget.antigravity ||
     SkillTarget.doubao => null,
   };
   String? deployPathFor(SkillTarget target) => switch (target) {
@@ -321,12 +324,12 @@ class SkillSyncService extends ChangeNotifier {
     return applyResourceFromCache(AgentResourceKind.skill, target: target);
   }
 
-  /// 把缓存全量镜像到正式 Cursor（不自动转换；请用「一键转换」）。
+  /// 把缓存全量镜像到正式 Antigravity 主源（不自动转换；请用「转换」）。
   Future<SkillSyncResult> applyResourceFromCache(
     AgentResourceKind resource, {
-    SkillTarget target = SkillTarget.cursor,
+    SkillTarget target = SkillTarget.antigravity,
   }) async {
-    if (!resource.supportsWebDav(target) && target != SkillTarget.cursor) {
+    if (!resource.supportsWebDav(target) && target != SkillTarget.antigravity) {
       return SkillSyncResult(
         ok: false,
         target: target,
@@ -378,6 +381,9 @@ class SkillSyncService extends ChangeNotifier {
       if (target == SkillTarget.doubao) {
         return _doubaoConversion.convert(resource);
       }
+      if (target == SkillTarget.cursor) {
+        return _cursorConversion.convert(resource);
+      }
       if (target == SkillTarget.antigravity) {
         return _antigravityConversion.convert(resource);
       }
@@ -388,11 +394,11 @@ class SkillSyncService extends ChangeNotifier {
     }, activity: tr('转换', 'Convert'));
   }
 
-  /// 以本机 Cursor 正式目录为源，转换单个资源到全部可转换目标（不碰缓存）。
+  /// 以本机 Antigravity 正式目录为源，转换单个资源到全部可转换目标（不碰缓存）。
   Future<SkillSyncResult> convertResourceToAllTargets(
     AgentResourceKind resource,
   ) async {
-    return _run(resource, SkillTarget.cursor, () async {
+    return _run(resource, SkillTarget.antigravity, () async {
       if (!McpPaths.isDesktopSupported) {
         throw StateError(
           tr('当前平台不支持目录转换', 'Directory conversion is not supported on this platform'),
@@ -482,24 +488,24 @@ class SkillSyncService extends ChangeNotifier {
       }
     }
 
-    if (resource.canConvertToAntigravity) {
+    if (resource.canConvertToCursor) {
       try {
-        final result = await _antigravityConversion.convert(resource);
+        final result = await _cursorConversion.convert(resource);
         deployedFiles += result.deployedFiles;
         packageCount += result.packageCount;
         parts.add(result.message);
         if (!result.ok) allOk = false;
       } catch (error) {
         allOk = false;
-        parts.add(tr('Antigravity：失败（$error）', 'Antigravity: failed ($error)'));
-        debugPrint('${resource.label} 转换 Antigravity 失败: $error');
+        parts.add(tr('Cursor：失败（$error）', 'Cursor: failed ($error)'));
+        debugPrint('${resource.label} 转换 Cursor 失败: $error');
       }
     }
 
     if (parts.isEmpty) {
       return SkillSyncResult(
         ok: false,
-        target: SkillTarget.cursor,
+        target: SkillTarget.antigravity,
         message: tr(
           '${resource.label} 暂无可转换目标',
           'No conversion target is available for ${resource.label}',
@@ -508,16 +514,16 @@ class SkillSyncService extends ChangeNotifier {
     }
     return SkillSyncResult(
       ok: allOk,
-      target: SkillTarget.cursor,
+      target: SkillTarget.antigravity,
       deployedFiles: deployedFiles,
       packageCount: packageCount,
       message: parts.join('；'),
     );
   }
 
-  /// 一键转换全部可转换资源（Skill / Rule / Command / Hook → Codex / Open Code）。
+  /// 一键转换全部可转换资源（Antigravity → Cursor / Codex / OpenCode / WorkBuddy / DeepSeek / Doubao）。
   Future<SkillSyncResult> convertAllFromCursor() async {
-    return _run(null, SkillTarget.cursor, () async {
+    return _run(null, SkillTarget.antigravity, () async {
       if (!McpPaths.isDesktopSupported) {
         throw StateError(
           tr('当前平台不支持目录转换', 'Directory conversion is not supported on this platform'),
@@ -533,7 +539,7 @@ class SkillSyncService extends ChangeNotifier {
             !resource.canConvertToWorkBuddy &&
             !resource.canConvertToDeepSeek &&
             !resource.canConvertToDoubao &&
-            !resource.canConvertToAntigravity) {
+            !resource.canConvertToCursor) {
           continue;
         }
         try {
@@ -550,7 +556,7 @@ class SkillSyncService extends ChangeNotifier {
       }
       return SkillSyncResult(
         ok: allOk,
-        target: SkillTarget.cursor,
+        target: SkillTarget.antigravity,
         deployedFiles: deployedFiles,
         packageCount: packageCount,
         message: parts.isEmpty
@@ -617,20 +623,20 @@ class SkillSyncService extends ChangeNotifier {
       recordAttempt: !noOp && !pulled.skipped,
       message: pulled.skipped
           ? tr(
-              'Cursor ${resource.label} 无变动，已跳过下载$skipHint（本地缓存 ${pulled.fileCount} 个文件）',
-              'Cursor ${resource.label} unchanged; download skipped (${pulled.fileCount} cached files)',
+              '${target.label} ${resource.label} 无变动，已跳过下载$skipHint（本地缓存 ${pulled.fileCount} 个文件）',
+              '${target.label} ${resource.label} unchanged; download skipped (${pulled.fileCount} cached files)',
             )
           : tr(
-              '已将 Cursor ${resource.label} 压缩包下载到缓存：'
+              '已将 ${target.label} ${resource.label} 压缩包下载到缓存：'
                   '${pulled.fileCount} 个文件'
                   '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
                   '$versionHint'
-                  ' → $cachePath（正式目录未动，请按需点击「应用到 Cursor」）',
-              'Downloaded the Cursor ${resource.label} archive to the cache: '
+                  ' → $cachePath（正式目录未动，请按需点击「应用到 Antigravity」）',
+              'Downloaded the ${target.label} ${resource.label} archive to the cache: '
                   '${pulled.fileCount} files'
                   '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
                   '$versionHint'
-                  ' → $cachePath (official directory unchanged; use “Apply to Cursor”)',
+                  ' → $cachePath (official directory unchanged; use “Apply to Antigravity”)',
             ),
     );
   }
@@ -686,16 +692,16 @@ class SkillSyncService extends ChangeNotifier {
       recordAttempt: !merged.skipped,
       message: merged.skipped
           ? tr(
-              '远端 Cursor ${resource.label} 无变动，已跳过下载（已保留本地缓存与增量项）',
-              'Remote Cursor ${resource.label} unchanged; download skipped (local cache & additions kept)',
+              '远端 ${target.label} ${resource.label} 无变动，已跳过下载（已保留本地缓存与增量项）',
+              'Remote ${target.label} ${resource.label} unchanged; download skipped (local cache & additions kept)',
             )
           : tr(
-              '已将 Cursor ${resource.label} 合并到缓存：'
+              '已将 ${target.label} ${resource.label} 合并到缓存：'
                   '写入 ${merged.fileCount} 个文件'
                   '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
                   '$versionHint'
                   ' → $cachePath（保留缓存原有项；正式目录未动）',
-              'Merged Cursor ${resource.label} into the cache: '
+              'Merged ${target.label} ${resource.label} into the cache: '
                   '${merged.fileCount} files written'
                   '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
                   '$versionHint'
@@ -709,9 +715,11 @@ class SkillSyncService extends ChangeNotifier {
     SkillTarget target,
     String cachePath,
   ) async {
-    if (target != SkillTarget.cursor) return;
+    if (!resource.supportsWebDav(target)) return;
     if (resource == AgentResourceKind.hook) {
-      final layout = CursorHooksLayout.cursorUser();
+      final layout = target == SkillTarget.antigravity
+          ? CursorHooksLayout.antigravityUser()
+          : CursorHooksLayout.cursorUser();
       if (layout == null) return;
       final hasJson = await File(layout.hooksJsonPath).exists();
       final hasHooksDir = await Directory(layout.hooksDirectoryPath).exists();
@@ -735,7 +743,15 @@ class SkillSyncService extends ChangeNotifier {
     }
 
     final deployPath = resourceDeployPathFor(resource, target);
-    if (deployPath == null || !await Directory(deployPath).exists()) return;
+    if (deployPath == null) return;
+    if (resource == AgentResourceKind.rule && target == SkillTarget.antigravity) {
+      final srcFile = File(deployPath);
+      if (!await srcFile.exists()) return;
+      await Directory(cachePath).create(recursive: true);
+      await srcFile.copy('$cachePath${Platform.pathSeparator}GEMINI.md');
+      return;
+    }
+    if (!await Directory(deployPath).exists()) return;
     await _folderCopy.copyContents(
       sourceDir: deployPath,
       targetDir: cachePath,
@@ -761,7 +777,9 @@ class SkillSyncService extends ChangeNotifier {
     await Directory(cachePath).create(recursive: true);
 
     if (resource == AgentResourceKind.hook) {
-      final layout = CursorHooksLayout.cursorUser();
+      final layout = target == SkillTarget.antigravity
+          ? CursorHooksLayout.antigravityUser()
+          : CursorHooksLayout.cursorUser();
       if (layout == null) {
         throw StateError(
           tr('当前平台不支持 Hook 应用', 'Hook application is not supported on this platform'),
@@ -776,14 +794,14 @@ class SkillSyncService extends ChangeNotifier {
         target: target,
         deployedFiles: deploy.copiedFiles,
         message: tr(
-          '已应用缓存中的 Cursor Hook（hooks.json 与 hooks/）：'
+          '已应用缓存中的 ${target.label} Hook（hooks.json 与 hooks/）：'
               '写入 ${deploy.copiedFiles} 个文件，删除多余 ${deploy.deletedEntries} 项'
               ' → ${layout.hooksJsonPath}'
-              '（未自动转换 Codex；请使用「一键转换」）',
-          'Applied cached Cursor Hook files (hooks.json and hooks/): '
+              '（未自动转换下游；请使用「转换」）',
+          'Applied cached ${target.label} Hook files (hooks.json and hooks/): '
               '${deploy.copiedFiles} files written, ${deploy.deletedEntries} extra items removed'
               ' → ${layout.hooksJsonPath}'
-              ' (Codex not converted; use “One-click conversion”)',
+              ' (downstream clients not converted; use “Convert”)',
         ),
       );
     }
@@ -792,6 +810,23 @@ class SkillSyncService extends ChangeNotifier {
     if (deployPath == null) {
       throw StateError(
         tr('${target.label} 不支持 ${resource.label} 覆盖', '${target.label} does not support applying ${resource.label}'),
+      );
+    }
+    if (resource == AgentResourceKind.rule && target == SkillTarget.antigravity) {
+      final written = await _applyRuleCacheToGeminiMd(cachePath, deployPath);
+      return SkillSyncResult(
+        ok: true,
+        target: target,
+        deployedFiles: written,
+        message: written == 0
+            ? tr(
+                '缓存中无有效 Rule 文件，未修改 $deployPath',
+                'No valid Rule file in cache; $deployPath unchanged',
+              )
+            : tr(
+                '已将缓存 Rule 应用到正式 Antigravity 主源 → $deployPath（请按需点击「转换」分发全平台）',
+                'Applied cached Rule to Antigravity → $deployPath (use “Convert” to distribute)',
+              ),
       );
     }
     final deploy = await _folderCopy.mirrorContents(
@@ -807,21 +842,46 @@ class SkillSyncService extends ChangeNotifier {
       deployedFiles: deploy.copiedFiles,
       packageCount: packages,
       message: tr(
-        '已将缓存的 Cursor ${resource.label} 应用到正式目录：'
+        '已将缓存的 ${target.label} ${resource.label} 应用到正式目录：'
             '写入 ${deploy.copiedFiles} 个文件，删除多余 ${deploy.deletedEntries} 项'
             '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
             ' → $deployPath'
-            '（未自动转换 Codex / OpenCode；请使用「一键转换」）',
-        'Applied the cached Cursor ${resource.label}: '
+            '（未自动转换下游；请使用「转换」）',
+        'Applied the cached ${target.label} ${resource.label}: '
             '${deploy.copiedFiles} files written, ${deploy.deletedEntries} extra items removed'
             '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
             ' → $deployPath'
-            ' (Codex / OpenCode not converted; use “One-click conversion”)',
+            ' (downstream clients not converted; use “Convert”)',
       ),
     );
   }
 
-  /// 直接从本机 Cursor 正式目录上传到远端（缓存只用于下载暂存，不参与上传）。
+  Future<int> _applyRuleCacheToGeminiMd(
+    String cachePath,
+    String geminiMdPath,
+  ) async {
+    final cachedGemini = File('$cachePath${Platform.pathSeparator}GEMINI.md');
+    final destFile = File(geminiMdPath);
+    await destFile.parent.create(recursive: true);
+    if (await cachedGemini.exists()) {
+      await cachedGemini.copy(destFile.path);
+      return 1;
+    }
+    final legacyRules = await CursorRuleMarkdown.loadGlobalRules(cachePath);
+    if (legacyRules.isEmpty) return 0;
+    final buf = StringBuffer();
+    for (final r in legacyRules) {
+      buf
+        ..writeln('# ${r.heading}')
+        ..writeln()
+        ..writeln(r.body)
+        ..writeln();
+    }
+    await destFile.writeAsString('${buf.toString().trimRight()}\n');
+    return 1;
+  }
+
+  /// 直接从本机 Antigravity 正式目录上传到远端（缓存只用于下载暂存，不参与上传）。
   Future<SkillSyncResult> _doPushOne(
     AgentResourceKind resource,
     SkillTarget target,
@@ -833,7 +893,9 @@ class SkillSyncService extends ChangeNotifier {
     Directory? staging;
     late final String localDir;
     if (resource == AgentResourceKind.hook) {
-      final layout = CursorHooksLayout.cursorUser();
+      final layout = target == SkillTarget.antigravity
+          ? CursorHooksLayout.antigravityUser()
+          : CursorHooksLayout.cursorUser();
       if (layout == null) {
         throw StateError(
           tr('当前平台不支持 Hook 上传', 'Hook upload is not supported on this platform'),
@@ -845,6 +907,20 @@ class SkillSyncService extends ChangeNotifier {
         bundleDir: staging.path,
       );
       localDir = staging.path;
+    } else if (resource == AgentResourceKind.rule &&
+        target == SkillTarget.antigravity) {
+      final deployPath = resourceDeployPathFor(resource, target);
+      if (deployPath == null) {
+        throw StateError(
+          tr('${target.label} 不支持 ${resource.label} 上传', '${target.label} does not support uploading ${resource.label}'),
+        );
+      }
+      staging = await WritableTemp.createDir('mcp_hub_rules_push');
+      final srcFile = File(deployPath);
+      if (await srcFile.exists()) {
+        await srcFile.copy('${staging.path}${Platform.pathSeparator}GEMINI.md');
+      }
+      localDir = staging.path;
     } else {
       final deployPath = resourceDeployPathFor(resource, target);
       if (deployPath == null) {
@@ -852,7 +928,6 @@ class SkillSyncService extends ChangeNotifier {
           tr('${target.label} 不支持 ${resource.label} 上传', '${target.label} does not support uploading ${resource.label}'),
         );
       }
-      // 正式目录不存在时创建空目录再上传，使远端与「空的本机 Cursor」一致。
       await Directory(deployPath).create(recursive: true);
       localDir = deployPath;
     }
@@ -898,11 +973,11 @@ class SkillSyncService extends ChangeNotifier {
         pushedFiles: pushedCount,
         packageCount: packages,
         message: tr(
-          '已从 Cursor 正式目录打包并上传 ${resource.label}：$pushedCount 个文件'
+          '已从 ${target.label} 正式目录打包并上传 ${resource.label}：$pushedCount 个文件'
               '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
               '（版本 ${formatPackageTime(uploadedAt)}）'
               ' → $remoteZip（已覆盖同名压缩包）',
-          'Packaged and uploaded ${resource.label} from the official Cursor directory: $pushedCount files'
+          'Packaged and uploaded ${resource.label} from the official ${target.label} directory: $pushedCount files'
               '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
               ' (version ${formatPackageTime(uploadedAt)})'
               ' → $remoteZip (same-name archive replaced)',

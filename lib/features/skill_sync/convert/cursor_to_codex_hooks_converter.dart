@@ -56,6 +56,13 @@ class CursorToCodexHooksConverter {
     'subagentStop': 'SubagentStop',
   };
 
+  static const _antigravityEventMap = <String, String>{
+    'SessionStart': 'SessionStart',
+    'PreToolUse': 'PreToolUse',
+    'PostToolUse': 'PostToolUse',
+    'Stop': 'Stop',
+  };
+
   static const _defaultMatcher = <String, String>{
     'beforeShellExecution': 'Bash',
     'afterShellExecution': 'Bash',
@@ -93,10 +100,11 @@ class CursorToCodexHooksConverter {
     if (await cursorJsonFile.exists()) {
       final decoded = jsonDecode(await cursorJsonFile.readAsString());
       if (decoded is! Map) {
-        throw const FormatException('Cursor hooks.json root must be an object');
+        throw const FormatException('hooks.json root must be an object');
       }
       final hooksNode = decoded['hooks'];
       if (hooksNode is Map) {
+        // Legacy Cursor hooks.json format: { "hooks": { "event": [...] } }
         for (final entry in hooksNode.entries) {
           final cursorEvent = '${entry.key}';
           final codexEvent = _eventMap[cursorEvent];
@@ -124,12 +132,51 @@ class CursorToCodexHooksConverter {
             converted += 1;
           }
         }
+      } else {
+        // Antigravity hooks.json format: { "<hookName>": { "enabled": true, "PreToolUse": [ { "matcher": "...", "hooks": [...] } ] } }
+        for (final namedEntry in decoded.entries) {
+          final hookCfg = namedEntry.value;
+          if (hookCfg is! Map) continue;
+          if (hookCfg['enabled'] == false) continue;
+          for (final evEntry in hookCfg.entries) {
+            final evName = '${evEntry.key}';
+            if (evName == 'enabled') continue;
+            final codexEvent = _antigravityEventMap[evName];
+            if (codexEvent == null) {
+              skipped.add(evName);
+              continue;
+            }
+            final items = evEntry.value;
+            if (items is! List) continue;
+            for (final item in items) {
+              if (item is! Map) continue;
+              final itemMap = Map<String, dynamic>.from(item);
+              if (itemMap['hooks'] is List) {
+                final mapped = _toCodexGroupFromAntigravityGroup(
+                  eventName: evName,
+                  groupMap: itemMap,
+                );
+                if (mapped != null) {
+                  grouped.putIfAbsent(codexEvent, () => []).add(mapped);
+                  converted += 1;
+                }
+              } else {
+                final group = _toCodexGroup(
+                  cursorEvent: evName,
+                  item: itemMap,
+                );
+                grouped.putIfAbsent(codexEvent, () => []).add(group);
+                converted += 1;
+              }
+            }
+          }
+        }
       }
     }
 
     final payload = <String, Object?>{
       'description':
-          'Generated from Cursor ~/.cursor/hooks.json by one-click conversion',
+          'Generated from Antigravity ~/.gemini/config/hooks.json by one-click conversion',
       'hooks': grouped,
     };
     final destJson = File(codex.hooksJsonPath);
@@ -150,6 +197,54 @@ class CursorToCodexHooksConverter {
       deletedEntries: scripts.deletedEntries,
       enabledFeatureFlag: enabledFlag,
     );
+  }
+
+  Map<String, Object?>? _toCodexGroupFromAntigravityGroup({
+    required String eventName,
+    required Map<String, dynamic> groupMap,
+  }) {
+    final rawHandlers = groupMap['hooks'];
+    if (rawHandlers is! List || rawHandlers.isEmpty) return null;
+    final handlers = <Map<String, Object?>>[];
+    for (final h in rawHandlers) {
+      if (h is! Map) continue;
+      final hm = Map<String, dynamic>.from(h);
+      final type = (hm['type']?.toString() ?? 'command').trim();
+      final command = hm['command']?.toString();
+      final timeout = hm['timeout'];
+      final out = <String, Object?>{'type': type.isEmpty ? 'command' : type};
+      if (command != null && command.trim().isNotEmpty) {
+        final relocated = relocateHookCommand(command.trim());
+        out['command'] = relocated.unix;
+        out['commandWindows'] = relocated.windows;
+        out['statusMessage'] = p.basename(relocated.unix);
+      }
+      if (timeout is num) {
+        out['timeout'] = timeout.toInt();
+      }
+      handlers.add(out);
+    }
+    if (handlers.isEmpty) return null;
+    final outGroup = <String, Object?>{'hooks': handlers};
+    final rawMatcher = groupMap['matcher']?.toString().trim() ?? '';
+    if (rawMatcher.isNotEmpty) {
+      outGroup['matcher'] = _mapAntigravityMatcher(rawMatcher);
+    }
+    return outGroup;
+  }
+
+  static String _mapAntigravityMatcher(String raw) {
+    if (raw == '*' || raw.isEmpty) return raw;
+    return raw
+        .split('|')
+        .map((tok) {
+          final t = tok.trim();
+          if (t == 'run_command') return 'Bash';
+          if (t == 'read_file' || t == 'view_file') return 'Read';
+          if (t == 'write_file' || t == 'edit_file') return 'Write';
+          return t;
+        })
+        .join('|');
   }
 
   Map<String, Object?> _toCodexGroup({
@@ -218,6 +313,7 @@ class CursorToCodexHooksConverter {
   static ({String unix, String windows}) relocateHookCommand(String command) {
     var unix = command.replaceAll(r'\', '/');
     unix = unix.replaceAll('.cursor/hooks/', '~/.codex/hooks/');
+    unix = unix.replaceAll('.gemini/config/hooks/', '~/.codex/hooks/');
     unix = unix.replaceAll('./hooks/', '~/.codex/hooks/');
     unix = unix.replaceAllMapped(
       RegExp(r'''(^|[\s"'])hooks/'''),

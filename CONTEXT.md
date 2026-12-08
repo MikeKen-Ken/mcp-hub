@@ -1,6 +1,6 @@
 # Agent Hub
 
-Agent Hub keeps two kinds of configuration for Cursor, Codex, Open Code, WorkBuddy, WorkBuddy AI, DeepSeek Harness, Antigravity, and Doubao. They belong to one product. They do not use the same steps. WorkBuddy and WorkBuddy AI receive Skill and Rule copies. DeepSeek Harness receives Skill copies, a managed section of `~/.dsh/AGENTS.md`, and MCP rows in `~/.dsh/cordis.patch.yml`. Antigravity receives Skill copies, a managed section of `~/.gemini/GEMINI.md`, and MCP rows in `~/.gemini/config/mcp_config.json`. Doubao receives Skill copies in its workspace `.user_skills` folder; its connectors are configured inside the app, so no local MCP file is written. Command and Hook are not written for those clients.
+Agent Hub keeps two kinds of configuration for Antigravity, Cursor, Codex, Open Code, WorkBuddy, WorkBuddy AI, DeepSeek Harness, and Doubao. They belong to one product. Antigravity (`~/.gemini`: Skills `~/.gemini/config/skills`, single-file Rule `~/.gemini/GEMINI.md`, Hooks `~/.gemini/config/hooks.json` + `hooks/`, and plugins) is the authoritative primary source. Cursor receives Skill copies (`~/.cursor/skills`) and synced Rule (`~/.cursor/rules/common/gemini-sync.mdc`). Codex receives Skill, `AGENTS.md`, and `hooks.json` conversions. Open Code receives Skill and `AGENTS.md` conversions. WorkBuddy and WorkBuddy AI receive Skill and Rule copies. DeepSeek Harness receives Skill copies, a managed section of `~/.dsh/AGENTS.md`, and MCP rows in `~/.dsh/cordis.patch.yml`. Doubao receives Skill copies in its workspace `.user_skills` folder; its connectors are configured inside the app, so no local MCP file is written.
 
 ## Language
 
@@ -33,7 +33,7 @@ A Folder resource of Rule files.
 A Folder resource of Hook files.
 
 **Hub cache**:
-The Hub local copy of Folder resources. It is not the official Cursor folders.
+The Hub local copy of Folder resources. It is not the official Antigravity folders.
 _Avoid_: official directory, client folder (for this copy)
 
 **Client MCP config**:

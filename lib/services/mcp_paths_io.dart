@@ -38,6 +38,9 @@ abstract final class McpPaths {
 
   static String get cursorSkillsCachePath => p.join(skillsCacheRoot, 'cursor');
 
+  static String get antigravitySkillsCachePath =>
+      p.join(skillsCacheRoot, 'antigravity');
+
   static String get codexSkillsCachePath => p.join(skillsCacheRoot, 'codex');
 
   static String get agentResourcesCacheRoot =>
@@ -158,6 +161,13 @@ abstract final class McpPaths {
   /// Antigravity 全局 Rule 文件（`~/.gemini/GEMINI.md`，单个文件）。
   static String get antigravityGeminiMdPath =>
       p.join(_userProfile, '.gemini', 'GEMINI.md');
+
+  /// Antigravity 全局 Hooks 配置（`~/.gemini/config/hooks.json`）与脚本目录。
+  static String get antigravityHooksJsonPath =>
+      p.join(antigravityConfigDirectory, 'hooks.json');
+
+  static String get antigravityHooksPath =>
+      p.join(antigravityConfigDirectory, 'hooks');
 
   /// Antigravity 全局插件目录（`~/.gemini/config/plugins`）。
   static String get antigravityPluginsPath =>

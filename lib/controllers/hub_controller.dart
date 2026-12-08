@@ -1196,7 +1196,7 @@ class HubController extends ChangeNotifier {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.sync,
       action: tr('下载 ${resource.label} 到缓存', 'Download ${resource.label} to cache'),
-      target: 'Cursor',
+      target: 'Antigravity',
       run: () => skillSync.syncResourceToAllTargets(resource),
     );
     _lastMessage = result.message;
@@ -1210,7 +1210,7 @@ class HubController extends ChangeNotifier {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.sync,
       action: tr('上传 ${resource.label}', 'Upload ${resource.label}'),
-      target: 'Cursor',
+      target: 'Antigravity',
       run: () => skillSync.pushResourceToAllTargets(resource),
     );
     _lastMessage = result.message;
@@ -1224,7 +1224,7 @@ class HubController extends ChangeNotifier {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.sync,
       action: tr('合并 ${resource.label} 到缓存', 'Merge ${resource.label} into cache'),
-      target: 'Cursor',
+      target: 'Antigravity',
       run: () => skillSync.mergeResourceToAllTargets(resource),
     );
     _lastMessage = result.message;
@@ -1239,7 +1239,7 @@ class HubController extends ChangeNotifier {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.convert,
       action: tr('转换 ${resource.label}', 'Convert ${resource.label}'),
-      target: 'Cursor → ${target.label}',
+      target: 'Antigravity → ${target.label}',
       run: () => skillSync.convertFromCursor(resource, target: target),
     );
     _lastMessage = result.message;
@@ -1325,8 +1325,8 @@ class HubController extends ChangeNotifier {
   ) async {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.apply,
-      action: tr('应用 ${resource.label} 到 Cursor', 'Apply ${resource.label} to Cursor'),
-      target: 'Cursor',
+      action: tr('应用 ${resource.label} 到 Antigravity', 'Apply ${resource.label} to Antigravity'),
+      target: 'Antigravity',
       run: () => skillSync.applyResourceFromCache(resource),
     );
     _lastMessage = result.message;
@@ -1338,7 +1338,7 @@ class HubController extends ChangeNotifier {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.apply,
       action: tr('应用文件夹资源', 'Apply Folder resources'),
-      target: tr('全部资源 → Cursor / Antigravity', 'All resources → Cursor / Antigravity'),
+      target: tr('全部资源 → Antigravity', 'All resources → Antigravity'),
       run: () async {
         final folders = await skillSync.applyAllResourcesFromCache();
         final agy = await antigravityPlugins.applyFromCache(

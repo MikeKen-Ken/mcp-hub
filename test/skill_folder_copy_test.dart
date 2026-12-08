@@ -34,17 +34,28 @@ void main() {
       expect(AgentResourceKind.hook.wireName, 'hooks');
     });
 
-    test('WebDAV 仅 Cursor；Codex 靠本机转换', () {
+    test('WebDAV 仅 Antigravity（不含 Command）；其余靠本机转换', () {
       for (final resource in AgentResourceKind.values) {
-        expect(resource.supportsWebDav(SkillTarget.cursor), isTrue);
+        final expectedAgy = resource != AgentResourceKind.command;
+        expect(resource.supportsWebDav(SkillTarget.antigravity), expectedAgy);
+        expect(resource.supportsWebDav(SkillTarget.cursor), isFalse);
         expect(resource.supportsWebDav(SkillTarget.codex), isFalse);
-        expect(resource.webDavTargets.toList(), [SkillTarget.cursor]);
-        expect(resource.supportedTargets.toList(), [SkillTarget.cursor]);
+        expect(
+          resource.webDavTargets.toList(),
+          expectedAgy ? [SkillTarget.antigravity] : const [],
+        );
+        expect(
+          resource.supportedTargets.toList(),
+          expectedAgy ? [SkillTarget.antigravity] : const [],
+        );
       }
       expect(AgentResourceKind.skill.canConvertToCodex, isTrue);
       expect(AgentResourceKind.rule.canConvertToCodex, isTrue);
       expect(AgentResourceKind.hook.canConvertToCodex, isTrue);
       expect(AgentResourceKind.command.canConvertToCodex, isFalse);
+      expect(AgentResourceKind.skill.canConvertToCursor, isTrue);
+      expect(AgentResourceKind.rule.canConvertToCursor, isTrue);
+      expect(AgentResourceKind.hook.canConvertToCursor, isFalse);
       expect(
         AgentResourceKind.hook.canConvertTo(SkillTarget.openCode),
         isFalse,

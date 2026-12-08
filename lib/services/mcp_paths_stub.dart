@@ -11,6 +11,7 @@ abstract final class McpPaths {
   static String? get operationLogsPath => null;
   static String? get skillsCacheRoot => null;
   static String? get cursorSkillsCachePath => null;
+  static String? get antigravitySkillsCachePath => null;
   static String? get codexSkillsCachePath => null;
   static String? get agentResourcesCacheRoot => null;
   static String? resourceCachePath(String resource, String target) => null;
@@ -47,6 +48,8 @@ abstract final class McpPaths {
   static String? get antigravityMcpConfigPath => null;
   static String? get antigravitySkillsPath => null;
   static String? get antigravityGeminiMdPath => null;
+  static String? get antigravityHooksJsonPath => null;
+  static String? get antigravityHooksPath => null;
   static String? get antigravityPluginsPath => null;
   static String? get antigravityConfigJsonPath => null;
   static String? get antigravitySidecarsPath => null;

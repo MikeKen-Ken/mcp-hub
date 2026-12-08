@@ -81,7 +81,7 @@ class ConfigBackupService {
                : AntigravityConfigLayout.desktopDefault),
        _hooksBundle = hooksBundle ?? const CursorHooksBundle(),
        _cursorHooksLayoutProvider =
-           cursorHooksLayoutProvider ?? CursorHooksLayout.cursorUser;
+           cursorHooksLayoutProvider ?? CursorHooksLayout.antigravityUser;
 
   final SkillFolderCopy _folderCopy;
   final Iterable<ConfigBackupResourceSource> Function()
@@ -132,10 +132,22 @@ class ConfigBackupService {
       );
       fileCount += 1;
 
-      // 与 WebDAV 约定一致：资源权威源为 Cursor；Codex 由转换生成（另存 AGENTS.md）。
+      // 与 WebDAV 约定一致：资源权威源为 Antigravity；其余客户端由转换生成（另存 Codex AGENTS.md）。
       for (final source in _resourceSourcesProvider()) {
-        final sourceDir = Directory(source.sourcePath);
-        if (!await sourceDir.exists()) continue;
+        final type = FileSystemEntity.typeSync(
+          source.sourcePath,
+          followLinks: false,
+        );
+        if (type == FileSystemEntityType.notFound) continue;
+        if (type == FileSystemEntityType.file) {
+          final destDir = Directory(p.join(staging.path, source.zipPath));
+          await destDir.create(recursive: true);
+          await File(source.sourcePath).copy(
+            p.join(destDir.path, p.basename(source.sourcePath)),
+          );
+          fileCount += 1;
+          continue;
+        }
 
         final copied = await _folderCopy.copyContents(
           sourceDir: source.sourcePath,
@@ -149,7 +161,7 @@ class ConfigBackupService {
           staging.path,
           ConfigBackupPaths.resourceZipDir(
             AgentResourceKind.hook,
-            SkillTarget.cursor,
+            SkillTarget.antigravity,
           ),
         ),
       );
@@ -177,8 +189,8 @@ class ConfigBackupService {
         appName: AppBrand.displayName,
         fileCount: fileCount,
         notes:
-            'Includes the MCP catalog, local Cursor Skill/Command/Rule/Hook resources, and Codex AGENTS.md; '
-            'excludes the WebDAV password and server repository clones. Generate Codex Skills / Hooks by converting from Cursor.',
+            'Includes the MCP catalog, local Antigravity Skill/Rule/Hook resources, Antigravity plugins, and Codex AGENTS.md; '
+            'excludes the WebDAV password and server repository clones.',
       );
       await File(
         p.join(staging.path, ConfigBackupManifest.fileName),
@@ -240,8 +252,20 @@ class ConfigBackupService {
     );
 
     for (final source in _resourceSourcesProvider()) {
+      final type = FileSystemEntity.typeSync(
+        source.sourcePath,
+        followLinks: false,
+      );
+      if (type == FileSystemEntityType.notFound) continue;
+      if (type == FileSystemEntityType.file) {
+        final file = File(source.sourcePath);
+        addText('${source.zipPath}/${p.basename(file.path)}');
+        await for (final bytes in file.openRead()) {
+          converter.add(bytes);
+        }
+        continue;
+      }
       final sourceDir = Directory(source.sourcePath);
-      if (!await sourceDir.exists()) continue;
       final files = <File>[];
       await for (final entity in sourceDir.list(
         recursive: true,
@@ -393,7 +417,17 @@ class ConfigBackupService {
 
           final deploy = ConfigBackupPaths.localDeployPath(resource, target);
           final cache = ConfigBackupPaths.localCachePath(resource, target);
-          if (deploy != null) {
+          if (resource == AgentResourceKind.rule &&
+              target == SkillTarget.antigravity &&
+              deploy != null) {
+            final srcGemini = File(p.join(zipAbs, 'GEMINI.md'));
+            if (await srcGemini.exists()) {
+              final dest = File(deploy);
+              await dest.parent.create(recursive: true);
+              await srcGemini.copy(dest.path);
+              restoredFiles += 1;
+            }
+          } else if (deploy != null) {
             final copied = await _folderCopy.copyContents(
               sourceDir: zipAbs,
               targetDir: deploy,
@@ -408,27 +442,27 @@ class ConfigBackupService {
 
       restoredFiles += await _importCursorHooks(root);
 
-      // 兼容旧备份中的 resources/*/codex（新导出不再写入；忽略缺失即可）。
-      for (final resource in [
-        AgentResourceKind.skill,
-        AgentResourceKind.rule,
-      ]) {
-        final zipRel = ConfigBackupPaths.resourceZipDir(
-          resource,
-          SkillTarget.codex,
-        );
-        final zipAbs = p.join(root.path, zipRel);
-        if (!await Directory(zipAbs).exists()) continue;
-        final deploy = ConfigBackupPaths.localDeployPath(
-          resource,
-          SkillTarget.codex,
-        );
-        if (deploy == null) continue;
-        final copied = await _folderCopy.copyContents(
-          sourceDir: zipAbs,
-          targetDir: deploy,
-        );
-        restoredFiles += copied.copiedFiles;
+      // 兼容旧备份中的 resources/*/{cursor,codex}。
+      for (final legacyTarget in [SkillTarget.cursor, SkillTarget.codex]) {
+        for (final resource in AgentResourceKind.values) {
+          if (resource == AgentResourceKind.hook) continue;
+          final zipRel = ConfigBackupPaths.resourceZipDir(
+            resource,
+            legacyTarget,
+          );
+          final zipAbs = p.join(root.path, zipRel);
+          if (!await Directory(zipAbs).exists()) continue;
+          final deploy = ConfigBackupPaths.localDeployPath(
+            resource,
+            legacyTarget,
+          );
+          if (deploy == null) continue;
+          final copied = await _folderCopy.copyContents(
+            sourceDir: zipAbs,
+            targetDir: deploy,
+          );
+          restoredFiles += copied.copiedFiles;
+        }
       }
 
       final agentsZip = File(
@@ -487,12 +521,20 @@ class ConfigBackupService {
   }
 
   Future<int> _importCursorHooks(Directory root) async {
-    final zipRel = ConfigBackupPaths.resourceZipDir(
+    final agyRel = ConfigBackupPaths.resourceZipDir(
+      AgentResourceKind.hook,
+      SkillTarget.antigravity,
+    );
+    final legacyCursorRel = ConfigBackupPaths.resourceZipDir(
       AgentResourceKind.hook,
       SkillTarget.cursor,
     );
-    final zipAbs = p.join(root.path, zipRel);
-    if (!await Directory(zipAbs).exists()) return 0;
+    final agyAbs = p.join(root.path, agyRel);
+    final cursorAbs = p.join(root.path, legacyCursorRel);
+    final zipAbs = await Directory(agyAbs).exists()
+        ? agyAbs
+        : (await Directory(cursorAbs).exists() ? cursorAbs : '');
+    if (zipAbs.isEmpty) return 0;
     final layout = _cursorHooksLayoutProvider();
     var count = 0;
     if (layout != null) {
@@ -504,7 +546,7 @@ class ConfigBackupService {
     }
     final cache = ConfigBackupPaths.localCachePath(
       AgentResourceKind.hook,
-      SkillTarget.cursor,
+      SkillTarget.antigravity,
     );
     if (cache != null) {
       await _folderCopy.copyContents(sourceDir: zipAbs, targetDir: cache);
@@ -520,7 +562,7 @@ class ConfigBackupService {
     if (layout == null) return;
     final zipPrefix = ConfigBackupPaths.resourceZipDir(
       AgentResourceKind.hook,
-      SkillTarget.cursor,
+      SkillTarget.antigravity,
     );
     final jsonFile = File(layout.hooksJsonPath);
     if (await jsonFile.exists()) {

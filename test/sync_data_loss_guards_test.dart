@@ -164,19 +164,21 @@ void main() {
     );
   });
 
-  test('SkillSyncService 合并后应用到 Cursor 时保留本机尚未上传的本地资源', () async {
+  test('SkillSyncService 合并后应用到 Antigravity 时保留本机尚未上传的本地 Skill', () async {
     final temp = await Directory.systemTemp.createTemp('skill_merge_seed_');
     addTearDown(() async => temp.delete(recursive: true));
 
-    final localRules = Directory(p.join(temp.path, 'local_cursor_rules'))
+    final localSkills = Directory(p.join(temp.path, 'local_agy_skills'))
       ..createSync();
-    File(p.join(localRules.path, 'local-only.mdc')).writeAsStringSync('# local');
-    final cacheRules = Directory(p.join(temp.path, 'cache_cursor_rules'))
+    Directory(p.join(localSkills.path, 'local-only')).createSync();
+    File(p.join(localSkills.path, 'local-only', 'SKILL.md')).writeAsStringSync('# local');
+    final cacheSkills = Directory(p.join(temp.path, 'cache_agy_skills'))
       ..createSync();
 
-    final remoteSrc = Directory(p.join(temp.path, 'remote_rules'))..createSync();
-    File(p.join(remoteSrc.path, 'remote-only.mdc')).writeAsStringSync('# remote');
-    final remoteZip = File(p.join(temp.path, 'rules.zip'));
+    final remoteSrc = Directory(p.join(temp.path, 'remote_skills'))..createSync();
+    Directory(p.join(remoteSrc.path, 'remote-only')).createSync();
+    File(p.join(remoteSrc.path, 'remote-only', 'SKILL.md')).writeAsStringSync('# remote');
+    final remoteZip = File(p.join(temp.path, 'skills.zip'));
     await const ZipDirectoryCodec().packDirectory(
       sourceDir: remoteSrc.path,
       zipPath: remoteZip.path,
@@ -194,26 +196,26 @@ void main() {
       pushDebounceSeconds: 5,
     );
     final transfer = _InMemoryCatalogTransfer();
-    transfer.files[WebDavZipPaths.resourceZip(cfg, 'rules')] =
+    transfer.files[WebDavZipPaths.resourceZip(cfg, 'skills')] =
         await remoteZip.readAsBytes();
 
     final service = SkillSyncService(
       loadConfig: () async => cfg,
       folderSync: SkillWebDavFolderSync(zipTransfer: transfer),
-      cachePathResolver: (_, _) => cacheRules.path,
-      deployPathResolver: (_, _) => localRules.path,
+      cachePathResolver: (_, _) => cacheSkills.path,
+      deployPathResolver: (_, _) => localSkills.path,
     );
 
     final mergeRes = await service.mergeResourceFromWebDav(
-      AgentResourceKind.rule,
-      SkillTarget.cursor,
+      AgentResourceKind.skill,
+      SkillTarget.antigravity,
     );
     expect(mergeRes.ok, isTrue, reason: mergeRes.message);
 
-    final applyRes = await service.applyResourceFromCache(AgentResourceKind.rule);
+    final applyRes = await service.applyResourceFromCache(AgentResourceKind.skill);
     expect(applyRes.ok, isTrue, reason: applyRes.message);
 
-    expect(File(p.join(localRules.path, 'local-only.mdc')).existsSync(), isTrue);
-    expect(File(p.join(localRules.path, 'remote-only.mdc')).existsSync(), isTrue);
+    expect(File(p.join(localSkills.path, 'local-only', 'SKILL.md')).existsSync(), isTrue);
+    expect(File(p.join(localSkills.path, 'remote-only', 'SKILL.md')).existsSync(), isTrue);
   });
 }

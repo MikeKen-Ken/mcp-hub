@@ -38,7 +38,7 @@ class DoubaoConversion {
     }
 
     final workspace = McpPaths.doubaoWorkspacePath;
-    final source = McpPaths.cursorSkillsPath;
+    final source = McpPaths.antigravitySkillsPath;
     final destination = AgentPlatforms.localResourcePath(resource, target);
     if (workspace == null || destination == null || source == null) {
       throw StateError(
@@ -60,8 +60,8 @@ class DoubaoConversion {
         ok: true,
         target: target,
         message: tr(
-          'Cursor Skill 目录不存在，跳过转换 → $source',
-          'Cursor Skill directory not found, skipped → $source',
+          'Antigravity Skill 目录不存在，跳过转换 → $source',
+          'Antigravity Skill directory not found, skipped → $source',
         ),
       );
     }
@@ -101,9 +101,9 @@ class DoubaoConversion {
               'Cursor Skill directory is empty, nothing converted → $destination',
             )
           : tr(
-              '已从 Cursor 转换 ${result.packages} 个 Skill 到豆包'
+              '已从 Antigravity 转换 ${result.packages} 个 Skill 到豆包'
                   '（${result.copiedFiles} 个文件$rewriteHint$removedHint；保留目标端非托管 Skill$errorHint）→ $destination',
-              'Converted ${result.packages} Skills from Cursor to Doubao '
+              'Converted ${result.packages} Skills from Antigravity to Doubao '
                   '(${result.copiedFiles} files$rewriteHint$removedHint; unmanaged Doubao Skills are kept$errorHint) → $destination',
             ),
     );

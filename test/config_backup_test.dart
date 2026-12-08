@@ -159,10 +159,13 @@ void main() {
         resourceSourcesProvider: () => [
           ConfigBackupResourceSource(
             sourcePath: resources.path,
-            zipPath: 'resources/skills/cursor',
+            zipPath: 'resources/skills/antigravity',
           ),
         ],
         codexAgentsMdPathProvider: () => agents.path,
+        antigravityPluginsPathProvider: () => null,
+        antigravityConfigLayoutProvider: () => null,
+        cursorHooksLayoutProvider: () => null,
       );
       const servers = [
         McpServerEntry(id: 'demo', name: 'Demo', transport: McpTransport.stdio),

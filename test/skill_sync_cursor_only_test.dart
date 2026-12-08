@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:mcp_hub/features/skill_sync/agent_resource_kind.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_agents_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_hooks_converter.dart';
@@ -9,12 +12,11 @@ import 'package:mcp_hub/features/skill_sync/skill_folder_copy.dart';
 import 'package:mcp_hub/features/skill_sync/skill_sync_service.dart';
 import 'package:mcp_hub/features/skill_sync/skill_target.dart';
 import 'package:mcp_hub/features/skill_sync/skill_webdav_folder_sync.dart';
-import 'package:mcp_hub/services/mcp_paths.dart';
 import 'package:mcp_hub/webdav/webdav_config.dart';
 import 'package:webdav_client/webdav_client.dart';
 
 void main() {
-  group('SkillSyncService Cursor-only WebDAV', () {
+  group('SkillSyncService Antigravity-only WebDAV', () {
     late SkillSyncService service;
 
     setUp(() {
@@ -27,14 +29,14 @@ void main() {
         SkillTarget.codex,
       );
       expect(pull.ok, isFalse);
-      expect(pull.message, contains('仅下载/上传 Cursor'));
+      expect(pull.message, contains('仅下载/上传 Antigravity'));
 
       final push = await service.pushResourceToWebDav(
         AgentResourceKind.rule,
         SkillTarget.codex,
       );
       expect(push.ok, isFalse);
-      expect(push.message, contains('仅下载/上传 Cursor'));
+      expect(push.message, contains('仅下载/上传 Antigravity'));
     });
 
     test('Hook 一键转换明确不支持 Open Code', () async {
@@ -52,9 +54,13 @@ void main() {
       expect(result.message, contains('暂无 Codex 对等目录'));
     });
 
-    test('上传直接读取 Cursor 正式目录，不经缓存', () async {
+    test('上传直接读取 Antigravity 正式目录，不经缓存', () async {
+      final temp = await Directory.systemTemp.createTemp('agy_push_');
+      addTearDown(() async => temp.delete(recursive: true));
+      final official = p.join(temp.path, 'official_skills');
+      final cache = p.join(temp.path, 'cache_skills');
       final folderSync = _RecordingFolderSync();
-      final configured = const WebDavConfig(
+      const configured = WebDavConfig(
         enabled: true,
         serverUrl: 'https://dav.example.com/',
         username: 'user',
@@ -68,26 +74,32 @@ void main() {
       final sync = SkillSyncService(
         loadConfig: () async => configured,
         folderSync: folderSync,
+        cachePathResolver: (_, _) => cache,
+        deployPathResolver: (_, _) => official,
       );
 
       final result = await sync.pushResourceToWebDav(
         AgentResourceKind.skill,
-        SkillTarget.cursor,
+        SkillTarget.antigravity,
       );
 
       expect(result.ok, isTrue);
       expect(folderSync.pushCount, 1);
-      expect(folderSync.pushedLocalDir, McpPaths.cursorSkillsPath);
-      expect(folderSync.pushedLocalDir, isNot(McpPaths.cursorSkillsCachePath));
+      expect(folderSync.pushedLocalDir, official);
+      expect(folderSync.pushedLocalDir, isNot(cache));
       expect(folderSync.pushedResourceWire, 'skills');
       expect(result.message, contains('正式目录'));
     });
 
-    test('覆盖 Cursor 后不自动转换；需显式一键转换', () async {
+    test('覆盖 Antigravity 后不自动转换；需显式一键转换', () async {
+      final temp = await Directory.systemTemp.createTemp('agy_apply_');
+      addTearDown(() async => temp.delete(recursive: true));
       var openCodeCalls = 0;
       final sync = SkillSyncService(
         loadConfig: () async => WebDavConfig.empty,
         folderCopy: const _NoopFolderCopy(),
+        cachePathResolver: (_, _) => p.join(temp.path, 'cache'),
+        deployPathResolver: (_, _) => p.join(temp.path, 'deploy'),
         openCodeConverter: _RecordingOpenCodeConverter(
           () => openCodeCalls += 1,
         ),
@@ -96,7 +108,7 @@ void main() {
       final apply = await sync.applyResourceFromCache(AgentResourceKind.skill);
       expect(apply.ok, isTrue);
       expect(openCodeCalls, 0);
-      expect(apply.message, contains('请使用「一键转换」'));
+      expect(apply.message, contains('请使用「转换」'));
 
       final convert = await sync.convertResourceToAllTargets(
         AgentResourceKind.skill,

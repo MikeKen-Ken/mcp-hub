@@ -39,16 +39,16 @@ class SyncHubView extends StatelessWidget {
         icon: Icons.dns_outlined,
         label: tr('MCP 服务', 'MCP Servers'),
         value: tr('${hub.servers.length} 个', '${hub.servers.length}'),
-        subtitle: tr('Cursor 已写入 ${counts.mcp}', '${counts.mcp} in Cursor'),
+        subtitle: tr('Antigravity 已写入 ${counts.mcp}', '${counts.mcp} in Antigravity'),
         accentColor: scheme.primary,
         onTap: onOpenMcp,
       ),
       _KpiTile(
         icon: Icons.layers_outlined,
-        label: tr('Cursor 文件夹资源', 'Folder Resources'),
+        label: tr('Antigravity 文件夹资源', 'Folder Resources'),
         value:
-            '${counts.forResource(AgentResourceKind.skill)} / ${counts.forResource(AgentResourceKind.command)} / ${counts.forResource(AgentResourceKind.rule)} / ${counts.forResource(AgentResourceKind.hook)}',
-        subtitle: 'Skill · Cmd · Rule · Hook',
+            '${counts.forResource(AgentResourceKind.skill)} / ${counts.forResource(AgentResourceKind.rule)} / ${counts.forResource(AgentResourceKind.hook)}',
+        subtitle: 'Skill · Rule · Hook',
         accentColor: scheme.primary,
       ),
       _KpiTile(

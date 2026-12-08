@@ -6,7 +6,7 @@ import 'package:path/path.dart' as p;
 import '../../services/mcp_paths.dart';
 import 'cursor_item_counts.dart';
 
-/// Counts items in Cursor's official directories (not Hub cache).
+/// Counts items in the authoritative Antigravity directories (not Hub cache).
 ///
 /// Uses synchronous directory reads so counts match files that were just
 /// written by Apply / Write to Clients.
@@ -30,16 +30,30 @@ class CursorItemCounter {
   Future<CursorItemCounts> load() async => loadSync();
 
   CursorItemCounts loadSync() {
+    final ruleTarget = rulesDir ?? McpPaths.antigravityGeminiMdPath;
     return CursorItemCounts(
-      mcp: countMcpServers(mcpJsonPath ?? McpPaths.cursorMcpJsonPath),
-      skills: countSkillPackages(skillsDir ?? McpPaths.cursorSkillsPath),
-      commands: countNonDotFiles(commandsDir ?? McpPaths.cursorCommandsPath),
-      rules: countNonDotFiles(rulesDir ?? McpPaths.cursorRulesPath),
+      mcp: countMcpServers(mcpJsonPath ?? McpPaths.antigravityMcpConfigPath),
+      skills: countSkillPackages(skillsDir ?? McpPaths.antigravitySkillsPath),
+      commands: commandsDir != null ? countNonDotFiles(commandsDir) : 0,
+      rules: countRuleItems(ruleTarget),
       hooks: countHookFiles(
-        jsonPath: hooksJsonPath ?? McpPaths.cursorHooksJsonPath,
-        scriptsDir: hooksDir ?? McpPaths.cursorHooksPath,
+        jsonPath: hooksJsonPath ?? McpPaths.antigravityHooksJsonPath,
+        scriptsDir: hooksDir ?? McpPaths.antigravityHooksPath,
       ),
     );
+  }
+
+  static int countRuleItems(String? path) {
+    if (path == null || path.isEmpty) return 0;
+    final type = FileSystemEntity.typeSync(path, followLinks: false);
+    if (type == FileSystemEntityType.file) {
+      try {
+        return File(path).readAsStringSync().trim().isEmpty ? 0 : 1;
+      } catch (_) {
+        return 0;
+      }
+    }
+    return countNonDotFiles(path);
   }
 
   static int countMcpServers(String? jsonPath) {

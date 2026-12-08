@@ -157,10 +157,9 @@ class CursorToOpenCodeConverter {
     required String sourceDir,
     required String targetPath,
   }) async {
-    final source = Directory(sourceDir);
     final output = File(targetPath);
     await output.parent.create(recursive: true);
-    if (!await source.exists()) {
+    if (FileSystemEntity.typeSync(sourceDir) == FileSystemEntityType.notFound) {
       return 0;
     }
 
@@ -177,16 +176,16 @@ class CursorToOpenCodeConverter {
     if (hasMarkers) {
       final managed = StringBuffer()
         ..writeln(CursorRuleMarkdown.rulesBegin)
-        ..writeln('# Rules converted from Cursor')
+        ..writeln('# Global working rules')
         ..writeln()
         ..writeln(
           'OpenCode loads this file as the global `AGENTS.md`. '
-          'These sections were converted from `~/.cursor/rules`.',
+          'These sections were synced from Antigravity `~/.gemini/GEMINI.md`.',
         )
         ..writeln();
       if (sections.isEmpty) {
         managed.writeln(
-          '(The Cursor Rule directory is empty; no sections were written.)',
+          '(The global rules source is empty; no sections were written.)',
         );
       } else {
         managed.writeln(sections.join('\n\n'));

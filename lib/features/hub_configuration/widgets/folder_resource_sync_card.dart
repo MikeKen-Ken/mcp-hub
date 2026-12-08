@@ -105,8 +105,8 @@ class FolderResourceSyncCard extends StatelessWidget {
                           CursorCountChip(
                             count: counts.forResource(resource),
                             tooltip: tr(
-                              'Cursor 中已有 ${counts.forResource(resource)} 个 ${resource.label}',
-                              '${counts.forResource(resource)} ${resource.wireName} in Cursor',
+                              'Antigravity 中已有 ${counts.forResource(resource)} 个 ${resource.label}',
+                              '${counts.forResource(resource)} ${resource.wireName} in Antigravity',
                             ),
                           ),
                         ],
@@ -157,7 +157,7 @@ class FolderResourceSyncCard extends StatelessWidget {
                           );
                         },
                   icon: const Icon(Icons.install_desktop_outlined, size: 16),
-                  label: Text(tr('应用到 Cursor', 'Apply to Cursor')),
+                  label: Text(tr('应用到 Antigravity', 'Apply to Antigravity')),
                 ),
                 if (_canConvert)
                   FilledButton.tonalIcon(
@@ -210,9 +210,9 @@ class FolderResourceSyncCard extends StatelessWidget {
                               ),
                               body: tr(
                                 '这会下载远端 ${resource.label} 压缩包并覆盖本地缓存。\n\n'
-                                    'Cursor 正式目录暂不会改动。',
+                                    'Antigravity 正式目录暂不会改动。',
                                 'This will download the remote ${resource.label} archive and replace the local cache.\n\n'
-                                    'The official Cursor directory will not be changed.',
+                                    'The official Antigravity directory will not be changed.',
                               ),
                               packages: [
                                 RemotePackageDateQuery(
@@ -293,10 +293,10 @@ class FolderResourceSyncCard extends StatelessWidget {
                   ),
                 for (final target in SkillTarget.values)
                   DirectoryPathRow(
-                    label: target == SkillTarget.cursor
+                    label: target == SkillTarget.antigravity
                         ? tr(
-                            '${target.label}（正式目录）',
-                            '${target.label} (official)',
+                            '${target.label}（权威主源）',
+                            '${target.label} (authoritative)',
                           )
                         : tr(
                             '${target.label}（本地转换）',
@@ -307,14 +307,14 @@ class FolderResourceSyncCard extends StatelessWidget {
                     enabled: supported && resource.supportsLocalPath(target),
                   ),
                 DirectoryPathRow(
-                  label: tr('缓存（Cursor）', 'Cache (Cursor)'),
+                  label: tr('缓存（Antigravity）', 'Cache (Antigravity)'),
                   displayPath: McpPaths.resourceCachePath(
                     resource.wireName,
-                    SkillTarget.cursor.wireName,
+                    SkillTarget.antigravity.wireName,
                   ),
                   directoryPath: McpPaths.resourceCachePath(
                     resource.wireName,
-                    SkillTarget.cursor.wireName,
+                    SkillTarget.antigravity.wireName,
                   ),
                   enabled: supported,
                 ),
@@ -335,37 +335,35 @@ class FolderResourceSyncCard extends StatelessWidget {
 
   String? get _convertHint => switch (resource) {
     AgentResourceKind.skill => tr(
-      '一键转换：以本机 Cursor 为源镜像并转换为目标格式'
-          '（Codex：生成 openai.yaml；OpenCode：改写 SKILL.md frontmatter；'
-          'WorkBuddy / WorkBuddy AI：直接复制并保留目标端已有 Skill；'
-          'DeepSeek Harness：复制到 ~/.dsh/skills；豆包：复制到工作区 .user_skills；'
-          'Antigravity：复制到 ~/.gemini/config/skills）',
-      'One-click conversion: mirror the package, then convert it for Codex, OpenCode, '
-          'WorkBuddy / WorkBuddy AI, DeepSeek Harness, Doubao, and Antigravity.',
+      '一键转换：以本机 Antigravity（~/.gemini/config/skills）为源镜像并转换为目标格式'
+          '（Cursor：镜像到 ~/.cursor/skills；Codex：生成 openai.yaml；OpenCode：改写 frontmatter；'
+          'WorkBuddy / DeepSeek / 豆包：复制到各自目录并保留目标端非托管 Skill）',
+      'One-click conversion: mirror from Antigravity (~/.gemini/config/skills) and convert for Cursor, Codex, OpenCode, '
+          'WorkBuddy / WorkBuddy AI, DeepSeek Harness, and Doubao.',
     ),
     AgentResourceKind.rule => tr(
-      '一键转换：按规则作用域过滤 alwaysApply: false 后生成各端全局规则'
-          '（Codex / OpenCode AGENTS.md、WorkBuddy cursor-sync/、DeepSeek ~/.dsh/AGENTS.md、Antigravity ~/.gemini/GEMINI.md）',
-      'One-click conversion: skip alwaysApply: false rules and update Codex / OpenCode / '
-          'WorkBuddy / DeepSeek Harness / Antigravity.',
+      '一键转换：以本机 ~/.gemini/GEMINI.md 为主源分发生成各端全局规则'
+          '（Cursor gemini-sync.mdc、Codex / OpenCode AGENTS.md、WorkBuddy cursor-sync/、DeepSeek ~/.dsh/AGENTS.md）',
+      'One-click conversion: distribute ~/.gemini/GEMINI.md to Cursor / Codex / OpenCode / '
+          'WorkBuddy / DeepSeek Harness.',
     ),
     AgentResourceKind.command => tr(
-      '一键转换：将 Cursor Command 保留子目录镜像到 OpenCode commands/ 并补齐 frontmatter（多余项会清理）',
-      'One-click conversion: mirror Cursor commands into OpenCode commands/ with frontmatter.',
+      'Command 暂不支持从 Antigravity 同步或转换',
+      'Command sync/conversion from Antigravity is not supported yet.',
     ),
     AgentResourceKind.hook => tr(
-      '一键转换：从 Cursor hooks.json 与 hooks/ 生成 Codex hooks.json 与 hooks/（自动跳过 Codex 不支持的 Glob Hook）',
-      'One-click conversion: generate Codex hooks.json and hooks/ from Cursor (skips Cursor-only Glob hooks).',
+      '一键转换：从 Antigravity ~/.gemini/config/hooks.json 与 hooks/ 生成 Codex hooks.json 与 hooks/',
+      'One-click conversion: generate Codex hooks.json and hooks/ from Antigravity ~/.gemini/config.',
     ),
   };
 
   bool get _canConvert =>
+      resource.canConvertTo(SkillTarget.cursor) ||
       resource.canConvertTo(SkillTarget.codex) ||
       resource.canConvertTo(SkillTarget.openCode) ||
       resource.canConvertToWorkBuddy ||
       resource.canConvertToDeepSeek ||
-      resource.canConvertToDoubao ||
-      resource.canConvertToAntigravity;
+      resource.canConvertToDoubao;
 
   String? _pathLabelFor(HubController hub, SkillTarget target) {
     if (resource == AgentResourceKind.rule && target == SkillTarget.codex) {
@@ -378,6 +376,10 @@ class FolderResourceSyncCard extends StatelessWidget {
     if (resource == AgentResourceKind.rule &&
         target == SkillTarget.antigravity) {
       return McpPaths.antigravityGeminiMdPath;
+    }
+    if (resource == AgentResourceKind.hook &&
+        target == SkillTarget.antigravity) {
+      return '${McpPaths.antigravityHooksJsonPath}  +  ${McpPaths.antigravityHooksPath}';
     }
     if (resource == AgentResourceKind.hook && target == SkillTarget.cursor) {
       return '${McpPaths.cursorHooksJsonPath}  +  ${McpPaths.cursorHooksPath}';
@@ -400,6 +402,10 @@ class FolderResourceSyncCard extends StatelessWidget {
         target == SkillTarget.antigravity) {
       return McpPaths.antigravityHomeDirectory;
     }
+    if (resource == AgentResourceKind.hook &&
+        target == SkillTarget.antigravity) {
+      return McpPaths.antigravityConfigDirectory;
+    }
     if (resource == AgentResourceKind.hook && target == SkillTarget.cursor) {
       return McpPaths.cursorConfigDirectory;
     }
@@ -417,15 +423,15 @@ Future<bool> confirmFolderResourceApply(
   return await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: Text(tr('确认应用到 Cursor？', 'Apply to Cursor?')),
+          title: Text(tr('确认应用到 Antigravity？', 'Apply to Antigravity?')),
           content: Text(
             tr(
-              '这会把缓存中的 $scope 全量镜像写入 Cursor 正式目录。\n\n'
-                  '缓存中缺失的本地 Cursor 文件与目录也会被删除。\n\n'
-                  '此操作不会自动转换 Codex / OpenCode；如需转换请使用「转换」。',
-              'This will mirror the cached $scope into the official Cursor directory.\n\n'
-                  'Local Cursor files and directories missing from the cache will also be deleted.\n\n'
-                  'This does not convert Codex / OpenCode; use Convert Folder resources when needed.',
+              '这会把缓存中的 $scope 全量镜像写入 Antigravity 正式配置（~/.gemini）。\n\n'
+                  '缓存中缺失的本地对应文件与目录也会被删除。\n\n'
+                  '此操作不会自动转换其他客户端；如需分发请使用「转换」。',
+              'This will mirror the cached $scope into the official Antigravity (~/.gemini) directory.\n\n'
+                  'Local files missing from the cache will also be deleted.\n\n'
+                  'This does not convert downstream clients; use Convert when needed.',
             ),
           ),
           actions: [

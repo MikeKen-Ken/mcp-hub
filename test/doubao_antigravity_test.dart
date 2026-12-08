@@ -58,14 +58,15 @@ void main() {
   });
 
   group('Antigravity platform', () {
-    test('registers MCP, Skill and Rule locations', () {
+    test('registers MCP, Skill, Rule and Hook locations as authoritative source', () {
       final platform = AgentPlatforms.antigravity;
       expect(
         AgentPlatforms.mcpConfigurable.map((e) => e.id),
         contains(platform.id),
       );
       expect(platform.mcpConfig?.format, AgentMcpConfigFormat.antigravityJson);
-      expect(platform.skillConversionFromCursor, isTrue);
+      expect(platform.webDavAuthoritative, isTrue);
+      expect(platform.skillConversionFromCursor, isFalse);
       expect(AgentPlatformId.antigravity.label, 'Antigravity');
       expect(platform.mcpConfigFilePath, McpPaths.antigravityMcpConfigPath);
       expect(
@@ -81,20 +82,26 @@ void main() {
         McpPaths.antigravityGeminiMdPath,
       );
       expect(platform.localResourcePath(AgentResourceKind.command), isNull);
-      expect(platform.localResourcePath(AgentResourceKind.hook), isNull);
+      expect(
+        platform.localResourcePath(AgentResourceKind.hook),
+        McpPaths.antigravityHooksPath,
+      );
     });
 
-    test('converts Skill and Rule only', () {
+    test('acts as authoritative source and Cursor converts Skill and Rule', () {
       for (final resource in AgentResourceKind.values) {
-        final supported =
-            resource == AgentResourceKind.skill ||
-            resource == AgentResourceKind.rule;
-        expect(resource.canConvertTo(AgentPlatformId.antigravity), supported);
+        expect(resource.canConvertTo(AgentPlatformId.antigravity), isFalse);
+        final expectedLocal = resource != AgentResourceKind.command;
         expect(
           resource.supportsLocalPath(AgentPlatformId.antigravity),
-          supported,
+          expectedLocal,
         );
       }
+      expect(AgentPlatforms.cursor.webDavAuthoritative, isFalse);
+      expect(AgentPlatforms.cursor.skillConversionFromCursor, isTrue);
+      expect(AgentResourceKind.skill.canConvertTo(AgentPlatformId.cursor), isTrue);
+      expect(AgentResourceKind.rule.canConvertTo(AgentPlatformId.cursor), isTrue);
+      expect(AgentResourceKind.hook.canConvertTo(AgentPlatformId.cursor), isFalse);
     });
 
     test('tryParse accepts Antigravity aliases', () {
