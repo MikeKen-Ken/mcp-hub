@@ -32,8 +32,8 @@ class DeepSeekConversion {
     }
 
     final source = switch (resource) {
-      AgentResourceKind.skill => McpPaths.cursorSkillsPath,
-      AgentResourceKind.rule => McpPaths.cursorRulesPath,
+      AgentResourceKind.skill => McpPaths.antigravitySkillsPath,
+      AgentResourceKind.rule => McpPaths.antigravityGeminiMdPath,
       _ => null,
     };
     final destination = switch (resource) {
@@ -49,13 +49,13 @@ class DeepSeekConversion {
         ),
       );
     }
-    if (!await Directory(source).exists()) {
+    if (FileSystemEntity.typeSync(source) == FileSystemEntityType.notFound) {
       return SkillSyncResult(
         ok: true,
         target: target,
         message: tr(
-          'Cursor ${resource.label} 目录不存在，跳过转换 → $source',
-          'Cursor ${resource.label} directory not found, skipped → $source',
+          'Antigravity ${resource.label} 主源不存在，跳过转换 → $source',
+          'Antigravity ${resource.label} source not found, skipped → $source',
         ),
       );
     }
@@ -105,9 +105,9 @@ class DeepSeekConversion {
               'Cursor Skill directory is empty, nothing converted → $destination',
             )
           : tr(
-              '已从 Cursor 复制 ${result.packages} 个 Skill 到 DeepSeek Harness'
+              '已从 Antigravity 复制 ${result.packages} 个 Skill 到 DeepSeek Harness'
                   '（${result.copiedFiles} 个文件；保留目标端非托管 Skill$rewriteHint$removedHint$errorHint）→ $destination',
-              'Copied ${result.packages} Skills from Cursor to DeepSeek Harness '
+              'Copied ${result.packages} Skills from Antigravity to DeepSeek Harness '
                   '(${result.copiedFiles} files; unmanaged DeepSeek Harness Skills are kept$rewriteHint$removedHint$errorHint) → $destination',
             ),
     );
@@ -132,8 +132,8 @@ class DeepSeekConversion {
               'Cursor Rule directory is empty, DeepSeek Harness AGENTS.md section cleared → $destination',
             )
           : tr(
-              '已从 Cursor 复制 $count 条 Rule 到 DeepSeek Harness AGENTS.md 托管段 → $destination',
-              'Copied $count Rules from Cursor into the DeepSeek Harness AGENTS.md section → $destination',
+              '已从 Antigravity 复制 $count 份 Rule 到 DeepSeek Harness AGENTS.md 托管段 → $destination',
+              'Copied $count Rule(s) from Antigravity into the DeepSeek Harness AGENTS.md section → $destination',
             ),
     );
   }

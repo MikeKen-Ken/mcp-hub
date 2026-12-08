@@ -36,7 +36,7 @@ class AgentPlatformDefinition {
   /// 是否支持从 Cursor 一键转换 Skill / Rule / Command。
   final bool skillConversionFromCursor;
 
-  /// 是否作为 WebDAV 上下行的权威源（目前仅 Cursor）。
+  /// 是否作为 WebDAV 上下行的权威源（目前仅 Antigravity）。
   final bool webDavAuthoritative;
 
   bool get supportsMcpConfigure => mcpConfig != null;
@@ -106,7 +106,7 @@ abstract final class AgentPlatforms {
       configFilePath: _cursorMcpConfigPath,
       configDirectoryPath: _cursorConfigDirectory,
     ),
-    webDavAuthoritative: true,
+    skillConversionFromCursor: true,
   );
 
   static const codex = AgentPlatformDefinition(
@@ -178,7 +178,7 @@ abstract final class AgentPlatforms {
     skillConversionFromCursor: true,
   );
 
-  /// Google Antigravity：MCP、Skill、Rule 都有确认的本地位置。
+  /// Google Antigravity：MCP、Skill、Rule、Hook 均有权威本地位置（主源）。
   static const antigravity = AgentPlatformDefinition(
     id: AgentPlatformId.antigravity,
     label: 'Antigravity',
@@ -188,17 +188,17 @@ abstract final class AgentPlatforms {
       configFilePath: _antigravityMcpConfigPath,
       configDirectoryPath: _antigravityConfigDirectory,
     ),
-    skillConversionFromCursor: true,
+    webDavAuthoritative: true,
   );
 
   static const all = <AgentPlatformDefinition>[
+    antigravity,
     cursor,
     codex,
     openCode,
     workBuddy,
     workBuddyAi,
     deepSeekHarness,
-    antigravity,
     doubao,
   ];
 
@@ -225,13 +225,13 @@ abstract final class AgentPlatforms {
 
   /// Skill 缓存根目录（skills 与 agent-resources 分流逻辑与 [McpPaths] 一致）。
   static String? skillCachePath(AgentPlatformId id) => switch (id) {
+    AgentPlatformId.antigravity => McpPaths.antigravitySkillsCachePath,
     AgentPlatformId.cursor => McpPaths.cursorSkillsCachePath,
     AgentPlatformId.codex => McpPaths.codexSkillsCachePath,
     AgentPlatformId.openCode => McpPaths.openCodeSkillsPath,
     AgentPlatformId.workBuddy ||
     AgentPlatformId.workBuddyAi ||
     AgentPlatformId.deepSeekHarness ||
-    AgentPlatformId.antigravity ||
     AgentPlatformId.doubao => null,
   };
 
@@ -281,12 +281,11 @@ abstract final class AgentPlatforms {
     // Antigravity 的全局 Rule 是单个 ~/.gemini/GEMINI.md。
     (AgentResourceKind.rule, AgentPlatformId.antigravity) =>
       McpPaths.antigravityGeminiMdPath,
-    // Antigravity 没有已确认的全局 Command / Hook 文件位置。
-    (
-      AgentResourceKind.command || AgentResourceKind.hook,
-      AgentPlatformId.antigravity,
-    ) =>
-      null,
+    // Antigravity 的全局 Hook 位于 ~/.gemini/config/hooks.json + hooks/。
+    (AgentResourceKind.hook, AgentPlatformId.antigravity) =>
+      McpPaths.antigravityHooksPath,
+    // Antigravity 没有已确认的全局独立 Command 文件位置。
+    (AgentResourceKind.command, AgentPlatformId.antigravity) => null,
     (AgentResourceKind.skill, AgentPlatformId.doubao) =>
       McpPaths.doubaoSkillsPath,
     // 豆包工作任务只读取本地技能；Rule / Command / Hook 无对等目录。

@@ -192,8 +192,8 @@ class _OrphanSkillsCleanupDialogState
             Expanded(
               child: Text(
                 tr(
-                  '所有目标端与 Cursor 主源一致，未发现多余 Skill 或废弃缓存。',
-                  'All target clients match Cursor; no extra Skills or obsolete cache found.',
+                  '所有目标端与 Antigravity 主源一致，未发现多余 Skill 或废弃缓存。',
+                  'All target clients match Antigravity; no extra Skills or obsolete cache found.',
                 ),
               ),
             ),
@@ -209,8 +209,8 @@ class _OrphanSkillsCleanupDialogState
         if (scan.entries.isNotEmpty) ...[
           Text(
             tr(
-              '以下 Skill 存在于其他客户端目录，但 Cursor 主源中已不存在。请只勾选确认废弃的历史残留；客户端自带或市场安装的 Skill 请勿勾选。',
-              'These Skills exist in target clients but are missing from Cursor. Select only stale leftovers; leave client built-in or marketplace Skills unchecked.',
+              '以下 Skill 存在于其他客户端目录，但 Antigravity 主源（~/.gemini/config/skills）中已不存在。请只勾选确认废弃的历史残留；客户端自带或市场安装的 Skill 请勿勾选。',
+              'These Skills exist in target clients but are missing from Antigravity. Select only stale leftovers; leave client built-in or marketplace Skills unchecked.',
             ),
             style: theme.textTheme.bodySmall,
           ),

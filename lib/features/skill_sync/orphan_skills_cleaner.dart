@@ -80,22 +80,22 @@ class OrphanSkillsCleaner {
   const OrphanSkillsCleaner();
 
   static const _targetOrder = <SkillTarget>[
+    SkillTarget.cursor,
     SkillTarget.codex,
     SkillTarget.openCode,
     SkillTarget.deepSeekHarness,
     SkillTarget.workBuddy,
     SkillTarget.workBuddyAi,
-    SkillTarget.antigravity,
     SkillTarget.doubao,
   ];
 
-  /// 扫描所有受支持的客户端目录，返回不在 Cursor 中的多余 Skill 与旧版 Codex 缓存状态。
+  /// 扫描所有受支持的客户端目录，返回不在 Antigravity 主源中的多余 Skill 与旧版 Codex 缓存状态。
   Future<OrphanSkillScanResult> scan({
     String? cursorSkillsDir,
     Map<SkillTarget, String>? targetSkillDirs,
     String? obsoleteCodexCacheDir,
   }) async {
-    final sourceDir = cursorSkillsDir ?? McpPaths.cursorSkillsPath;
+    final sourceDir = cursorSkillsDir ?? McpPaths.antigravitySkillsPath;
     final sourceNames = await _collectCursorSkillNames(sourceDir);
 
     final targets = targetSkillDirs ?? _defaultTargetDirs();
@@ -224,6 +224,7 @@ class OrphanSkillsCleaner {
   }
 
   static String? _localPathFor(SkillTarget target) => switch (target) {
+    SkillTarget.cursor => McpPaths.cursorSkillsPath,
     SkillTarget.workBuddy => McpPaths.workBuddySkillsPath,
     SkillTarget.workBuddyAi => McpPaths.workBuddyAiSkillsPath,
     SkillTarget.deepSeekHarness => McpPaths.deepSeekSkillsPath,

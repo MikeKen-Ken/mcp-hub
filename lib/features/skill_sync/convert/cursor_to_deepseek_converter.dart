@@ -127,16 +127,16 @@ class CursorToDeepSeekConverter {
 
     final managed = StringBuffer()
       ..writeln(rulesBegin)
-      ..writeln('# Rules converted from Cursor')
+      ..writeln('# Global working rules')
       ..writeln()
       ..writeln(
         'DeepSeek Harness loads this file as the user-global `AGENTS.md`. '
-        'These sections were converted from `~/.cursor/rules`.',
+        'These sections were synced from Antigravity `~/.gemini/GEMINI.md`.',
       )
       ..writeln();
     if (sections.isEmpty) {
       managed.writeln(
-        '(The Cursor Rule directory is empty; no sections were written.)',
+        '(The global rules source is empty; no sections were written.)',
       );
     } else {
       managed.writeln(sections.join('\n\n'));

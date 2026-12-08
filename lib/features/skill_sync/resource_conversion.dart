@@ -54,28 +54,28 @@ class ResourceConversion {
         tr('当前平台不支持 OpenCode 转换', 'OpenCode conversion is not supported on this platform'),
       );
     }
-    final cursorSkillsPath = McpPaths.cursorSkillsPath;
-    final cursorRulesPath = McpPaths.cursorRulesPath;
-    final cursorCommandsPath = McpPaths.cursorCommandsPath;
-    if (cursorSkillsPath == null ||
-        cursorRulesPath == null ||
-        cursorCommandsPath == null) {
+    final antigravitySkillsPath = McpPaths.antigravitySkillsPath;
+    final antigravityGeminiMdPath = McpPaths.antigravityGeminiMdPath;
+    final antigravityCommandsPath = McpPaths.cursorCommandsPath;
+    if (antigravitySkillsPath == null ||
+        antigravityGeminiMdPath == null ||
+        antigravityCommandsPath == null) {
       throw StateError(
-        tr('当前平台不支持 Cursor 转换', 'Cursor conversion is not supported on this platform'),
+        tr('当前平台不支持 Antigravity 转换', 'Antigravity conversion is not supported on this platform'),
       );
     }
 
     return switch (resource) {
       AgentResourceKind.skill => await _convertOpenCodeSkills(
-        cursorSkillsPath,
+        antigravitySkillsPath,
         openCodeSkillsPath,
       ),
       AgentResourceKind.rule => await _convertOpenCodeRules(
-        cursorRulesPath,
+        antigravityGeminiMdPath,
         openCodeRulesPath,
       ),
       AgentResourceKind.command => await _convertOpenCodeCommands(
-        cursorCommandsPath,
+        antigravityCommandsPath,
         openCodeCommandsPath,
       ),
       AgentResourceKind.hook => SkillSyncResult(
@@ -90,15 +90,15 @@ class ResourceConversion {
   }
 
   Future<SkillSyncResult> _convertHooksFromCursor() async {
-    final cursor = CursorHooksLayout.cursorUser();
+    final antigravity = CursorHooksLayout.antigravityUser();
     final codex = CursorHooksLayout.codexUser();
-    if (cursor == null || codex == null) {
+    if (antigravity == null || codex == null) {
       throw StateError(
         tr('当前平台不支持 Hook 转换', 'Hook conversion is not supported on this platform'),
       );
     }
     final converted = await hooksConverter.convertAll(
-      cursor: cursor,
+      cursor: antigravity,
       codex: codex,
       codexConfigTomlPath: McpPaths.codexConfigTomlPath,
     );
@@ -194,14 +194,13 @@ class ResourceConversion {
     String source,
     String target,
   ) async {
-    final sourceDir = Directory(source);
-    if (!await sourceDir.exists()) {
+    if (FileSystemEntity.typeSync(source) == FileSystemEntityType.notFound) {
       return SkillSyncResult(
         ok: true,
         target: SkillTarget.openCode,
         message: tr(
-          'Cursor Rule 目录不存在，跳过转换 → $source',
-          'Cursor Rule directory not found, skipped → $source',
+          'Antigravity Rule 主源不存在，跳过转换 → $source',
+          'Antigravity Rule source not found, skipped → $source',
         ),
       );
     }
@@ -216,12 +215,12 @@ class ResourceConversion {
       packageCount: 0,
       message: count == 0
           ? tr(
-              'Cursor Rule 目录为空，已生成空的 AGENTS.md → $target',
-              'Cursor Rule directory is empty, wrote empty AGENTS.md → $target',
+              'Antigravity Rule 为空，已生成空的 AGENTS.md → $target',
+              'Antigravity Rule is empty, wrote empty AGENTS.md → $target',
             )
           : tr(
-              '已从 Cursor 批量转换 $count 条 Rule 到 Open Code AGENTS.md → $target',
-              'Converted $count Rules from Cursor to Open Code AGENTS.md → $target',
+              '已从 Antigravity 批量转换 $count 份 Rule 到 Open Code AGENTS.md → $target',
+              'Converted $count Rule(s) from Antigravity to Open Code AGENTS.md → $target',
             ),
     );
   }
@@ -266,7 +265,7 @@ class ResourceConversion {
   }
 
   Future<SkillSyncResult> _convertSkillsFromCursor() async {
-    final source = McpPaths.cursorSkillsPath;
+    final source = McpPaths.antigravitySkillsPath;
     final target = McpPaths.codexSkillsPath;
     if (source == null || target == null) {
       throw StateError(
@@ -334,21 +333,20 @@ class ResourceConversion {
   }
 
   Future<SkillSyncResult> _convertRulesFromCursor() async {
-    final source = McpPaths.cursorRulesPath;
+    final source = McpPaths.antigravityGeminiMdPath;
     final target = McpPaths.codexAgentsMdPath;
     if (source == null || target == null) {
       throw StateError(
         tr('当前平台不支持 Rule 转换', 'Rule conversion is not supported on this platform'),
       );
     }
-    final sourceDir = Directory(source);
-    if (!await sourceDir.exists()) {
+    if (FileSystemEntity.typeSync(source) == FileSystemEntityType.notFound) {
       return SkillSyncResult(
         ok: true,
         target: SkillTarget.codex,
         message: tr(
-          'Cursor Rule 目录不存在，跳过转换 → $source',
-          'Cursor Rule directory not found, skipped → $source',
+          'Antigravity Rule 主源不存在，跳过转换 → $source',
+          'Antigravity Rule source not found, skipped → $source',
         ),
       );
     }
@@ -363,12 +361,12 @@ class ResourceConversion {
       packageCount: items.length,
       message: items.isEmpty
           ? tr(
-              'Cursor Rule 目录为空，已生成空的 AGENTS.md → $target',
-              'Cursor Rule directory is empty, wrote empty AGENTS.md → $target',
+              'Antigravity Rule 为空，已生成空的 AGENTS.md → $target',
+              'Antigravity Rule is empty, wrote empty AGENTS.md → $target',
             )
           : tr(
-              '已从 Cursor 批量转换 ${items.length} 条 Rule 到 Codex AGENTS.md → $target',
-              'Converted ${items.length} Rules from Cursor to Codex AGENTS.md → $target',
+              '已从 Antigravity 批量转换 ${items.length} 份 Rule 到 Codex AGENTS.md → $target',
+              'Converted ${items.length} Rule(s) from Antigravity to Codex AGENTS.md → $target',
             ),
     );
   }

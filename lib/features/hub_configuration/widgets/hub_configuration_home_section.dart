@@ -46,7 +46,9 @@ class HubConfigurationHomeSection extends StatelessWidget {
               spacing: 12,
               runSpacing: 12,
               children: [
-                for (final resource in AgentResourceKind.values)
+                for (final resource in AgentResourceKind.values.where(
+                  (r) => r != AgentResourceKind.command,
+                ))
                   SizedBox(
                     width: cardWidth,
                     child: FolderResourceSyncCard(resource: resource),

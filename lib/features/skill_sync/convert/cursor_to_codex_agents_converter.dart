@@ -22,24 +22,22 @@ class CursorToCodexAgentsConverter {
   static const managedHeader = '# Global working rules';
 
   static const managedPreamble =
-      'These rules were converted from `~/.cursor/rules` and apply to every '
-      'Codex project. A project-level `AGENTS.md` or `AGENTS.override.md` may '
-      'add to or override them.';
+      'These rules were converted from `~/.gemini/GEMINI.md` (or global rules) '
+      'and apply to every Codex project. A project-level `AGENTS.md` or '
+      '`AGENTS.override.md` may add to or override them.';
 
   static const emptyRulesNote =
-      '(The Cursor Rule directory is empty; no sections were written.)';
+      '(The global rules source is empty; no sections were written.)';
 
-  /// Read global `.mdc`/`.md` rules under [cursorRulesDir] and write [agentsMdPath].
-  ///
-  /// Rules with `alwaysApply: false` are excluded. If [agentsMdPath] already
-  /// uses `mcp-hub:cursor-rules` markers, only that marked block is replaced.
+  /// Read global rule file (e.g. `GEMINI.md`) or `.mdc`/`.md` directory under
+  /// [cursorRulesDir] and write [agentsMdPath].
   Future<List<CodexAgentsRuleItem>> convertAll({
     required String cursorRulesDir,
     required String agentsMdPath,
   }) async {
-    final sourceRoot = Directory(cursorRulesDir);
-    if (!await sourceRoot.exists()) {
-      throw StateError('Cursor Rule directory does not exist: $cursorRulesDir');
+    if (FileSystemEntity.typeSync(cursorRulesDir) ==
+        FileSystemEntityType.notFound) {
+      throw StateError('Rule source does not exist: $cursorRulesDir');
     }
 
     final rules = await CursorRuleMarkdown.loadGlobalRules(cursorRulesDir);

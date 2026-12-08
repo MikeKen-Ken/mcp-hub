@@ -97,28 +97,46 @@ class CursorToWorkBuddyConverter {
     );
   }
 
-  /// 复制 Cursor `.mdc` / `.md` 规则到 `<rulesDir>/cursor-sync/`，返回写入数量。
+  /// 复制主源 `.mdc` / `.md` 规则（支持单文件如 `GEMINI.md` 或目录）到 `<rulesDir>/cursor-sync/`，返回写入数量。
   Future<int> convertRules({
     required String sourceDir,
     required String rulesDir,
   }) async {
-    final source = Directory(sourceDir);
+    final type = FileSystemEntity.typeSync(sourceDir, followLinks: false);
     final managed = Directory(p.join(rulesDir, managedRulesFolder));
-    if (!await source.exists()) return 0;
+    if (type == FileSystemEntityType.notFound) return 0;
     await managed.create(recursive: true);
 
     final written = <String>{};
-    await for (final entity in source.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      if (entity is! File || !_isRuleFile(entity.path)) continue;
-      final relative = p.relative(entity.path, from: source.path);
-      if (p.split(relative).any((part) => part.startsWith('.'))) continue;
-      final output = File(p.join(managed.path, relative));
-      await output.parent.create(recursive: true);
-      await entity.copy(output.path);
-      written.add(p.normalize(output.path));
+    if (type == FileSystemEntityType.file) {
+      final srcFile = File(sourceDir);
+      final raw = await srcFile.readAsString();
+      if (raw.trim().isNotEmpty) {
+        final output = File(p.join(managed.path, 'gemini-rules.mdc'));
+        final buf = StringBuffer()
+          ..writeln('---')
+          ..writeln('description: Global rules synced from Antigravity GEMINI.md')
+          ..writeln('alwaysApply: true')
+          ..writeln('---')
+          ..writeln()
+          ..writeln(raw.trim());
+        await output.writeAsString('${buf.toString().trimRight()}\n');
+        written.add(p.normalize(output.path));
+      }
+    } else {
+      final source = Directory(sourceDir);
+      await for (final entity in source.list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is! File || !_isRuleFile(entity.path)) continue;
+        final relative = p.relative(entity.path, from: source.path);
+        if (p.split(relative).any((part) => part.startsWith('.'))) continue;
+        final output = File(p.join(managed.path, relative));
+        await output.parent.create(recursive: true);
+        await entity.copy(output.path);
+        written.add(p.normalize(output.path));
+      }
     }
 
     await for (final entity in managed.list(

@@ -40,8 +40,8 @@ class WorkBuddyConversion {
     final configDir = AgentPlatforms.of(target).mcpConfigDirectoryPath;
     final destination = AgentPlatforms.localResourcePath(resource, target);
     final source = switch (resource) {
-      AgentResourceKind.skill => McpPaths.cursorSkillsPath,
-      AgentResourceKind.rule => McpPaths.cursorRulesPath,
+      AgentResourceKind.skill => McpPaths.antigravitySkillsPath,
+      AgentResourceKind.rule => McpPaths.antigravityGeminiMdPath,
       _ => null,
     };
     if (configDir == null || destination == null || source == null) {
@@ -59,13 +59,13 @@ class WorkBuddyConversion {
         ),
       );
     }
-    if (!await Directory(source).exists()) {
+    if (FileSystemEntity.typeSync(source) == FileSystemEntityType.notFound) {
       return SkillSyncResult(
         ok: true,
         target: target,
         message: tr(
-          'Cursor ${resource.label} 目录不存在，跳过转换 → $source',
-          'Cursor ${resource.label} directory not found, skipped → $source',
+          'Antigravity ${resource.label} 主源不存在，跳过转换 → $source',
+          'Antigravity ${resource.label} source not found, skipped → $source',
         ),
       );
     }
@@ -110,9 +110,9 @@ class WorkBuddyConversion {
               'Cursor Skill directory is empty, nothing converted → $destination',
             )
           : tr(
-              '已从 Cursor 复制 ${result.packages} 个 Skill 到 ${target.label}'
+              '已从 Antigravity 复制 ${result.packages} 个 Skill 到 ${target.label}'
                   '（${result.copiedFiles} 个文件；保留目标端非托管 Skill$removedHint$errorHint）→ $destination',
-              'Copied ${result.packages} Skills from Cursor to ${target.label} '
+              'Copied ${result.packages} Skills from Antigravity to ${target.label} '
                   '(${result.copiedFiles} files; unmanaged ${target.label} Skills are kept$removedHint$errorHint) → $destination',
             ),
     );
@@ -138,9 +138,9 @@ class WorkBuddyConversion {
               'Cursor Rule directory is empty, ${target.label} cursor-sync folder cleared → $destination',
             )
           : tr(
-              '已从 Cursor 复制 $count 条 Rule 到 ${target.label}'
+              '已从 Antigravity 复制 $count 份 Rule 到 ${target.label}'
                   '（${CursorToWorkBuddyConverter.managedRulesFolder}/ 目录）→ $destination',
-              'Copied $count Rules from Cursor to ${target.label} '
+              'Copied $count Rule(s) from Antigravity to ${target.label} '
                   '(${CursorToWorkBuddyConverter.managedRulesFolder}/ folder) → $destination',
             ),
     );

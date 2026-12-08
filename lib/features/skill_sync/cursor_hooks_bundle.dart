@@ -21,6 +21,12 @@ class CursorHooksLayout {
 
   String get hooksDirectoryPath => p.join(configDirectory, hooksDirectoryName);
 
+  static CursorHooksLayout? antigravityUser() {
+    final dir = McpPaths.antigravityConfigDirectory;
+    if (dir == null) return null;
+    return CursorHooksLayout(configDirectory: dir);
+  }
+
   static CursorHooksLayout? cursorUser() {
     final dir = McpPaths.cursorConfigDirectory;
     if (dir == null) return null;

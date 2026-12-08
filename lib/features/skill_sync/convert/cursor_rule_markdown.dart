@@ -4,7 +4,7 @@ import 'package:path/path.dart' as p;
 
 import 'skill_md_document.dart';
 
-/// 解析后用于生成全局 `AGENTS.md` / `GEMINI.md` 的单条 Cursor 规则。
+/// 解析后用于生成全局 `AGENTS.md` / `GEMINI.md` / `.mdc` 的单条规则。
 class ParsedCursorRule {
   const ParsedCursorRule({
     required this.relativePath,
@@ -19,17 +19,22 @@ class ParsedCursorRule {
   final bool? alwaysApply;
 }
 
-/// 统一加载 Cursor `.mdc` / `.md` 规则，供各目标平台全局规则转换器复用。
+/// 统一加载单文件 `GEMINI.md` 或 `.mdc` / `.md` 规则目录，供各目标平台全局规则转换器复用。
 abstract final class CursorRuleMarkdown {
   static const rulesBegin = '<!-- mcp-hub:cursor-rules:begin -->';
   static const rulesEnd = '<!-- mcp-hub:cursor-rules:end -->';
 
-  /// 读取可全局注入的 Cursor 规则：
-  /// - 支持 `.mdc` 与 `.md`，忽略任意 `.` 开头的隐藏路径；
-  /// - 跳过显式声明 `alwaysApply: false` 的条件/按需规则；
-  /// - 去掉与二级标题重复的首行 `# 标题`，并把 `alwaysApply: true` 排在前面。
-  static Future<List<ParsedCursorRule>> loadGlobalRules(String sourceDir) async {
-    final source = Directory(sourceDir);
+  /// 读取可全局注入的规则（支持单文件如 `~/.gemini/GEMINI.md` 或规则目录）：
+  /// - 若 [sourcePath] 是文件：读取全文，剥离可能残留的 `mcp-hub:cursor-rules` 包装后返回单条规则；
+  /// - 若 [sourcePath] 是目录：递归读取 `.mdc` 与 `.md`，跳过 `alwaysApply: false`，按优先级排序。
+  static Future<List<ParsedCursorRule>> loadGlobalRules(String sourcePath) async {
+    final type = FileSystemEntity.typeSync(sourcePath, followLinks: false);
+    if (type == FileSystemEntityType.notFound) return const [];
+    if (type == FileSystemEntityType.file) {
+      return _loadSingleRuleFile(sourcePath);
+    }
+
+    final source = Directory(sourcePath);
     if (!await source.exists()) return const [];
 
     final files = <File>[];
@@ -64,6 +69,43 @@ abstract final class CursorRuleMarkdown {
       (doc.alwaysApply == true ? always : rest).add(rule);
     }
     return [...always, ...rest];
+  }
+
+  static Future<List<ParsedCursorRule>> _loadSingleRuleFile(
+    String filePath,
+  ) async {
+    final file = File(filePath);
+    if (!await file.exists()) return const [];
+    var raw = await file.readAsString();
+    raw = stripLegacyManagedWrapper(raw);
+    final doc = SkillMdDocument.parse(raw);
+    if (doc.alwaysApply == false) return const [];
+
+    final body = normalizeBody(doc.body);
+    if (body.isEmpty) return const [];
+    final heading = _headingFor(
+      doc: doc,
+      relativePath: p.basename(filePath),
+    );
+    return [
+      ParsedCursorRule(
+        relativePath: p.basename(filePath),
+        heading: heading,
+        body: body,
+        alwaysApply: doc.alwaysApply ?? true,
+      ),
+    ];
+  }
+
+  /// 剥除旧版 `<!-- mcp-hub:cursor-rules:begin/end -->` 及自动生成的转换提示头。
+  static String stripLegacyManagedWrapper(String raw) {
+    var text = raw.replaceAll('\r\n', '\n').trim();
+    text = text.replaceAll(rulesBegin, '').replaceAll(rulesEnd, '').trim();
+    text = text.replaceFirst(
+      RegExp(r'^#\s+Rules converted from Cursor\s*\n+Antigravity applies[^\n]*\n+'),
+      '',
+    );
+    return text.trim();
   }
 
   static bool isRuleFile(String path) {

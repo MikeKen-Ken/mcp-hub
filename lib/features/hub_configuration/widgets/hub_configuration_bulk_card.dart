@@ -129,8 +129,8 @@ class HubConfigurationBulkCard extends StatelessWidget {
 
     final step2 = _PipelineStage(
       stepNumber: '2',
-      title: tr('应用到本地（Cursor / Antigravity）', 'Apply Locally (Cursor / Antigravity)'),
-      subtitle: tr('本地缓存 → 正式目录', 'Cache → Official directories'),
+      title: tr('应用到本地（Antigravity）', 'Apply Locally (Antigravity)'),
+      subtitle: tr('本地缓存 → ~/.gemini', 'Cache → ~/.gemini'),
       child: FilledButton.icon(
         onPressed: !supported || busy
             ? null
@@ -151,8 +151,8 @@ class HubConfigurationBulkCard extends StatelessWidget {
       stepNumber: '3',
       title: tr('分发全平台', 'Distribute to Clients'),
       subtitle: tr(
-        'Cursor → Codex / OpenCode / Antigravity 等',
-        'Cursor → Codex / OpenCode / Antigravity',
+        'Antigravity → Cursor / Codex / OpenCode 等',
+        'Antigravity → Cursor / Codex / OpenCode',
       ),
       child: FilledButton.icon(
         onPressed: !supported || busy
@@ -185,8 +185,8 @@ class HubConfigurationBulkCard extends StatelessWidget {
                       const SizedBox(height: 2),
                       Text(
                         tr(
-                          '第 1 步同步 MCP 清单与文件夹资源缓存；第 2、3 步将文件夹资源落地到 Cursor 并分发给其他客户端。',
-                          'Step 1 syncs Catalog & Folder caches; Steps 2–3 apply Folder resources to Cursor and distribute across clients.',
+                          '第 1 步同步 MCP 清单与文件夹资源缓存；第 2、3 步将文件夹资源落地到 Antigravity 并分发给其他客户端。',
+                          'Step 1 syncs Catalog & Folder caches; Steps 2–3 apply Folder resources to Antigravity (~/.gemini) and distribute across clients.',
                         ),
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
@@ -368,14 +368,14 @@ Future<bool> confirmFolderResourcesApply(BuildContext context) async {
           title: Text(tr('确认应用文件夹资源？', 'Apply Folder resources?')),
           content: Text(
             tr(
-              '这会把缓存中的文件夹资源全量镜像写入 Cursor 正式目录，并把已缓存的 Antigravity 插件与配置应用到 ~/.gemini。\n\n'
-                  'Cursor 缓存中缺失的本地文件与目录也会被删除；Antigravity 的市场插件、二进制与本机凭据会保留。\n\n'
+              '这会把缓存中的文件夹资源与 Antigravity 插件/配置全量应用到 ~/.gemini。\n\n'
+                  'Antigravity 缓存中缺失的本地托管文件也会被清理；市场插件、二进制与本机凭据会保留。\n\n'
                   '此操作不会把 MCP 清单写入客户端配置；如需写入 MCP 请使用「写入客户端」。\n\n'
-                  '此操作也不会自动转换 Codex / OpenCode；如需转换请使用「转换文件夹资源」。',
-              'This will mirror the cached Folder resources into Cursor and apply cached Antigravity plugins/config to ~/.gemini.\n\n'
-                  'Local Cursor files missing from the cache will be deleted; Antigravity marketplace plugins, binaries, and credentials are preserved.\n\n'
+                  '此操作也不会自动转换 Cursor / Codex / OpenCode；如需分发请使用「转换文件夹资源」。',
+              'This will apply the cached Folder resources and Antigravity plugins/config to ~/.gemini.\n\n'
+                  'Local files missing from the cache will be removed; marketplace plugins, binaries, and credentials are preserved.\n\n'
                   'This does not write the Catalog into Client MCP config. Use Write to Clients for MCP.\n\n'
-                  'This does not convert Codex / OpenCode; use Convert Folder resources when needed.',
+                  'This does not convert downstream clients; use Convert Folder resources when needed.',
             ),
           ),
           actions: [

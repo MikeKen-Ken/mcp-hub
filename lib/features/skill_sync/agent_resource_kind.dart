@@ -2,8 +2,8 @@ import 'skill_target.dart';
 
 /// Folder resources that WebDAV can move between machines.
 ///
-/// Remote source of truth is Cursor only, as `{skills|commands|rules|hooks}` packs.
-/// Codex is produced on this machine from Cursor; it is not a WebDAV target.
+/// Remote source of truth is Antigravity (`~/.gemini`), as `{skills|rules|hooks}` packs.
+/// Other clients are produced locally from Antigravity.
 enum AgentResourceKind {
   skill,
   command,
@@ -24,31 +24,36 @@ enum AgentResourceKind {
     AgentResourceKind.hook => 'Hook',
   };
 
-  /// WebDAV 是否下载/上传该客户端目录（仅 Cursor）。
-  bool supportsWebDav(SkillTarget target) => target == SkillTarget.cursor;
+  /// WebDAV 是否下载/上传该客户端目录（仅 Antigravity；Command 暂不支持）。
+  bool supportsWebDav(SkillTarget target) =>
+      this != AgentResourceKind.command && target == SkillTarget.antigravity;
 
-  /// 该资源在 WebDAV 上下载/上传的客户端列表（恒为 Cursor）。
-  Iterable<SkillTarget> get webDavTargets => const [SkillTarget.cursor];
+  /// 该资源在 WebDAV 上下载/上传的客户端列表（除 Command 外恒为 Antigravity）。
+  Iterable<SkillTarget> get webDavTargets => this == AgentResourceKind.command
+      ? const []
+      : const [SkillTarget.antigravity];
 
-  /// 兼容旧名：等同 [webDavTargets]（远端不再含 Codex）。
+  /// 兼容旧名：等同 [webDavTargets]。
   Iterable<SkillTarget> get supportedTargets => webDavTargets;
 
   /// 兼容旧名：等同 [supportsWebDav]。
   bool supports(SkillTarget target) => supportsWebDav(target);
 
-  /// 本机是否展示该客户端路径（含 Codex / OpenCode 转换产物）。
+  /// 本机是否展示该客户端路径（含主源 Antigravity 及各下游转换产物）。
   bool supportsLocalPath(SkillTarget target) => switch ((this, target)) {
     (_, SkillTarget.workBuddy || SkillTarget.workBuddyAi) =>
       canConvertToWorkBuddy,
     (_, SkillTarget.deepSeekHarness) => canConvertToDeepSeek,
     (_, SkillTarget.doubao) => canConvertToDoubao,
-    (_, SkillTarget.antigravity) => canConvertToAntigravity,
-    (_, SkillTarget.cursor) => true,
+    (AgentResourceKind.command, SkillTarget.antigravity) => false,
+    (_, SkillTarget.antigravity) => true,
+    (_, SkillTarget.cursor) => canConvertToCursor,
     (_, SkillTarget.codex) => this != AgentResourceKind.command,
-    (_, SkillTarget.openCode) => this != AgentResourceKind.hook,
+    (_, SkillTarget.openCode) =>
+      this == AgentResourceKind.skill || this == AgentResourceKind.rule,
   };
 
-  /// 是否支持以本机 Cursor 为源一键转换到 Codex。
+  /// 是否支持以本机 Antigravity 为源一键转换到 Codex。
   bool get canConvertToCodex => switch (this) {
     AgentResourceKind.command => false,
     AgentResourceKind.skill ||
@@ -56,15 +61,20 @@ enum AgentResourceKind {
     AgentResourceKind.hook => true,
   };
 
-  /// 是否有已确认格式的 Cursor 转换器。
+  /// 是否支持以本机 Antigravity 为源一键转换到 Cursor。
+  bool get canConvertToCursor =>
+      this == AgentResourceKind.skill || this == AgentResourceKind.rule;
+
+  /// 是否有已确认格式的转换器（主源 Antigravity 不再自转）。
   bool canConvertTo(SkillTarget target) => switch (target) {
     SkillTarget.codex => canConvertToCodex,
-    SkillTarget.openCode => this != AgentResourceKind.hook,
+    SkillTarget.openCode =>
+      this == AgentResourceKind.skill || this == AgentResourceKind.rule,
     SkillTarget.workBuddy || SkillTarget.workBuddyAi => canConvertToWorkBuddy,
     SkillTarget.deepSeekHarness => canConvertToDeepSeek,
     SkillTarget.doubao => canConvertToDoubao,
-    SkillTarget.antigravity => canConvertToAntigravity,
-    SkillTarget.cursor => false,
+    SkillTarget.cursor => canConvertToCursor,
+    SkillTarget.antigravity => false,
   };
 
   /// WorkBuddy 仅确认了 Skill（`skills/`）与 Rule（`rules/`）目录。
@@ -79,8 +89,6 @@ enum AgentResourceKind {
   /// Rule / Command / Hook 都没有对等目录。
   bool get canConvertToDoubao => this == AgentResourceKind.skill;
 
-  /// Antigravity 确认了 Skill（`~/.gemini/config/skills`）与
-  /// Rule（`~/.gemini/GEMINI.md`）；Command / Hook 无全局位置。
-  bool get canConvertToAntigravity =>
-      this == AgentResourceKind.skill || this == AgentResourceKind.rule;
+  /// Antigravity 是权威主源（不再作为下游转换目标）。
+  bool get canConvertToAntigravity => false;
 }
