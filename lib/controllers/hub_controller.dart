@@ -9,6 +9,7 @@ import '../common/app_locale.dart';
 import '../common/package_time.dart';
 import '../app_brand.dart';
 import '../features/antigravity_plugins/antigravity_plugins.dart';
+import '../features/change_diff/change_diff.dart';
 import '../features/config_backup/config_backup.dart';
 import '../features/hub_configuration/hub_configuration.dart';
 import '../features/operation_logs/operation_logs.dart';
@@ -125,6 +126,8 @@ class HubController extends ChangeNotifier {
       setMessage: (message) => _lastMessage = message,
       logRecorder: _logRecorder,
       prefetchRemoteIndex: () => _zipTransfer.prefetchRemoteRoot(webDavConfig),
+      onUploadSucceeded: () => changeDiff.captureSyncBaseline(),
+      onDownloadOrMergeCompleted: () => changeDiff.refreshUncommittedBadge(),
     );
     hubConfiguration.addListener(_onHubConfigurationChanged);
     _maintenance = HubMaintenanceActions(
@@ -133,6 +136,7 @@ class HubController extends ChangeNotifier {
       setMessage: (message) => _lastMessage = message,
       notify: notifyListeners,
       refreshCounts: () => refreshCursorItemCounts(),
+      onAfterSync: () => unawaited(changeDiff.refreshUncommittedBadge()),
     );
     configBackup = ConfigBackupService();
     autoConfigBackup = AutoConfigBackupService(
@@ -151,6 +155,12 @@ class HubController extends ChangeNotifier {
       },
     );
     autoConfigBackup.addListener(_onAutoConfigBackupChanged);
+    changeDiff = ChangeDiffService(
+      loadServers: () async => List<McpServerEntry>.from(_servers),
+      backupService: configBackup,
+      backupDirectoryProvider: () => autoConfigBackup.effectiveDirectory,
+    );
+    changeDiff.addListener(_onChangeDiffChanged);
   }
 
   final McpCatalogStore _catalogStore;
@@ -174,6 +184,7 @@ class HubController extends ChangeNotifier {
   late final HubMaintenanceActions _maintenance;
   late final ConfigBackupService configBackup;
   late final AutoConfigBackupService autoConfigBackup;
+  late final ChangeDiffService changeDiff;
   CursorItemCounts cursorItemCounts = CursorItemCounts.empty;
   final _cursorItemCounter = const CursorItemCounter();
   SkillSyncStatus _skillSyncStatus = SkillSyncStatus.idle;
@@ -194,6 +205,7 @@ class HubController extends ChangeNotifier {
 
   bool get loading => _loading;
   String? get lastMessage => _lastMessage;
+  int get uncommittedChangeCount => changeDiff.uncommittedChangeCount;
 
   McpClientAlignReport? clientAlignReport(AgentPlatformId platform) =>
       _clientAlignReports[platform];
@@ -263,6 +275,8 @@ class HubController extends ChangeNotifier {
 
   void _onAutoConfigBackupChanged() => notifyListeners();
 
+  void _onChangeDiffChanged() => notifyListeners();
+
   void _onOperationLogsChanged() => notifyListeners();
 
   Future<void> load() async {
@@ -294,6 +308,7 @@ class HubController extends ChangeNotifier {
     await _syncHubMcpHost();
     await autoStartEnabledServers();
     await autoConfigBackup.initialize();
+    unawaited(changeDiff.refreshUncommittedBadge());
     if (webDavConfig.enabled &&
         webDavConfig.autoPull &&
         webDavConfig.isConfigured) {
@@ -449,7 +464,12 @@ class HubController extends ChangeNotifier {
     } catch (_) {}
     await antigravityPlugins.refreshLocalPlugins();
     if (_disposed) return;
-    if (notify) notifyListeners();
+    if (notify) {
+      notifyListeners();
+      if (!_loading) {
+        unawaited(changeDiff.refreshUncommittedBadge());
+      }
+    }
   }
 
   /// 已启用且有启动命令的 MCP 在 Hub 启动时自动拉起。
@@ -1030,6 +1050,7 @@ class HubController extends ChangeNotifier {
       message: _lastMessage!,
       durationMs: sw.elapsedMilliseconds,
     );
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
   }
 
@@ -1068,6 +1089,7 @@ class HubController extends ChangeNotifier {
       message: _lastMessage!,
       durationMs: sw.elapsedMilliseconds,
     );
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
   }
 
@@ -1092,6 +1114,7 @@ class HubController extends ChangeNotifier {
       message: _lastMessage!,
       durationMs: sw.elapsedMilliseconds,
     );
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
   }
 
@@ -1116,6 +1139,7 @@ class HubController extends ChangeNotifier {
       message: _lastMessage!,
       durationMs: sw.elapsedMilliseconds,
     );
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
   }
 
@@ -1186,6 +1210,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.pushResourceToWebDav(resource, target),
     );
     _lastMessage = result.message;
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
     return result;
   }
@@ -1214,6 +1239,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.pushResourceToAllTargets(resource),
     );
     _lastMessage = result.message;
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
     return result;
   }
@@ -1243,6 +1269,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.convertFromCursor(resource, target: target),
     );
     _lastMessage = result.message;
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
     return result;
   }
@@ -1258,6 +1285,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.convertResourceToAllTargets(resource),
     );
     _lastMessage = result.message;
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
     return result;
   }
@@ -1271,6 +1299,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.convertAllFromCursor(),
     );
     _lastMessage = result.message;
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
     return result;
   }
@@ -1303,6 +1332,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.pushAllResourcesToWebDav(),
     );
     _lastMessage = result.message;
+    unawaited(changeDiff.refreshUncommittedBadge());
     notifyListeners();
     return result;
   }
@@ -1358,6 +1388,30 @@ class HubController extends ChangeNotifier {
     _lastMessage = result.message;
     await refreshCursorItemCounts();
     return result;
+  }
+
+  Future<({bool ok, String message})> restoreDiffFile(
+    FileDiffItem item,
+  ) async {
+    final sw = Stopwatch()..start();
+    final res = await changeDiff.restoreFileFromBefore(item);
+    sw.stop();
+    await _logRecorder.record(
+      category: OperationLogCategory.apply,
+      action: tr('单文件还原', 'Restore single file'),
+      target: item.displayPath,
+      ok: res.ok,
+      message: res.message,
+      durationMs: sw.elapsedMilliseconds,
+      deployedFiles: res.ok ? 1 : 0,
+    );
+    _lastMessage = res.message;
+    if (res.ok) {
+      await refreshCursorItemCounts();
+    } else {
+      notifyListeners();
+    }
+    return res;
   }
 
   Future<SkillSyncResult> pullAntigravityPluginsFromWebDav() =>
@@ -1419,6 +1473,7 @@ class HubController extends ChangeNotifier {
     }
 
     await refreshClientStatus();
+    unawaited(changeDiff.refreshUncommittedBadge());
     _lastMessage = payload.result.message;
     notifyListeners();
     return payload.result;
@@ -1478,6 +1533,9 @@ class HubController extends ChangeNotifier {
   Future<void> _persist({bool scheduleRemote = true}) async {
     await _catalogStore.save(_servers);
     if (scheduleRemote) webDavSync.schedulePush();
+    if (!_loading) {
+      unawaited(changeDiff.refreshUncommittedBadge());
+    }
   }
 
   String _slug(String name) {
@@ -1497,12 +1555,14 @@ class HubController extends ChangeNotifier {
     antigravityPlugins.removeListener(_onAntigravityPluginsChanged);
     hubConfiguration.removeListener(_onHubConfigurationChanged);
     autoConfigBackup.removeListener(_onAutoConfigBackupChanged);
+    changeDiff.removeListener(_onChangeDiffChanged);
     hubMcpHost.dispose();
     webDavSync.dispose();
     skillSync.dispose();
     antigravityPlugins.dispose();
     hubConfiguration.dispose();
     autoConfigBackup.dispose();
+    changeDiff.dispose();
     _processManager.stopAll();
     super.dispose();
   }

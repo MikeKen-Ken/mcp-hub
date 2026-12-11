@@ -6,6 +6,7 @@ import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
 import '../../../common/package_time.dart';
 import '../../../controllers/hub_controller.dart';
+import '../../../features/change_diff/change_diff.dart';
 import '../../../features/skill_sync/skill_sync.dart';
 import '../../../features/sync_status/sync_status.dart';
 import '../../../services/mcp_paths.dart';
@@ -17,9 +18,14 @@ import 'orphan_skills_cleanup_dialog.dart';
 import 'sync_status_pill.dart';
 
 class FolderResourceSyncCard extends StatelessWidget {
-  const FolderResourceSyncCard({super.key, required this.resource});
+  const FolderResourceSyncCard({
+    super.key,
+    required this.resource,
+    this.onInspectChanges,
+  });
 
   final AgentResourceKind resource;
+  final ValueChanged<DiffCompareMode>? onInspectChanges;
 
   Future<void> _run(
     BuildContext context,
@@ -149,6 +155,11 @@ class FolderResourceSyncCard extends StatelessWidget {
                           final confirmed = await confirmFolderResourceApply(
                             context,
                             scope: resource.label,
+                            onInspectChanges: onInspectChanges == null
+                                ? null
+                                : () => onInspectChanges!(
+                                      DiffCompareMode.pendingApply,
+                                    ),
                           );
                           if (!confirmed || !context.mounted) return;
                           await _run(
@@ -251,6 +262,11 @@ class FolderResourceSyncCard extends StatelessWidget {
                             final confirmed = await confirmRemoteOverwrite(
                               context,
                               scope: resource.label,
+                              onInspectChanges: onInspectChanges == null
+                                  ? null
+                                  : () => onInspectChanges!(
+                                        DiffCompareMode.uncommitted,
+                                      ),
                             );
                             if (!confirmed || !context.mounted) return;
                             await _run(
@@ -419,6 +435,7 @@ class FolderResourceSyncCard extends StatelessWidget {
 Future<bool> confirmFolderResourceApply(
   BuildContext context, {
   required String scope,
+  VoidCallback? onInspectChanges,
 }) async {
   return await showDialog<bool>(
         context: context,
@@ -435,6 +452,15 @@ Future<bool> confirmFolderResourceApply(
             ),
           ),
           actions: [
+            if (onInspectChanges != null)
+              TextButton.icon(
+                onPressed: () {
+                  Navigator.of(dialogContext).pop(false);
+                  onInspectChanges();
+                },
+                icon: const Icon(Icons.difference_outlined, size: 16),
+                label: Text(tr('查看详细变更', 'Inspect changes')),
+              ),
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(false),
               child: Text(tr('取消', 'Cancel')),

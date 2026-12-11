@@ -5,6 +5,7 @@ import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
 import '../../../controllers/hub_controller.dart';
 import '../../../features/antigravity_plugins/antigravity_plugins.dart';
+import '../../../features/change_diff/change_diff.dart';
 import '../../../features/operation_logs/operation_logs.dart';
 import '../../../features/skill_sync/skill_sync.dart';
 import '../../../services/mcp_paths.dart';
@@ -20,11 +21,13 @@ class SyncHubView extends StatelessWidget {
     required this.onOpenMcp,
     required this.onOpenLogs,
     required this.onOpenWebDavSettings,
+    this.onOpenChanges,
   });
 
   final VoidCallback onOpenMcp;
   final VoidCallback onOpenLogs;
   final VoidCallback onOpenWebDavSettings;
+  final ValueChanged<DiffCompareMode>? onOpenChanges;
 
   @override
   Widget build(BuildContext context) {
@@ -113,10 +116,30 @@ class SyncHubView extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 12),
-                OutlinedButton.icon(
-                  onPressed: hub.refreshCursorItemCounts,
-                  icon: const Icon(Icons.refresh, size: 16),
-                  label: Text(tr('刷新计数', 'Refresh')),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (onOpenChanges != null)
+                      OutlinedButton.icon(
+                        onPressed: () =>
+                            onOpenChanges!(DiffCompareMode.uncommitted),
+                        icon: const Icon(Icons.difference_outlined, size: 16),
+                        label: Text(
+                          hub.uncommittedChangeCount > 0
+                              ? tr(
+                                  '变更对比 (${hub.uncommittedChangeCount})',
+                                  'Changes (${hub.uncommittedChangeCount})',
+                                )
+                              : tr('变更对比', 'Changes'),
+                        ),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: hub.refreshCursorItemCounts,
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: Text(tr('刷新计数', 'Refresh')),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -137,11 +160,14 @@ class SyncHubView extends StatelessWidget {
               },
             ),
             const SizedBox(height: 18),
-            const HubConfigurationBulkCard(),
+            HubConfigurationBulkCard(onInspectChanges: onOpenChanges),
             const SizedBox(height: 20),
             SectionHeader(tr('配置与资源明细', 'Catalog & Folder Resources')),
             const SizedBox(height: 10),
-            CatalogSyncCard(onOpenMcpSettings: onOpenMcp),
+            CatalogSyncCard(
+              onOpenMcpSettings: onOpenMcp,
+              onInspectChanges: onOpenChanges,
+            ),
             const SizedBox(height: 12),
             LayoutBuilder(
               builder: (context, constraints) {
@@ -156,7 +182,10 @@ class SyncHubView extends StatelessWidget {
                     for (final resource in AgentResourceKind.values)
                       SizedBox(
                         width: cardWidth,
-                        child: FolderResourceSyncCard(resource: resource),
+                        child: FolderResourceSyncCard(
+                          resource: resource,
+                          onInspectChanges: onOpenChanges,
+                        ),
                       ),
                   ],
                 );
@@ -165,7 +194,7 @@ class SyncHubView extends StatelessWidget {
             const SizedBox(height: 20),
             SectionHeader(tr('Antigravity 专属插件（跨电脑同步）', 'Antigravity Plugins (Cross-PC Sync)')),
             const SizedBox(height: 10),
-            const AntigravityPluginsSyncCard(),
+            AntigravityPluginsSyncCard(onInspectChanges: onOpenChanges),
             const SizedBox(height: 16),
             Text(
               tr(

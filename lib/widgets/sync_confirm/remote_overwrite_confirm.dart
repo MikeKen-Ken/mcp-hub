@@ -7,6 +7,7 @@ Future<bool> confirmRemoteOverwrite(
   BuildContext context, {
   required String scope,
   Future<String?> Function()? loadWarningBanner,
+  VoidCallback? onInspectChanges,
 }) async {
   return await showDialog<bool>(
         context: context,
@@ -17,6 +18,15 @@ Future<bool> confirmRemoteOverwrite(
             loadWarningBanner: loadWarningBanner,
           ),
           actions: [
+            if (onInspectChanges != null)
+              TextButton.icon(
+                onPressed: () {
+                  Navigator.of(dialogContext).pop(false);
+                  onInspectChanges();
+                },
+                icon: const Icon(Icons.difference_outlined, size: 16),
+                label: Text(tr('查看详细变更', 'Inspect changes')),
+              ),
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(false),
               child: Text(tr('取消', 'Cancel')),

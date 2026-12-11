@@ -22,6 +22,8 @@ class HubConfigurationSession extends ChangeNotifier {
     required this._setMessage,
     this._logRecorder,
     this._prefetchRemoteIndex,
+    this._onUploadSucceeded,
+    this._onDownloadOrMergeCompleted,
   });
 
   final WebDavSyncService _webDav;
@@ -32,11 +34,13 @@ class HubConfigurationSession extends ChangeNotifier {
   final void Function(String message) _setMessage;
   final OperationLogRecorder? _logRecorder;
   final Future<void> Function()? _prefetchRemoteIndex;
+  final Future<void> Function()? _onUploadSucceeded;
+  final Future<void> Function()? _onDownloadOrMergeCompleted;
 
   bool busy = false;
 
-  Future<HubConfigurationResult> download() {
-    return _run(
+  Future<HubConfigurationResult> download() async {
+    final result = await _run(
       actionName: tr('下载 Hub 配置', 'Download Hub configuration'),
       action: () => downloadHubConfigurationPacks(
         webDav: _webDav,
@@ -45,10 +49,14 @@ class HubConfigurationSession extends ChangeNotifier {
         beforeSync: _prefetchRemoteIndex,
       ),
     );
+    if (result.ok) {
+      unawaited(_onDownloadOrMergeCompleted?.call() ?? Future<void>.value());
+    }
+    return result;
   }
 
-  Future<HubConfigurationResult> merge() {
-    return _run(
+  Future<HubConfigurationResult> merge() async {
+    final result = await _run(
       actionName: tr('合并 Hub 配置', 'Merge Hub configuration'),
       action: () => mergeHubConfigurationPacks(
         webDav: _webDav,
@@ -57,10 +65,14 @@ class HubConfigurationSession extends ChangeNotifier {
         beforeSync: _prefetchRemoteIndex,
       ),
     );
+    if (result.ok) {
+      unawaited(_onDownloadOrMergeCompleted?.call() ?? Future<void>.value());
+    }
+    return result;
   }
 
-  Future<HubConfigurationResult> upload() {
-    return _run(
+  Future<HubConfigurationResult> upload() async {
+    final result = await _run(
       actionName: tr('上传 Hub 配置', 'Upload Hub configuration'),
       action: () => uploadHubConfigurationPacks(
         webDav: _webDav,
@@ -69,6 +81,10 @@ class HubConfigurationSession extends ChangeNotifier {
         beforeSync: _prefetchRemoteIndex,
       ),
     );
+    if (result.ok) {
+      unawaited(_onUploadSucceeded?.call() ?? Future<void>.value());
+    }
+    return result;
   }
 
   Future<HubConfigurationResult> _run({

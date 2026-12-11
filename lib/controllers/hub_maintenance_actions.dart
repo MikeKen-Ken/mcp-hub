@@ -13,6 +13,7 @@ class HubMaintenanceActions {
     required this.setMessage,
     required this.notify,
     required this.refreshCounts,
+    this.onAfterSync,
   });
 
   final AntigravityPluginSyncService antigravityPlugins;
@@ -20,6 +21,7 @@ class HubMaintenanceActions {
   final void Function(String message) setMessage;
   final void Function() notify;
   final Future<void> Function() refreshCounts;
+  final void Function()? onAfterSync;
 
   Future<SkillSyncResult> pullAntigravityPlugins() async {
     final result = await logRecorder.runSkillSyncLogged(
@@ -33,6 +35,7 @@ class HubMaintenanceActions {
     );
     setMessage(result.message);
     notify();
+    onAfterSync?.call();
     return result;
   }
 
@@ -48,6 +51,7 @@ class HubMaintenanceActions {
     );
     setMessage(result.message);
     notify();
+    onAfterSync?.call();
     return result;
   }
 
@@ -63,6 +67,7 @@ class HubMaintenanceActions {
     );
     setMessage(result.message);
     notify();
+    onAfterSync?.call();
     return result;
   }
 

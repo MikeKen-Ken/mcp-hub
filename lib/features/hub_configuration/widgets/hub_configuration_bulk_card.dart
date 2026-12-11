@@ -5,6 +5,7 @@ import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
 import '../../../common/package_time.dart';
 import '../../../controllers/hub_controller.dart';
+import '../../../features/change_diff/change_diff.dart';
 import '../../../features/skill_sync/skill_sync.dart';
 import '../../../services/mcp_paths.dart';
 import '../../../webdav/webdav_sync_service.dart';
@@ -15,7 +16,9 @@ import 'directory_path_row.dart';
 
 /// 同步中心顶部的三步可视化工作流卡片：云端同步 → 应用到本地（Cursor）→ 分发全平台。
 class HubConfigurationBulkCard extends StatelessWidget {
-  const HubConfigurationBulkCard({super.key});
+  const HubConfigurationBulkCard({super.key, this.onInspectChanges});
+
+  final ValueChanged<DiffCompareMode>? onInspectChanges;
 
   Future<void> _run(
     BuildContext context,
@@ -99,6 +102,9 @@ class HubConfigurationBulkCard extends StatelessWidget {
                         'Hub 配置（MCP 清单、文件夹资源与 Antigravity 插件/配置）',
                         'Hub configuration (Catalog, Folder resources, and Antigravity plugins/config)',
                       ),
+                      onInspectChanges: onInspectChanges == null
+                          ? null
+                          : () => onInspectChanges!(DiffCompareMode.uncommitted),
                       loadWarningBanner: () async {
                         final remoteCatAt =
                             await hub.peekRemoteCatalogUploadedAt();
@@ -135,7 +141,12 @@ class HubConfigurationBulkCard extends StatelessWidget {
         onPressed: !supported || busy
             ? null
             : () async {
-                final confirmed = await confirmFolderResourcesApply(context);
+                final confirmed = await confirmFolderResourcesApply(
+                  context,
+                  onInspectChanges: onInspectChanges == null
+                      ? null
+                      : () => onInspectChanges!(DiffCompareMode.pendingApply),
+                );
                 if (!confirmed || !context.mounted) return;
                 await _run(context, () async {
                   final result = await hub.applyAllResourcesFromCache();
@@ -361,7 +372,10 @@ class _PipelineArrow extends StatelessWidget {
   }
 }
 
-Future<bool> confirmFolderResourcesApply(BuildContext context) async {
+Future<bool> confirmFolderResourcesApply(
+  BuildContext context, {
+  VoidCallback? onInspectChanges,
+}) async {
   return await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
@@ -379,6 +393,15 @@ Future<bool> confirmFolderResourcesApply(BuildContext context) async {
             ),
           ),
           actions: [
+            if (onInspectChanges != null)
+              TextButton.icon(
+                onPressed: () {
+                  Navigator.of(dialogContext).pop(false);
+                  onInspectChanges();
+                },
+                icon: const Icon(Icons.difference_outlined, size: 16),
+                label: Text(tr('查看详细变更', 'Inspect changes')),
+              ),
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(false),
               child: Text(tr('取消', 'Cancel')),

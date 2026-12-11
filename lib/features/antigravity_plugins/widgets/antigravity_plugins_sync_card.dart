@@ -8,13 +8,16 @@ import '../../../services/mcp_paths.dart';
 import '../../../widgets/hub_notice/hub_notice.dart';
 import '../../../widgets/op_status/op_status.dart';
 import '../../../widgets/sync_confirm/sync_confirm.dart';
+import '../../change_diff/change_diff.dart';
 import '../../hub_configuration/widgets/directory_path_row.dart';
 import '../../hub_configuration/widgets/sync_status_pill.dart';
 import '../../skill_sync/skill_sync_result.dart';
 import '../../sync_status/sync_status.dart';
 
 class AntigravityPluginsSyncCard extends StatelessWidget {
-  const AntigravityPluginsSyncCard({super.key});
+  const AntigravityPluginsSyncCard({super.key, this.onInspectChanges});
+
+  final ValueChanged<DiffCompareMode>? onInspectChanges;
 
   Future<void> _run(
     BuildContext context,
@@ -275,6 +278,11 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                               'Antigravity 插件（$selectedCount 个）与配置',
                               'Antigravity plugins ($selectedCount) & config',
                             ),
+                            onInspectChanges: onInspectChanges == null
+                                ? null
+                                : () => onInspectChanges!(
+                                      DiffCompareMode.uncommitted,
+                                    ),
                             loadWarningBanner: () async {
                               final remoteMod =
                                   await pluginSync.peekRemoteUploadedAt();
