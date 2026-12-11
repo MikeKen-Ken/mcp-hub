@@ -33,6 +33,11 @@ abstract final class McpPaths {
   static String get operationLogsPath =>
       p.join(hubDataRoot, 'operation_logs.json');
 
+  static String get snapshotsRoot => p.join(hubDataRoot, 'snapshots');
+
+  static String get lastSyncBaselineZipPath =>
+      p.join(snapshotsRoot, 'last_sync_baseline.zip');
+
   /// WebDAV 拉取后的 Skill 本地缓存根目录。
   static String get skillsCacheRoot => p.join(hubDataRoot, 'skills');
 

@@ -9,6 +9,8 @@ abstract final class McpPaths {
   static String? get catalogPath => null;
   static String? get syncBasePath => null;
   static String? get operationLogsPath => null;
+  static String? get snapshotsRoot => null;
+  static String? get lastSyncBaselineZipPath => null;
   static String? get skillsCacheRoot => null;
   static String? get cursorSkillsCachePath => null;
   static String? get antigravitySkillsCachePath => null;

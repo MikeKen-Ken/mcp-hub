@@ -6,6 +6,7 @@ import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
 import '../../../common/package_time.dart';
 import '../../../controllers/hub_controller.dart';
+import '../../../features/change_diff/change_diff.dart';
 import '../../../features/sync_status/sync_status.dart';
 import '../../../widgets/hub_notice/hub_notice.dart';
 import '../../../widgets/op_status/op_status.dart';
@@ -13,9 +14,14 @@ import '../../../widgets/sync_confirm/sync_confirm.dart';
 import 'directory_path_row.dart';
 
 class CatalogSyncCard extends StatelessWidget {
-  const CatalogSyncCard({super.key, required this.onOpenMcpSettings});
+  const CatalogSyncCard({
+    super.key,
+    required this.onOpenMcpSettings,
+    this.onInspectChanges,
+  });
 
   final VoidCallback onOpenMcpSettings;
+  final ValueChanged<DiffCompareMode>? onInspectChanges;
 
   Future<void> _run(
     BuildContext context,
@@ -206,6 +212,11 @@ class CatalogSyncCard extends StatelessWidget {
                             final confirmed = await confirmRemoteOverwrite(
                               context,
                               scope: tr('MCP 清单', 'Catalog'),
+                              onInspectChanges: onInspectChanges == null
+                                  ? null
+                                  : () => onInspectChanges!(
+                                        DiffCompareMode.uncommitted,
+                                      ),
                             );
                             if (!confirmed || !context.mounted) return;
                             await _run(context, hub, hub.pushWebDavNow);

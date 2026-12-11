@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../common/app_motion.dart';
 import '../controllers/hub_controller.dart';
 import '../features/app_update/app_update_screen.dart';
+import '../features/change_diff/change_diff.dart';
 import '../features/hub_configuration/widgets/sync_hub_view.dart';
 import '../features/local_mcp/mcp_workbench_view.dart';
 import '../features/operation_logs/operation_logs.dart';
@@ -22,6 +23,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   HubDestination _selected = HubDestination.sync;
+  DiffCompareMode _changesInitialMode = DiffCompareMode.uncommitted;
   int _settingsInitialTab = 0;
 
   @override
@@ -33,11 +35,18 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  void _selectDestination(HubDestination dest, {int settingsTab = 0}) {
+  void _selectDestination(
+    HubDestination dest, {
+    int settingsTab = 0,
+    DiffCompareMode? changesMode,
+  }) {
     setState(() {
       _selected = dest;
       if (dest == HubDestination.settings) {
         _settingsInitialTab = settingsTab;
+      }
+      if (dest == HubDestination.changes) {
+        _changesInitialMode = changesMode ?? DiffCompareMode.uncommitted;
       }
     });
   }
@@ -50,6 +59,9 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     final failureCount = context.select<HubController, int>(
       (hub) => hub.operationLogs.failureCount,
+    );
+    final changeCount = context.select<HubController, int>(
+      (hub) => hub.uncommittedChangeCount,
     );
     final webDavReady = context.select<HubController, bool>(
       (hub) => hub.isWebDavReady,
@@ -79,6 +91,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         compact: compact,
                         serverCount: serverCount,
                         logFailureCount: failureCount,
+                        pendingChangeCount: changeCount,
                         webDavReady: webDavReady,
                         operationLogs: operationLogs,
                         onOpenWebDavSettings: () => _selectDestination(
@@ -96,10 +109,17 @@ class _HomeScreenState extends State<HomeScreen> {
                                   _selectDestination(HubDestination.mcp),
                               onOpenLogs: () =>
                                   _selectDestination(HubDestination.logs),
+                              onOpenChanges: (mode) => _selectDestination(
+                                HubDestination.changes,
+                                changesMode: mode,
+                              ),
                               onOpenWebDavSettings: () => _selectDestination(
                                 HubDestination.settings,
                                 settingsTab: 1,
                               ),
+                            ),
+                            HubDestination.changes => ChangeDiffScreen(
+                              initialMode: _changesInitialMode,
                             ),
                             HubDestination.mcp => const McpWorkbenchView(),
                             HubDestination.logs =>

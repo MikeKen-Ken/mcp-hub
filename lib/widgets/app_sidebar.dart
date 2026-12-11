@@ -10,12 +10,14 @@ import '../features/operation_logs/operation_logs.dart';
 
 enum HubDestination {
   sync,
+  changes,
   mcp,
   logs,
   settings;
 
   String get label => switch (this) {
     HubDestination.sync => tr('同步中心', 'Sync Hub'),
+    HubDestination.changes => tr('变更对比', 'Changes'),
     HubDestination.mcp => tr('MCP 服务', 'MCP Servers'),
     HubDestination.logs => tr('操作日志', 'Operation Logs'),
     HubDestination.settings => tr('设置与备份', 'Settings'),
@@ -23,6 +25,7 @@ enum HubDestination {
 
   IconData get icon => switch (this) {
     HubDestination.sync => Icons.sync_outlined,
+    HubDestination.changes => Icons.difference_outlined,
     HubDestination.mcp => Icons.dns_outlined,
     HubDestination.logs => Icons.receipt_long_outlined,
     HubDestination.settings => Icons.tune_outlined,
@@ -30,6 +33,7 @@ enum HubDestination {
 
   IconData get activeIcon => switch (this) {
     HubDestination.sync => Icons.sync,
+    HubDestination.changes => Icons.difference,
     HubDestination.mcp => Icons.dns,
     HubDestination.logs => Icons.receipt_long,
     HubDestination.settings => Icons.tune,
@@ -47,6 +51,7 @@ class AppSidebar extends StatelessWidget {
     required this.logFailureCount,
     required this.webDavReady,
     required this.onOpenWebDavSettings,
+    this.pendingChangeCount = 0,
     this.operationLogs,
   });
 
@@ -57,6 +62,7 @@ class AppSidebar extends StatelessWidget {
   final int logFailureCount;
   final bool webDavReady;
   final VoidCallback onOpenWebDavSettings;
+  final int pendingChangeCount;
   final OperationLogStore? operationLogs;
 
   @override
@@ -123,6 +129,8 @@ class AppSidebar extends StatelessWidget {
                         selected: dest == selected,
                         compact: compact,
                         badgeText: switch (dest) {
+                          HubDestination.changes when pendingChangeCount > 0 =>
+                            '$pendingChangeCount',
                           HubDestination.mcp => '$serverCount',
                           HubDestination.logs when logFailureCount > 0 =>
                             '$logFailureCount',
