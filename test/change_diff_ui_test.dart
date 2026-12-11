@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/common/app_theme.dart';
 import 'package:mcp_hub/features/change_diff/change_diff.dart';
+import 'package:mcp_hub/features/change_diff/widgets/diff_viewer_pane.dart';
 import 'package:mcp_hub/features/config_backup/config_backup.dart';
 import 'package:mcp_hub/features/skill_sync/agent_resource_kind.dart';
 import 'package:mcp_hub/features/skill_sync/cursor_hooks_bundle.dart';
@@ -132,8 +133,10 @@ void main() {
 
       await diffService.captureSyncBaseline();
 
+      const longUpdatedLine =
+          'Updated instruction line with extra guidance: 请确保所有长段落、配置文件路径 C:\\Users\\Example\\Projects\\mcp-hub\\docs\\very-long-specification-segment\\README.md 与参考链接 https://example.com/docs/v2/change-diff/word-wrap-verification-details 在统一与双栏对比视图中都能自动换行阅读。';
       await skillFile.writeAsString(
-        '# My Skill\n\n## Overview\nUpdated instruction line with extra guidance.\nAdded new check step.\nKeep this context.\n',
+        '# My Skill\n\n## Overview\n$longUpdatedLine\nAdded new check step.\nKeep this context.\n',
       );
       final geminiMd = File(
         liveRes(AgentResourceKind.rule, SkillTarget.antigravity),
@@ -177,11 +180,51 @@ void main() {
       tester,
       find.textContaining('Updated instruction line'),
     );
-    await _capture(tester, key, 'change_diff_unified');
 
+    // Word wrap is enabled by default and wraps long lines cleanly.
+    final wrapChipFinder = find.widgetWithText(FilterChip, '自动换行');
+    expect(wrapChipFinder, findsOneWidget);
+    expect(tester.widget<FilterChip>(wrapChipFinder).selected, isTrue);
+
+    final viewerScrollFinder = find.descendant(
+      of: find.byType(DiffViewerPane),
+      matching: find.byType(SingleChildScrollView),
+    );
+    final longLineFinder = find.textContaining('Updated instruction line');
+    expect(tester.widget<Text>(longLineFinder).softWrap, isTrue);
+    expect(tester.getSize(longLineFinder).height, greaterThan(26));
+    expect(viewerScrollFinder, findsNothing);
+    await _capture(tester, key, 'change_diff_unified_wrap');
+
+    // Split layout also wraps long lines vertically.
     await tester.tap(find.text('双栏'));
     await tester.pump();
-    await _capture(tester, key, 'change_diff_split');
+    expect(tester.widget<Text>(longLineFinder).softWrap, isTrue);
+    expect(tester.getSize(longLineFinder).height, greaterThan(26));
+    expect(viewerScrollFinder, findsNothing);
+    await _capture(tester, key, 'change_diff_split_wrap');
+
+    // Turning off word wrap restores single-line horizontal scrolling in both layouts.
+    await tester.tap(wrapChipFinder);
+    await tester.pump();
+    expect(tester.widget<FilterChip>(wrapChipFinder).selected, isFalse);
+    expect(tester.widget<Text>(longLineFinder).softWrap, isFalse);
+    expect(tester.getSize(longLineFinder).height, lessThanOrEqualTo(24));
+    expect(viewerScrollFinder, findsOneWidget);
+    await _capture(tester, key, 'change_diff_split_nowrap');
+
+    await tester.tap(find.text('统一'));
+    await tester.pump();
+    expect(tester.widget<Text>(longLineFinder).softWrap, isFalse);
+    expect(tester.getSize(longLineFinder).height, lessThanOrEqualTo(24));
+    expect(viewerScrollFinder, findsOneWidget);
+    await _capture(tester, key, 'change_diff_unified_nowrap');
+
+    // Re-enable word wrap and switch back to Split before continuing checks.
+    await tester.tap(wrapChipFinder);
+    await tester.pump();
+    await tester.tap(find.text('双栏'));
+    await tester.pump();
 
     // Toggle full file cleanly.
     await tester.tap(find.widgetWithText(FilterChip, '仅改动'));

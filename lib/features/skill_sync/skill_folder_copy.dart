@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../common/sync_pack_filter.dart';
+
 /// 目录复制 / 镜像结果。
 class SkillFolderCopyResult {
   const SkillFolderCopyResult({
@@ -23,7 +25,8 @@ class SkillFolderCopyResult {
 
 /// 把 [sourceDir] 内容合并复制到 [targetDir]（覆盖同名文件，不删除目标多余项）。
 ///
-/// 默认跳过名称以 `.` 开头的条目（如 Codex `.system`）。
+/// 默认跳过名称以 `.` 开头的条目（如 Codex `.system`，但保留受控的 `.syncignore`），
+/// 并默认启用 [SyncPackFilter] 过滤体积大或仅本机有效的依赖目录/缓存（同时支持 `.syncignore`）。
 class SkillFolderCopy {
   const SkillFolderCopy();
 
@@ -31,6 +34,7 @@ class SkillFolderCopy {
     required String sourceDir,
     required String targetDir,
     bool skipDotEntries = true,
+    bool applySyncPackFilter = true,
   }) async {
     final source = Directory(sourceDir);
     if (!await source.exists()) {
@@ -40,26 +44,77 @@ class SkillFolderCopy {
     final target = Directory(targetDir);
     await target.create(recursive: true);
 
+    final rootScope = applySyncPackFilter
+        ? await const SyncIgnoreScope.empty().enterDirectory(source, '')
+        : const SyncIgnoreScope.empty();
+
+    return _copyDir(
+      source: source,
+      target: target,
+      relPrefix: '',
+      skipDotEntries: skipDotEntries,
+      applySyncPackFilter: applySyncPackFilter,
+      ignoreScope: rootScope,
+      rootSourcePath: source.path,
+      rootTargetPath: target.path,
+    );
+  }
+
+  Future<SkillFolderCopyResult> _copyDir({
+    required Directory source,
+    required Directory target,
+    required String relPrefix,
+    required bool skipDotEntries,
+    required bool applySyncPackFilter,
+    required SyncIgnoreScope ignoreScope,
+    required String rootSourcePath,
+    required String rootTargetPath,
+  }) async {
     var files = 0;
     var dirs = 0;
 
     await for (final entity in source.list(followLinks: false)) {
+      if (entity is Link) continue;
       final name = p.basename(entity.path);
-      if (skipDotEntries && name.startsWith('.')) continue;
+      final relPosix = relPrefix.isEmpty ? name : '$relPrefix/$name';
 
-      final destPath = p.join(target.path, name);
       if (entity is Directory) {
+        if (skipDotEntries && name.startsWith('.')) continue;
+        if (applySyncPackFilter) {
+          if (SyncPackFilter.shouldSkipSegment(name)) continue;
+          if (ignoreScope.matches(relPosix, isDirectory: true)) continue;
+        }
         dirs += 1;
-        final nested = await copyContents(
-          sourceDir: entity.path,
-          targetDir: destPath,
+        final childTarget = Directory(p.join(target.path, name));
+        await childTarget.create(recursive: true);
+        final childScope = applySyncPackFilter
+            ? await ignoreScope.enterDirectory(entity, relPosix)
+            : ignoreScope;
+        final nested = await _copyDir(
+          source: entity,
+          target: childTarget,
+          relPrefix: relPosix,
           skipDotEntries: skipDotEntries,
+          applySyncPackFilter: applySyncPackFilter,
+          ignoreScope: childScope,
+          rootSourcePath: rootSourcePath,
+          rootTargetPath: rootTargetPath,
         );
         files += nested.copiedFiles;
         dirs += nested.copiedDirs;
       } else if (entity is File) {
-        await File(destPath).parent.create(recursive: true);
-        await entity.copy(destPath);
+        final allowSyncIgnore =
+            applySyncPackFilter && SyncPackFilter.isAllowedDotEntry(name);
+        if (skipDotEntries && name.startsWith('.') && !allowSyncIgnore) {
+          continue;
+        }
+        if (applySyncPackFilter && !allowSyncIgnore) {
+          if (SyncPackFilter.shouldSkipFileName(name)) continue;
+          if (ignoreScope.matches(relPosix, isDirectory: false)) continue;
+        }
+        final destFile = File(p.join(target.path, name));
+        await destFile.parent.create(recursive: true);
+        await entity.copy(destFile.path);
         files += 1;
       }
     }
@@ -67,20 +122,22 @@ class SkillFolderCopy {
     return SkillFolderCopyResult(
       copiedFiles: files,
       copiedDirs: dirs,
-      sourcePath: source.path,
-      targetPath: target.path,
+      sourcePath: rootSourcePath,
+      targetPath: rootTargetPath,
     );
   }
 
   /// 把 [sourceDir] 全量镜像到 [targetDir]：覆盖同名，并删除目标中多余项。
   ///
-  /// 默认跳过点开头条目（不复制、也不删除目标侧的 `.xxx`）。
+  /// 默认跳过点开头条目（不复制、也不删除目标侧的 `.xxx`，受控同步的 `.syncignore` 除外），
+  /// 并保护目标侧被 [SyncPackFilter] 或 `.syncignore` 过滤的本机运行时目录（如 `node_modules`、`venv`）。
   /// [preserveNames] 仅作用于本层：目标侧这些名字即使源中没有也不删除
   ///（例如 Codex Skill 包内的 `agents/`）。
   Future<SkillFolderCopyResult> mirrorContents({
     required String sourceDir,
     required String targetDir,
     bool skipDotEntries = true,
+    bool applySyncPackFilter = true,
     Set<String> preserveNames = const {},
   }) async {
     final source = Directory(sourceDir);
@@ -92,11 +149,18 @@ class SkillFolderCopy {
       sourceDir: source.path,
       targetDir: targetDir,
       skipDotEntries: skipDotEntries,
+      applySyncPackFilter: applySyncPackFilter,
     );
+    final rootScope = applySyncPackFilter
+        ? await const SyncIgnoreScope.empty().enterDirectory(source, '')
+        : const SyncIgnoreScope.empty();
     final deleted = await _deleteExtras(
       sourceDir: source.path,
       targetDir: targetDir,
+      relPrefix: '',
       skipDotEntries: skipDotEntries,
+      applySyncPackFilter: applySyncPackFilter,
+      ignoreScope: rootScope,
       preserveNames: preserveNames,
     );
     return SkillFolderCopyResult(
@@ -111,7 +175,10 @@ class SkillFolderCopy {
   Future<int> _deleteExtras({
     required String sourceDir,
     required String targetDir,
+    required String relPrefix,
     required bool skipDotEntries,
+    required bool applySyncPackFilter,
+    required SyncIgnoreScope ignoreScope,
     Set<String> preserveNames = const {},
   }) async {
     final target = Directory(targetDir);
@@ -121,16 +188,52 @@ class SkillFolderCopy {
     final source = Directory(sourceDir);
     if (await source.exists()) {
       await for (final entity in source.list(followLinks: false)) {
+        if (entity is Link) continue;
         final name = p.basename(entity.path);
-        if (skipDotEntries && name.startsWith('.')) continue;
+        final isDir = entity is Directory;
+        final relPosix = relPrefix.isEmpty ? name : '$relPrefix/$name';
+        final allowSyncIgnore =
+            applySyncPackFilter &&
+            !isDir &&
+            SyncPackFilter.isAllowedDotEntry(name);
+        if (skipDotEntries && name.startsWith('.') && !allowSyncIgnore) {
+          continue;
+        }
+        if (applySyncPackFilter && !allowSyncIgnore) {
+          if (isDir) {
+            if (SyncPackFilter.shouldSkipSegment(name)) continue;
+            if (ignoreScope.matches(relPosix, isDirectory: true)) continue;
+          } else {
+            if (SyncPackFilter.shouldSkipFileName(name)) continue;
+            if (ignoreScope.matches(relPosix, isDirectory: false)) continue;
+          }
+        }
         sourceNames.add(name);
       }
     }
 
     var deleted = 0;
     await for (final entity in target.list(followLinks: false)) {
+      if (entity is Link) continue;
       final name = p.basename(entity.path);
-      if (skipDotEntries && name.startsWith('.')) continue;
+      final isDir = entity is Directory;
+      final relPosix = relPrefix.isEmpty ? name : '$relPrefix/$name';
+      final allowSyncIgnore =
+          applySyncPackFilter &&
+          !isDir &&
+          SyncPackFilter.isAllowedDotEntry(name);
+      if (skipDotEntries && name.startsWith('.') && !allowSyncIgnore) {
+        continue;
+      }
+      if (applySyncPackFilter && !allowSyncIgnore) {
+        if (isDir) {
+          if (SyncPackFilter.shouldSkipSegment(name)) continue;
+          if (ignoreScope.matches(relPosix, isDirectory: true)) continue;
+        } else {
+          if (SyncPackFilter.shouldSkipFileName(name)) continue;
+          if (ignoreScope.matches(relPosix, isDirectory: false)) continue;
+        }
+      }
       if (preserveNames.contains(name)) continue;
 
       if (!sourceNames.contains(name)) {
@@ -140,10 +243,20 @@ class SkillFolderCopy {
       }
 
       if (entity is Directory) {
+        final childSource = Directory(p.join(sourceDir, name));
+        final childScope = applySyncPackFilter
+            ? await ignoreScope.enterDirectory(
+                await childSource.exists() ? childSource : entity,
+                relPosix,
+              )
+            : ignoreScope;
         deleted += await _deleteExtras(
-          sourceDir: p.join(sourceDir, name),
+          sourceDir: childSource.path,
           targetDir: entity.path,
+          relPrefix: relPosix,
           skipDotEntries: skipDotEntries,
+          applySyncPackFilter: applySyncPackFilter,
+          ignoreScope: childScope,
         );
       }
     }
