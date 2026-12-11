@@ -192,6 +192,7 @@ class _NoopFolderCopy extends SkillFolderCopy {
     required String sourceDir,
     required String targetDir,
     bool skipDotEntries = true,
+    bool applySyncPackFilter = true,
     Set<String> preserveNames = const {},
   }) async {
     return SkillFolderCopyResult(

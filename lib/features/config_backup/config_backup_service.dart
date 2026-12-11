@@ -15,6 +15,7 @@ import '../../features/skill_sync/skill_folder_copy.dart';
 import '../../features/skill_sync/skill_target.dart';
 import '../../models/mcp_server_entry.dart';
 import '../../services/mcp_paths.dart';
+import '../../webdav/zip_directory_codec.dart';
 import 'config_backup_manifest.dart';
 import 'config_backup_paths.dart';
 
@@ -265,29 +266,14 @@ class ConfigBackupService {
         }
         continue;
       }
-      final sourceDir = Directory(source.sourcePath);
-      final files = <File>[];
-      await for (final entity in sourceDir.list(
-        recursive: true,
-        followLinks: false,
-      )) {
-        if (entity is! File ||
-            _hasDotPathSegment(entity.path, sourceDir.path)) {
-          continue;
-        }
-        files.add(entity);
-      }
-      files.sort(
-        (a, b) => p
-            .relative(a.path, from: sourceDir.path)
-            .compareTo(p.relative(b.path, from: sourceDir.path)),
+      final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
+        sourceDir: source.sourcePath,
+        skipDotEntries: true,
+        useSyncPackFilter: true,
       );
-      for (final file in files) {
-        final relativePath = p.posix.joinAll(
-          p.split(p.relative(file.path, from: sourceDir.path)),
-        );
-        addText('${source.zipPath}/$relativePath');
-        await for (final bytes in file.openRead()) {
+      for (final entry in entries) {
+        addText('${source.zipPath}/${entry.relativePath}');
+        await for (final bytes in File(entry.filePath!).openRead()) {
           converter.add(bytes);
         }
       }
@@ -324,10 +310,6 @@ class ConfigBackupService {
       }
     }
   }
-
-  static bool _hasDotPathSegment(String path, String from) => p
-      .split(p.relative(path, from: from))
-      .any((segment) => segment.startsWith('.'));
 
   /// 从备份 zip 恢复。返回解析出的 servers（由调用方写入 catalog）与资源恢复计数。
   Future<ConfigBackupImportPayload> importFromZip(String zipPath) async {
@@ -573,27 +555,16 @@ class ConfigBackupService {
     }
     final hooksDir = Directory(layout.hooksDirectoryPath);
     if (!await hooksDir.exists()) return;
-    final files = <File>[];
-    await for (final entity in hooksDir.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      if (entity is! File || _hasDotPathSegment(entity.path, hooksDir.path)) {
-        continue;
-      }
-      files.add(entity);
-    }
-    files.sort(
-      (a, b) => p
-          .relative(a.path, from: hooksDir.path)
-          .compareTo(p.relative(b.path, from: hooksDir.path)),
+    final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
+      sourceDir: hooksDir.path,
+      skipDotEntries: true,
+      useSyncPackFilter: true,
     );
-    for (final file in files) {
-      final relativePath = p.posix.joinAll(
-        p.split(p.relative(file.path, from: hooksDir.path)),
+    for (final entry in entries) {
+      addText(
+        '$zipPrefix/${CursorHooksBundle.scriptsDirName}/${entry.relativePath}',
       );
-      addText('$zipPrefix/${CursorHooksBundle.scriptsDirName}/$relativePath');
-      await for (final bytes in file.openRead()) {
+      await for (final bytes in File(entry.filePath!).openRead()) {
         addBytes(bytes);
       }
     }
@@ -663,26 +634,16 @@ class ConfigBackupService {
       final discovered = await AntigravityPluginInfo.scanDirectory(pluginsRoot);
       for (final plugin in discovered) {
         if (plugin.isExternalOrMarketplace) continue;
-        final pluginDir = Directory(plugin.path);
-        final files = <File>[];
-        await for (final entity in pluginDir.list(
-          recursive: true,
-          followLinks: false,
-        )) {
-          if (entity is! File) continue;
-          final rel = p.posix.joinAll(
-            p.split(p.relative(entity.path, from: pluginDir.path)),
+        final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
+          sourceDir: plugin.path,
+          skipDotEntries: false,
+          useSyncPackFilter: true,
+        );
+        for (final entry in entries) {
+          addText(
+            '${ConfigBackupPaths.antigravityPluginsZipDir}/${plugin.dirName}/${entry.relativePath}',
           );
-          if (AntigravityPluginPackFilter.shouldSkipRelativePath(rel)) continue;
-          files.add(entity);
-        }
-        files.sort((a, b) => a.path.compareTo(b.path));
-        for (final file in files) {
-          final rel = p.posix.joinAll(
-            p.split(p.relative(file.path, from: pluginDir.path)),
-          );
-          addText('${ConfigBackupPaths.antigravityPluginsZipDir}/${plugin.dirName}/$rel');
-          await for (final bytes in file.openRead()) {
+          await for (final bytes in File(entry.filePath!).openRead()) {
             addBytes(bytes);
           }
         }

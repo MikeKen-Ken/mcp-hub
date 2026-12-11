@@ -11,6 +11,7 @@ import '../../common/app_locale.dart';
 import '../../common/package_time.dart';
 import '../../models/mcp_server_entry.dart';
 import '../../services/mcp_paths.dart';
+import '../../webdav/zip_directory_codec.dart';
 import '../antigravity_plugins/antigravity_plugins.dart';
 import '../config_backup/config_backup.dart';
 import '../skill_sync/agent_resource_kind.dart';
@@ -990,20 +991,18 @@ class ChangeDiffService extends ChangeNotifier {
     required Map<String, SnapshotFileEntry> targetMap,
     required bool skipDotSegments,
     required bool attachLocalPath,
+    bool useSyncPackFilter = true,
   }) async {
-    final root = Directory(dirPath);
-    if (!await root.exists()) return;
-    await for (final entity in root.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final relSegments = p.split(p.relative(entity.path, from: root.path));
-      if (skipDotSegments && relSegments.any((s) => s.startsWith('.'))) {
-        continue;
-      }
-      final relPosix = p.posix.joinAll(relSegments);
+    final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
+      sourceDir: dirPath,
+      skipDotEntries: skipDotSegments,
+      useSyncPackFilter: useSyncPackFilter,
+    );
+    for (final entry in entries) {
       await _addFileEntry(
-        file: entity,
-        key: '$keyPrefix/$relPosix',
-        displayPath: '$displayPrefix$relPosix',
+        file: File(entry.filePath!),
+        key: '$keyPrefix/${entry.relativePath}',
+        displayPath: '$displayPrefix${entry.relativePath}',
         section: section,
         targetMap: targetMap,
         attachLocalPath: attachLocalPath,
@@ -1018,19 +1017,16 @@ class ChangeDiffService extends ChangeNotifier {
     required Map<String, SnapshotFileEntry> targetMap,
     required bool attachLocalPath,
   }) async {
-    final root = Directory(pluginDirPath);
-    if (!await root.exists()) return;
-    await for (final entity in root.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final relSegments = p.split(p.relative(entity.path, from: root.path));
-      final relPosix = p.posix.joinAll(relSegments);
-      if (AntigravityPluginPackFilter.shouldSkipRelativePath(relPosix)) {
-        continue;
-      }
+    final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
+      sourceDir: pluginDirPath,
+      skipDotEntries: false,
+      useSyncPackFilter: true,
+    );
+    for (final entry in entries) {
       await _addFileEntry(
-        file: entity,
-        key: '$keyPrefix/$relPosix',
-        displayPath: '$displayPrefix$relPosix',
+        file: File(entry.filePath!),
+        key: '$keyPrefix/${entry.relativePath}',
+        displayPath: '$displayPrefix${entry.relativePath}',
         section: DiffSection.antigravityPlugins,
         targetMap: targetMap,
         attachLocalPath: attachLocalPath,

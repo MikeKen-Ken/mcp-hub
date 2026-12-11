@@ -21,9 +21,11 @@ class DiffViewerPane extends StatefulWidget {
     required this.loadingDiff,
     required this.layout,
     required this.showFullFile,
+    required this.wordWrap,
     required this.maskSecrets,
     required this.onLayoutChanged,
     required this.onShowFullFileChanged,
+    required this.onWordWrapChanged,
     required this.onMaskSecretsChanged,
     required this.onRestoreFile,
   });
@@ -33,9 +35,11 @@ class DiffViewerPane extends StatefulWidget {
   final bool loadingDiff;
   final DiffViewLayout layout;
   final bool showFullFile;
+  final bool wordWrap;
   final bool maskSecrets;
   final ValueChanged<DiffViewLayout> onLayoutChanged;
   final ValueChanged<bool> onShowFullFileChanged;
+  final ValueChanged<bool> onWordWrapChanged;
   final ValueChanged<bool> onMaskSecretsChanged;
   final Future<void> Function(FileDiffItem item) onRestoreFile;
 
@@ -61,6 +65,11 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
       if (_verticalController.hasClients) {
         _verticalController.jumpTo(0);
       }
+      if (_horizontalController.hasClients) {
+        _horizontalController.jumpTo(0);
+      }
+    } else if (oldWidget.wordWrap != widget.wordWrap ||
+        oldWidget.layout != widget.layout) {
       if (_horizontalController.hasClients) {
         _horizontalController.jumpTo(0);
       }
@@ -302,6 +311,14 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                     onSelected: widget.onShowFullFileChanged,
                   ),
                   FilterChip(
+                    selected: widget.wordWrap,
+                    showCheckmark: false,
+                    visualDensity: VisualDensity.compact,
+                    avatar: const Icon(Icons.wrap_text, size: 15),
+                    label: Text(tr('自动换行', 'Wrap')),
+                    onSelected: widget.onWordWrapChanged,
+                  ),
+                  FilterChip(
                     selected: widget.maskSecrets,
                     showCheckmark: false,
                     visualDensity: VisualDensity.compact,
@@ -497,17 +514,68 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
           child: LayoutBuilder(
             builder: (context, constraints) {
               if (widget.layout == DiffViewLayout.unified) {
-                final maxChars = _maxCharsInRenderItems(unifiedRows);
+                Widget buildUnifiedItem(BuildContext context, int index) {
+                  final entry = unifiedRows[index];
+                  if (entry.hunkHeader != null) {
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      color: hunkBg,
+                      child: Text(
+                        entry.hunkHeader!,
+                        style: codeStyle.copyWith(
+                          fontSize: 11.5,
+                          color: hunkText,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        softWrap: widget.wordWrap,
+                      ),
+                    );
+                  }
+                  return _buildUnifiedLine(
+                    line: entry.unifiedLine!,
+                    wordWrap: widget.wordWrap,
+                    codeStyle: codeStyle,
+                    lineNoStyle: lineNoStyle,
+                    addBg: addBg,
+                    addGutterBg: addGutterBg,
+                    addText: addText,
+                    delBg: delBg,
+                    delGutterBg: delGutterBg,
+                    delText: delText,
+                  );
+                }
+
+                if (widget.wordWrap) {
+                  return _buildWrappedScrollArea(
+                    itemCount: unifiedRows.length,
+                    itemBuilder: buildUnifiedItem,
+                  );
+                }
+
+                final maxCols = _maxVisualColsInRenderItems(unifiedRows);
                 final canvasWidth = math.max(
                   constraints.maxWidth,
-                  140.0 + maxChars * 8.2,
+                  148.0 + maxCols * 8.2,
                 );
-                return _buildVirtualizedScrollArea(
+                return _buildHorizontalScrollArea(
                   constraints: constraints,
                   canvasWidth: canvasWidth,
                   itemCount: unifiedRows.length,
+                  itemBuilder: buildUnifiedItem,
+                );
+              }
+
+              final emptyBg = AppTheme.subtleBg(context).withValues(alpha: 0.5);
+              final hairline = AppTheme.hairline(context);
+
+              if (widget.wordWrap) {
+                return _buildWrappedScrollArea(
+                  itemCount: splitRows.length,
                   itemBuilder: (context, index) {
-                    final entry = unifiedRows[index];
+                    final entry = splitRows[index];
                     if (entry.hunkHeader != null) {
                       return Container(
                         padding: const EdgeInsets.symmetric(
@@ -522,35 +590,75 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                             color: hunkText,
                             fontWeight: FontWeight.w600,
                           ),
-                          softWrap: false,
+                          softWrap: true,
                         ),
                       );
                     }
-                    return _buildUnifiedLine(
-                      line: entry.unifiedLine!,
-                      codeStyle: codeStyle,
-                      lineNoStyle: lineNoStyle,
-                      addBg: addBg,
-                      addGutterBg: addGutterBg,
-                      addText: addText,
-                      delBg: delBg,
-                      delGutterBg: delGutterBg,
-                      delText: delText,
+                    final row = entry.splitRow!;
+                    return ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 22),
+                      child: IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Expanded(
+                              child: _buildSplitCell(
+                                line: row.left,
+                                isLeft: true,
+                                wordWrap: true,
+                                codeStyle: codeStyle,
+                                lineNoStyle: lineNoStyle,
+                                bg: row.left == null
+                                    ? emptyBg
+                                    : (row.left!.kind == DiffLineKind.removed
+                                          ? delBg
+                                          : null),
+                                gutterBg: row.left?.kind == DiffLineKind.removed
+                                    ? delGutterBg
+                                    : null,
+                                textColor:
+                                    row.left?.kind == DiffLineKind.removed
+                                    ? delText
+                                    : (codeStyle.color ?? Colors.black),
+                              ),
+                            ),
+                            Container(width: 1, color: hairline),
+                            Expanded(
+                              child: _buildSplitCell(
+                                line: row.right,
+                                isLeft: false,
+                                wordWrap: true,
+                                codeStyle: codeStyle,
+                                lineNoStyle: lineNoStyle,
+                                bg: row.right == null
+                                    ? emptyBg
+                                    : (row.right!.kind == DiffLineKind.added
+                                          ? addBg
+                                          : null),
+                                gutterBg: row.right?.kind == DiffLineKind.added
+                                    ? addGutterBg
+                                    : null,
+                                textColor: row.right?.kind == DiffLineKind.added
+                                    ? addText
+                                    : (codeStyle.color ?? Colors.black),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     );
                   },
                 );
               }
 
-              final maxSideChars = _maxSplitSideChars(splitRows);
+              final maxSideCols = _maxSplitSideVisualCols(splitRows);
               final colWidth = math.max(
-                constraints.maxWidth / 2,
-                72.0 + maxSideChars * 8.2,
+                (constraints.maxWidth - 1) / 2,
+                76.0 + maxSideCols * 8.2,
               );
               final canvasWidth = colWidth * 2 + 1;
-              final emptyBg = AppTheme.subtleBg(context).withValues(alpha: 0.5);
-              final hairline = AppTheme.hairline(context);
 
-              return _buildVirtualizedScrollArea(
+              return _buildHorizontalScrollArea(
                 constraints: constraints,
                 canvasWidth: canvasWidth,
                 itemCount: splitRows.length,
@@ -586,6 +694,7 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                           child: _buildSplitCell(
                             line: row.left,
                             isLeft: true,
+                            wordWrap: false,
                             codeStyle: codeStyle,
                             lineNoStyle: lineNoStyle,
                             bg: row.left == null
@@ -607,6 +716,7 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                           child: _buildSplitCell(
                             line: row.right,
                             isLeft: false,
+                            wordWrap: false,
                             codeStyle: codeStyle,
                             lineNoStyle: lineNoStyle,
                             bg: row.right == null
@@ -634,26 +744,49 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
     );
   }
 
-  Widget _buildVirtualizedScrollArea({
+  Widget _buildWrappedScrollArea({
+    required int itemCount,
+    required IndexedWidgetBuilder itemBuilder,
+  }) {
+    return SelectionArea(
+      child: Scrollbar(
+        controller: _verticalController,
+        thumbVisibility: true,
+        child: ListView.builder(
+          controller: _verticalController,
+          itemCount: itemCount,
+          itemBuilder: itemBuilder,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHorizontalScrollArea({
     required BoxConstraints constraints,
     required double canvasWidth,
     required int itemCount,
     required IndexedWidgetBuilder itemBuilder,
   }) {
     return SelectionArea(
-      child: SingleChildScrollView(
+      child: Scrollbar(
         controller: _horizontalController,
-        scrollDirection: Axis.horizontal,
-        child: SizedBox(
-          width: canvasWidth,
-          height: constraints.maxHeight,
-          child: Scrollbar(
-            controller: _verticalController,
-            thumbVisibility: true,
-            child: ListView.builder(
+        thumbVisibility: true,
+        notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
+        child: SingleChildScrollView(
+          controller: _horizontalController,
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: canvasWidth,
+            height: constraints.maxHeight,
+            child: Scrollbar(
               controller: _verticalController,
-              itemCount: itemCount,
-              itemBuilder: itemBuilder,
+              thumbVisibility: true,
+              notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+              child: ListView.builder(
+                controller: _verticalController,
+                itemCount: itemCount,
+                itemBuilder: itemBuilder,
+              ),
             ),
           ),
         ),
@@ -701,30 +834,40 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
     return out;
   }
 
-  int _maxCharsInRenderItems(List<_RenderItem> items) {
-    var maxLen = 40;
-    for (final item in items) {
-      final len = item.unifiedLine?.text.length ?? item.hunkHeader?.length ?? 0;
-      if (len > maxLen) maxLen = len;
+  int _visualColumns(String text) {
+    var cols = 0;
+    for (final unit in text.codeUnits) {
+      cols += unit > 0x7F ? 2 : 1;
     }
-    return maxLen;
+    return cols;
   }
 
-  int _maxSplitSideChars(List<_RenderItem> items) {
-    var maxLen = 30;
+  int _maxVisualColsInRenderItems(List<_RenderItem> items) {
+    var maxCols = 40;
+    for (final item in items) {
+      final text = item.unifiedLine?.text ?? item.hunkHeader ?? '';
+      final cols = _visualColumns(text);
+      if (cols > maxCols) maxCols = cols;
+    }
+    return maxCols;
+  }
+
+  int _maxSplitSideVisualCols(List<_RenderItem> items) {
+    var maxCols = 30;
     for (final item in items) {
       final row = item.splitRow;
       if (row == null) continue;
-      final leftLen = row.left?.text.length ?? 0;
-      final rightLen = row.right?.text.length ?? 0;
-      if (leftLen > maxLen) maxLen = leftLen;
-      if (rightLen > maxLen) maxLen = rightLen;
+      final leftCols = row.left == null ? 0 : _visualColumns(row.left!.text);
+      final rightCols = row.right == null ? 0 : _visualColumns(row.right!.text);
+      if (leftCols > maxCols) maxCols = leftCols;
+      if (rightCols > maxCols) maxCols = rightCols;
     }
-    return maxLen;
+    return maxCols;
   }
 
   Widget _buildUnifiedLine({
     required DiffLine line,
+    required bool wordWrap,
     required TextStyle codeStyle,
     required TextStyle lineNoStyle,
     required Color addBg,
@@ -757,6 +900,78 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
         marker = ' ';
     }
 
+    final gutterRow = Row(
+      crossAxisAlignment: wordWrap
+          ? CrossAxisAlignment.start
+          : CrossAxisAlignment.center,
+      children: [
+        SizedBox(
+          width: 34,
+          child: Text(
+            line.oldLineNumber?.toString() ?? '',
+            textAlign: TextAlign.right,
+            style: lineNoStyle,
+          ),
+        ),
+        const SizedBox(width: 8),
+        SizedBox(
+          width: 34,
+          child: Text(
+            line.newLineNumber?.toString() ?? '',
+            textAlign: TextAlign.right,
+            style: lineNoStyle,
+          ),
+        ),
+      ],
+    );
+
+    final markerText = Text(
+      marker,
+      textAlign: TextAlign.center,
+      style: codeStyle.copyWith(color: textColor, fontWeight: FontWeight.w700),
+    );
+
+    final codeText = Text(
+      line.text.isEmpty ? ' ' : line.text,
+      style: codeStyle.copyWith(color: textColor),
+      softWrap: wordWrap,
+    );
+
+    if (wordWrap) {
+      return ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 22),
+        child: IntrinsicHeight(
+          child: Container(
+            color: bg,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  width: 88,
+                  padding: const EdgeInsets.fromLTRB(6, 3, 6, 2),
+                  color: gutterBg,
+                  alignment: Alignment.topRight,
+                  child: gutterRow,
+                ),
+                Container(
+                  width: 22,
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  alignment: Alignment.topCenter,
+                  child: markerText,
+                ),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(2, 2, 16, 2),
+                    child: codeText,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return Container(
       height: 22,
       color: bg,
@@ -768,47 +983,13 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
             height: 22,
             padding: const EdgeInsets.symmetric(horizontal: 6),
             color: gutterBg,
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 34,
-                  child: Text(
-                    line.oldLineNumber?.toString() ?? '',
-                    textAlign: TextAlign.right,
-                    style: lineNoStyle,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                SizedBox(
-                  width: 34,
-                  child: Text(
-                    line.newLineNumber?.toString() ?? '',
-                    textAlign: TextAlign.right,
-                    style: lineNoStyle,
-                  ),
-                ),
-              ],
-            ),
+            child: gutterRow,
           ),
-          SizedBox(
-            width: 22,
-            child: Text(
-              marker,
-              textAlign: TextAlign.center,
-              style: codeStyle.copyWith(
-                color: textColor,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
+          SizedBox(width: 22, child: markerText),
           Expanded(
             child: Padding(
               padding: const EdgeInsets.only(left: 2, right: 16),
-              child: Text(
-                line.text.isEmpty ? ' ' : line.text,
-                style: codeStyle.copyWith(color: textColor),
-                softWrap: false,
-              ),
+              child: codeText,
             ),
           ),
         ],
@@ -819,6 +1000,7 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
   Widget _buildSplitCell({
     required DiffLine? line,
     required bool isLeft,
+    required bool wordWrap,
     required TextStyle codeStyle,
     required TextStyle lineNoStyle,
     required Color? bg,
@@ -826,6 +1008,41 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
     required Color textColor,
   }) {
     final lineNumber = isLeft ? line?.oldLineNumber : line?.newLineNumber;
+    final lineNoText = Text(
+      lineNumber?.toString() ?? '',
+      textAlign: TextAlign.right,
+      style: lineNoStyle,
+    );
+    final codeText = Text(
+      line == null ? '' : (line.text.isEmpty ? ' ' : line.text),
+      style: codeStyle.copyWith(color: textColor),
+      softWrap: wordWrap,
+    );
+
+    if (wordWrap) {
+      return Container(
+        color: bg,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              width: 44,
+              padding: const EdgeInsets.fromLTRB(6, 3, 6, 2),
+              alignment: Alignment.topRight,
+              color: gutterBg,
+              child: lineNoText,
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(8, 2, 12, 2),
+                child: codeText,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Container(
       color: bg,
       child: Row(
@@ -837,20 +1054,12 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
             padding: const EdgeInsets.symmetric(horizontal: 6),
             alignment: Alignment.centerRight,
             color: gutterBg,
-            child: Text(
-              lineNumber?.toString() ?? '',
-              textAlign: TextAlign.right,
-              style: lineNoStyle,
-            ),
+            child: lineNoText,
           ),
           Expanded(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(8, 0, 12, 0),
-              child: Text(
-                line == null ? '' : (line.text.isEmpty ? ' ' : line.text),
-                style: codeStyle.copyWith(color: textColor),
-                softWrap: false,
-              ),
+              child: codeText,
             ),
           ),
         ],

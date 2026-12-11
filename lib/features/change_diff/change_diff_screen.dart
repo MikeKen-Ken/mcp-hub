@@ -49,6 +49,7 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
   FileChangeStatus? _statusFilter;
   DiffViewLayout _layout = DiffViewLayout.unified;
   bool _showFullFile = false;
+  bool _wordWrap = true;
   bool _maskSecrets = true;
 
   int _reloadToken = 0;
@@ -285,10 +286,13 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
                           loadingDiff: _loadingFileDiff,
                           layout: _layout,
                           showFullFile: _showFullFile,
+                          wordWrap: _wordWrap,
                           maskSecrets: _maskSecrets,
                           onLayoutChanged: (v) => setState(() => _layout = v),
                           onShowFullFileChanged: (v) =>
                               setState(() => _showFullFile = v),
+                          onWordWrapChanged: (v) =>
+                              setState(() => _wordWrap = v),
                           onMaskSecretsChanged: (v) {
                             setState(() => _maskSecrets = v);
                             if (selected != null) {

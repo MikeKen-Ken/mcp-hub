@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:webdav_client/webdav_client.dart';
 
+import '../../common/sync_pack_filter.dart';
 import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
@@ -111,6 +112,7 @@ class SkillWebDavFolderSync {
         await io.Directory(localDir).exists()) {
       final cachedEntries = await _zipCodec.collectDirectoryEntries(
         sourceDir: localDir,
+        useSyncPackFilter: true,
       );
       final currentCacheHash = await _zipCodec.computeEntriesHash(cachedEntries);
       if (currentCacheHash == saved.localCacheHash) {
@@ -133,6 +135,7 @@ class SkillWebDavFolderSync {
     if (extracted != null) {
       final newEntries = await _zipCodec.collectDirectoryEntries(
         sourceDir: localDir,
+        useSyncPackFilter: true,
       );
       final newCacheHash = await _zipCodec.computeEntriesHash(newEntries);
       await _syncStateStore.save(
@@ -187,6 +190,7 @@ class SkillWebDavFolderSync {
         await io.Directory(localDir).exists()) {
       final localEntries = await _zipCodec.collectDirectoryEntries(
         sourceDir: localDir,
+        useSyncPackFilter: true,
       );
       onProgress?.call(1, 1);
       return SkillFolderTransferResult(
@@ -206,6 +210,7 @@ class SkillWebDavFolderSync {
     if (extracted != null) {
       final mergedEntries = await _zipCodec.collectDirectoryEntries(
         sourceDir: localDir,
+        useSyncPackFilter: true,
       );
       final mergedHash = await _zipCodec.computeEntriesHash(mergedEntries);
       await _syncStateStore.save(
@@ -292,6 +297,7 @@ class SkillWebDavFolderSync {
 
     final entries = await _zipCodec.collectDirectoryEntries(
       sourceDir: localDir,
+      useSyncPackFilter: true,
     );
     final localHash = await _zipCodec.computeEntriesHash(entries);
     final scope = PackageSyncStateStore.scopeFor(config);
@@ -443,15 +449,23 @@ class SkillWebDavFolderSync {
       if (name == null || name.isEmpty || name == '.' || name == '..') {
         continue;
       }
-      if (name.startsWith('.')) continue;
+      if (name.startsWith('.') &&
+          !(entry.isDir != true && SyncPackFilter.isAllowedDotEntry(name))) {
+        continue;
+      }
 
       final remotePath = entry.path ?? _joinRemote(remoteDir, name);
       final localPath = p.join(localDir, name);
 
       if (entry.isDir == true) {
+        if (SyncPackFilter.shouldSkipSegment(name)) continue;
         await io.Directory(localPath).create(recursive: true);
         await _collectRemoteFiles(client, remotePath, localPath, files);
       } else {
+        if (!SyncPackFilter.isAllowedDotEntry(name) &&
+            SyncPackFilter.shouldSkipFileName(name)) {
+          continue;
+        }
         files.add((remote: remotePath, local: localPath));
       }
     }

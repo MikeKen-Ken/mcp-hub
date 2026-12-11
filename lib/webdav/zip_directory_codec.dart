@@ -7,6 +7,7 @@ import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import '../common/sync_pack_filter.dart';
 import '../common/writable_temp.dart';
 import 'zip_package_meta.dart';
 
@@ -47,26 +48,79 @@ class ZipDirectoryCodec {
   Future<List<ZipSourceEntry>> collectDirectoryEntries({
     required String sourceDir,
     bool skipDotEntries = true,
+    bool useSyncPackFilter = false,
     bool Function(String relativePosixPath)? shouldSkip,
   }) async {
     final entries = <ZipSourceEntry>[];
     final source = Directory(sourceDir);
     if (!await source.exists()) return entries;
-    await for (final entity in source.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      if (entity is! File) continue;
-      final rel = p.posix.joinAll(
-        p.split(p.relative(entity.path, from: source.path)),
-      );
-      if (skipDotEntries && _hasDotSegment(rel)) continue;
-      if (ZipPackageMeta.isReservedEntry(rel)) continue;
-      if (shouldSkip != null && shouldSkip(rel)) continue;
-      entries.add(ZipSourceEntry(relativePath: rel, filePath: entity.path));
-    }
+    final rootScope = useSyncPackFilter
+        ? await const SyncIgnoreScope.empty().enterDirectory(source, '')
+        : const SyncIgnoreScope.empty();
+    await _walkDirectory(
+      dir: source,
+      relPrefix: '',
+      skipDotEntries: skipDotEntries,
+      useSyncPackFilter: useSyncPackFilter,
+      shouldSkip: shouldSkip,
+      ignoreScope: rootScope,
+      entries: entries,
+    );
     entries.sort((a, b) => a.relativePath.compareTo(b.relativePath));
     return entries;
+  }
+
+  Future<void> _walkDirectory({
+    required Directory dir,
+    required String relPrefix,
+    required bool skipDotEntries,
+    required bool useSyncPackFilter,
+    required bool Function(String relativePosixPath)? shouldSkip,
+    required SyncIgnoreScope ignoreScope,
+    required List<ZipSourceEntry> entries,
+  }) async {
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is Link) continue;
+      final name = p.basename(entity.path);
+      final relPosix = relPrefix.isEmpty ? name : '$relPrefix/$name';
+
+      if (entity is Directory) {
+        if (skipDotEntries && name.startsWith('.')) continue;
+        if (useSyncPackFilter && SyncPackFilter.shouldSkipSegment(name)) {
+          continue;
+        }
+        if (shouldSkip != null && shouldSkip(relPosix)) continue;
+        if (useSyncPackFilter &&
+            ignoreScope.matches(relPosix, isDirectory: true)) {
+          continue;
+        }
+        final childScope = useSyncPackFilter
+            ? await ignoreScope.enterDirectory(entity, relPosix)
+            : ignoreScope;
+        await _walkDirectory(
+          dir: entity,
+          relPrefix: relPosix,
+          skipDotEntries: skipDotEntries,
+          useSyncPackFilter: useSyncPackFilter,
+          shouldSkip: shouldSkip,
+          ignoreScope: childScope,
+          entries: entries,
+        );
+      } else if (entity is File) {
+        final allowSyncIgnore =
+            useSyncPackFilter && SyncPackFilter.isAllowedDotEntry(name);
+        if (skipDotEntries && name.startsWith('.') && !allowSyncIgnore) {
+          continue;
+        }
+        if (ZipPackageMeta.isReservedEntry(relPosix)) continue;
+        if (useSyncPackFilter && !allowSyncIgnore) {
+          if (SyncPackFilter.shouldSkipFileName(name)) continue;
+          if (ignoreScope.matches(relPosix, isDirectory: false)) continue;
+        }
+        if (shouldSkip != null && shouldSkip(relPosix)) continue;
+        entries.add(ZipSourceEntry(relativePath: relPosix, filePath: entity.path));
+      }
+    }
   }
 
   Future<String> computeEntriesHash(List<ZipSourceEntry> entries) {
@@ -108,12 +162,14 @@ class ZipDirectoryCodec {
   Future<ZipPackResult> packDirectoryToBytes({
     required String sourceDir,
     bool skipDotEntries = true,
+    bool useSyncPackFilter = false,
     bool Function(String relativePosixPath)? shouldSkip,
     Map<String, List<int>> extraEntries = const {},
   }) async {
     final entries = await collectDirectoryEntries(
       sourceDir: sourceDir,
       skipDotEntries: skipDotEntries,
+      useSyncPackFilter: useSyncPackFilter,
       shouldSkip: shouldSkip,
     );
     return packEntriesToBytes(entries: entries, extraEntries: extraEntries);
@@ -123,12 +179,14 @@ class ZipDirectoryCodec {
     required String sourceDir,
     required String zipPath,
     bool skipDotEntries = true,
+    bool useSyncPackFilter = false,
     bool Function(String relativePosixPath)? shouldSkip,
     Map<String, List<int>> extraEntries = const {},
   }) async {
     final packed = await packDirectoryToBytes(
       sourceDir: sourceDir,
       skipDotEntries: skipDotEntries,
+      useSyncPackFilter: useSyncPackFilter,
       shouldSkip: shouldSkip,
       extraEntries: extraEntries,
     );
@@ -247,8 +305,10 @@ class ZipDirectoryCodec {
   }
 
   static bool _hasDotSegment(String relativePosixOrOs) {
-    final parts = relativePosixOrOs.replaceAll('\\', '/').split('/');
-    return parts.any((part) => part.startsWith('.'));
+    return SyncPackFilter.hasDisallowedDotSegment(
+      relativePosixOrOs,
+      allowSyncIgnoreFile: true,
+    );
   }
 
   static ZipPackageMeta? _metaFromIso(String? iso) {

@@ -2,41 +2,17 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../common/sync_pack_filter.dart';
+
 /// Filters out heavy/machine-local folders (`node_modules`, `.data`, `.git`, etc.)
 /// when packaging or copying Antigravity plugins across machines.
 abstract final class AntigravityPluginPackFilter {
-  static const Set<String> skippedSegments = {
-    'node_modules',
-    '.data',
-    '.git',
-    '__pycache__',
-    '.cache',
-    '.venv',
-    'venv',
-    '.rpt2_cache',
-  };
+  static const Set<String> skippedSegments = SyncPackFilter.skippedSegments;
 
-  static const Set<String> skippedBaseNames = {
-    '.ds_store',
-    'thumbs.db',
-  };
+  static const Set<String> skippedBaseNames = SyncPackFilter.skippedBaseNames;
 
   static bool shouldSkipRelativePath(String relativePosixPath) {
-    final normalized = relativePosixPath.replaceAll('\\', '/');
-    if (normalized.isEmpty) return true;
-    final segments = normalized
-        .split('/')
-        .where((s) => s.isNotEmpty)
-        .toList();
-    if (segments.isEmpty) return true;
-
-    for (final seg in segments) {
-      if (skippedSegments.contains(seg.toLowerCase())) return true;
-    }
-    final base = segments.last.toLowerCase();
-    if (skippedBaseNames.contains(base)) return true;
-    if (base.endsWith('.tmp')) return true;
-    return false;
+    return SyncPackFilter.shouldSkipRelativePath(relativePosixPath);
   }
 
   static Future<int> copyFilteredDirectory({
@@ -49,18 +25,52 @@ abstract final class AntigravityPluginPackFilter {
     final dst = Directory(targetDir);
     await dst.create(recursive: true);
 
-    var files = 0;
-    await for (final entity in src.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final rel = p.posix.joinAll(
-        p.split(p.relative(entity.path, from: src.path)),
-      );
-      if (shouldSkipRelativePath(rel)) continue;
+    final rootScope = await const SyncIgnoreScope.empty().enterDirectory(
+      src,
+      '',
+    );
+    return _copyWalk(
+      srcDir: src,
+      dstDir: dst,
+      relPrefix: '',
+      scope: rootScope,
+    );
+  }
 
-      final destFile = File(p.joinAll([dst.path, ...rel.split('/')]));
-      await destFile.parent.create(recursive: true);
-      await entity.copy(destFile.path);
-      files += 1;
+  static Future<int> _copyWalk({
+    required Directory srcDir,
+    required Directory dstDir,
+    required String relPrefix,
+    required SyncIgnoreScope scope,
+  }) async {
+    var files = 0;
+    await for (final entity in srcDir.list(followLinks: false)) {
+      if (entity is Link) continue;
+      final name = p.basename(entity.path);
+      final relPosix = relPrefix.isEmpty ? name : '$relPrefix/$name';
+
+      if (entity is Directory) {
+        if (SyncPackFilter.shouldSkipSegment(name)) continue;
+        if (scope.matches(relPosix, isDirectory: true)) continue;
+        final childDst = Directory(p.join(dstDir.path, name));
+        await childDst.create(recursive: true);
+        final childScope = await scope.enterDirectory(entity, relPosix);
+        files += await _copyWalk(
+          srcDir: entity,
+          dstDir: childDst,
+          relPrefix: relPosix,
+          scope: childScope,
+        );
+      } else if (entity is File) {
+        if (!SyncPackFilter.isAllowedDotEntry(name)) {
+          if (SyncPackFilter.shouldSkipFileName(name)) continue;
+          if (scope.matches(relPosix, isDirectory: false)) continue;
+        }
+        final destFile = File(p.join(dstDir.path, name));
+        await destFile.parent.create(recursive: true);
+        await entity.copy(destFile.path);
+        files += 1;
+      }
     }
     return files;
   }
