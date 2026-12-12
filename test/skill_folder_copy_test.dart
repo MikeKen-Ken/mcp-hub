@@ -224,6 +224,43 @@ void main() {
       );
     });
 
+    test('mirrorContents 跳过字节一致的文件避免触发无意义写入，并清理多层多余目录', () async {
+      final source = Directory(p.join(temp.path, 'src'));
+      final target = Directory(p.join(temp.path, 'dst'));
+      await source.create(recursive: true);
+      await target.create(recursive: true);
+
+      final srcFile = File(p.join(source.path, 'demo-skill', 'SKILL.md'));
+      await srcFile.parent.create(recursive: true);
+      await srcFile.writeAsString('# same\n');
+
+      final dstFile = File(p.join(target.path, 'demo-skill', 'SKILL.md'));
+      await dstFile.parent.create(recursive: true);
+      await dstFile.writeAsString('# same\n');
+      final fixedTime = DateTime.utc(2025, 1, 2, 3, 4, 5);
+      await dstFile.setLastModified(fixedTime);
+
+      final nestedStale = File(
+        p.join(target.path, 'stale-vendor', 'sub', 'deep.txt'),
+      );
+      await nestedStale.parent.create(recursive: true);
+      await nestedStale.writeAsString('old');
+
+      final res = await const SkillFolderCopy().mirrorContents(
+        sourceDir: source.path,
+        targetDir: target.path,
+      );
+
+      expect(res.copiedFiles, 1);
+      expect(res.unchangedFiles, 1);
+      expect(res.deletedEntries, 1);
+      expect((await dstFile.lastModified()).toUtc(), fixedTime);
+      expect(
+        await Directory(p.join(target.path, 'stale-vendor')).exists(),
+        isFalse,
+      );
+    });
+
     test('源目录不存在时抛错', () async {
       final copy = const SkillFolderCopy();
       expect(
