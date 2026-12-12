@@ -186,6 +186,68 @@ void main() {
       expect((pre.first as Map<String, dynamic>)['matcher'], 'Bash|Read');
     });
 
+    test('AntigravityToCursorConverter converts hooks.json and scripts to Cursor format', () async {
+      final agyCfg = Directory(p.join(temp.path, 'agy_hooks'))..createSync();
+      final cursorCfg = Directory(p.join(temp.path, 'cursor_hooks'))..createSync();
+      File(p.join(agyCfg.path, 'hooks', 'guard.mjs'))
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('// guard');
+      File(p.join(agyCfg.path, 'hooks.json')).writeAsStringSync(
+        jsonEncode({
+          'guard': {
+            'enabled': true,
+            'PreToolUse': [
+              {
+                'matcher': 'run_command|read_file',
+                'hooks': [
+                  {
+                    'type': 'command',
+                    'command': 'node ~/.gemini/config/hooks/guard.mjs',
+                    'timeout': 5,
+                  },
+                ],
+              },
+            ],
+            'UserPromptSubmit': [
+              {
+                'hooks': [
+                  {'type': 'command', 'command': 'node ./hooks/prompt.mjs'},
+                ],
+              },
+            ],
+          },
+          'disabled-one': {
+            'enabled': false,
+            'Stop': [
+              {
+                'hooks': [
+                  {'type': 'command', 'command': 'node ./hooks/skip.mjs'},
+                ],
+              },
+            ],
+          },
+        }),
+      );
+
+      final result = await const AntigravityToCursorConverter().convertHooks(
+        source: CursorHooksLayout(configDirectory: agyCfg.path),
+        target: CursorHooksLayout(configDirectory: cursorCfg.path),
+      );
+
+      expect(result.convertedHooks, 2);
+      expect(File(p.join(cursorCfg.path, 'hooks', 'guard.mjs')).existsSync(), isTrue);
+      final decoded = jsonDecode(
+        File(p.join(cursorCfg.path, 'hooks.json')).readAsStringSync(),
+      ) as Map<String, dynamic>;
+      expect(decoded['version'], 1);
+      final hooks = decoded['hooks'] as Map<String, dynamic>;
+      final pre = (hooks['preToolUse'] as List).single as Map<String, dynamic>;
+      expect(pre['matcher'], 'Shell|Read');
+      expect(pre['command'], 'node ./hooks/guard.mjs');
+      expect(hooks['beforeSubmitPrompt'], isNotEmpty);
+      expect(hooks.containsKey('stop'), isFalse);
+    });
+
     test('SkillSyncService pushes and applies single-file Antigravity GEMINI.md via WebDAV', () async {
       final geminiMd = File(p.join(temp.path, 'deploy', 'GEMINI.md'));
       geminiMd.parent.createSync(recursive: true);

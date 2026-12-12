@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../common/resilient_file_ops.dart';
+
 /// 记录并维护某个目标 Skill 目录中“由 MCP Hub 写入”的 Skill 列表。
 ///
 /// 清单保存在 `<targetDir>/.mcp-hub-managed.json`（点开头文件，会被常规
@@ -44,7 +46,7 @@ class ManagedSkillsManifest {
       }
       final staleDir = Directory(p.join(targetDir, oldName));
       if (await staleDir.exists()) {
-        await staleDir.delete(recursive: true);
+        await ResilientFileOps.deleteEntityResilient(staleDir);
         removed += 1;
       }
     }
@@ -68,7 +70,10 @@ class ManagedSkillsManifest {
         'scopes': updatedScopes,
       };
       final encoder = const JsonEncoder.withIndent('  ');
-      await manifestFile.writeAsString('${encoder.convert(payload)}\n');
+      await ResilientFileOps.writeStringIfChanged(
+        manifestFile,
+        '${encoder.convert(payload)}\n',
+      );
     }
 
     return removed;

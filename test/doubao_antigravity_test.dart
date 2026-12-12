@@ -101,7 +101,7 @@ void main() {
       expect(AgentPlatforms.cursor.skillConversionFromCursor, isTrue);
       expect(AgentResourceKind.skill.canConvertTo(AgentPlatformId.cursor), isTrue);
       expect(AgentResourceKind.rule.canConvertTo(AgentPlatformId.cursor), isTrue);
-      expect(AgentResourceKind.hook.canConvertTo(AgentPlatformId.cursor), isFalse);
+      expect(AgentResourceKind.hook.canConvertTo(AgentPlatformId.cursor), isTrue);
     });
 
     test('tryParse accepts Antigravity aliases', () {

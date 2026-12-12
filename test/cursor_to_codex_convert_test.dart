@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mcp_hub/features/skill_sync/convert/cursor_rule_markdown.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_agents_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_skill_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/skill_md_document.dart';
@@ -175,8 +176,8 @@ description: 根据当天提交生成分层日报并展示预览。用户要求�
         codexSkillsDir: codex.path,
       );
 
-      expect(converted.removedPackages, 1);
-      expect(await Directory(stalePack.path).exists(), isFalse);
+      expect(converted.removedPackages, 0);
+      expect(await Directory(stalePack.path).exists(), isTrue);
       expect(
         await File(
           p.join(codex.path, 'daily-report', 'scripts', 'report.py'),
@@ -393,12 +394,46 @@ alwaysApply: true
 
       expect(items, hasLength(2));
       final text = await File(out).readAsString();
-      expect(text, startsWith(CursorToCodexAgentsConverter.managedHeader));
+      expect(text, contains(CursorRuleMarkdown.rulesBegin));
+      expect(text, contains(CursorRuleMarkdown.rulesEnd));
+      expect(text, contains(CursorToCodexAgentsConverter.managedHeader));
       expect(text, contains(CursorToCodexAgentsConverter.managedPreamble));
       expect(text, contains('## Language'));
       expect(text, contains('## Local path rules'));
       expect(text, contains('MUST reply in English.'));
       expect(text, isNot(contains('alwaysApply')));
+    });
+
+    test('preserves user custom content and upgrades legacy markerless AGENTS.md', () async {
+      final rules = Directory(p.join(temp.path, 'rules'))..createSync();
+      await File(p.join(rules.path, 'global.md')).writeAsString('# Rule\n\nFollow me.\n');
+
+      final customOut = p.join(temp.path, 'CUSTOM_AGENTS.md');
+      await File(customOut).writeAsString('# User Custom\n\nKeep this section.\n');
+      await const CursorToCodexAgentsConverter().convertAll(
+        cursorRulesDir: rules.path,
+        agentsMdPath: customOut,
+      );
+      final customText = await File(customOut).readAsString();
+      expect(customText, contains('# User Custom'));
+      expect(customText, contains('Keep this section.'));
+      expect(customText, contains('Follow me.'));
+      expect(customText, contains(CursorRuleMarkdown.rulesBegin));
+
+      final legacyOut = p.join(temp.path, 'LEGACY_AGENTS.md');
+      await File(legacyOut).writeAsString(
+        '${CursorToCodexAgentsConverter.managedHeader}\n\n'
+        '${CursorToCodexAgentsConverter.managedPreamble}\n\n'
+        '## Old\n\nOld body.\n',
+      );
+      await const CursorToCodexAgentsConverter().convertAll(
+        cursorRulesDir: rules.path,
+        agentsMdPath: legacyOut,
+      );
+      final legacyText = await File(legacyOut).readAsString();
+      expect(legacyText, contains(CursorRuleMarkdown.rulesBegin));
+      expect(legacyText, isNot(contains('Old body.')));
+      expect(legacyText, contains('Follow me.'));
     });
 
     test('支持 .md、跳过 alwaysApply: false 并去重一级标题', () async {

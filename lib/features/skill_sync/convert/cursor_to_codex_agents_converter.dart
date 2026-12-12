@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import '../../../common/resilient_file_ops.dart';
 import 'cursor_rule_markdown.dart';
 
 /// One Cursor rule converted into an AGENTS.md section.
@@ -60,41 +61,49 @@ class CursorToCodexAgentsConverter {
         existing.contains(CursorRuleMarkdown.rulesEnd);
 
     await out.parent.create(recursive: true);
+    final managed = StringBuffer()
+      ..writeln(CursorRuleMarkdown.rulesBegin)
+      ..writeln(managedHeader)
+      ..writeln()
+      ..writeln(managedPreamble)
+      ..writeln();
+    if (sections.isEmpty) {
+      managed.writeln(emptyRulesNote);
+    } else {
+      managed.writeln(sections.join('\n\n'));
+    }
+    managed.writeln(CursorRuleMarkdown.rulesEnd);
+    final managedBlock = managed.toString().trimRight();
+
     if (hasMarkers) {
-      final managed = StringBuffer()
-        ..writeln(CursorRuleMarkdown.rulesBegin)
-        ..writeln(managedHeader)
-        ..writeln()
-        ..writeln(managedPreamble)
-        ..writeln();
-      if (sections.isEmpty) {
-        managed.writeln(emptyRulesNote);
-      } else {
-        managed.writeln(sections.join('\n\n'));
-      }
-      managed.writeln(CursorRuleMarkdown.rulesEnd);
-      await out.writeAsString(
+      await ResilientFileOps.writeStringIfChanged(
+        out,
         CursorRuleMarkdown.mergeMarked(
           existing,
-          managed.toString().trimRight(),
+          managedBlock,
           targetName: 'AGENTS.md',
         ),
       );
       return items;
     }
 
-    final buffer = StringBuffer()
-      ..writeln(managedHeader)
-      ..writeln()
-      ..writeln(managedPreamble)
-      ..writeln();
-    if (sections.isEmpty) {
-      buffer.writeln(emptyRulesNote);
-    } else {
-      buffer.writeln(sections.join('\n\n'));
-      buffer.writeln();
+    final normalizedExisting = existing.replaceAll('\r\n', '\n').trimLeft();
+    final isLegacyMarkerlessHubFile =
+        normalizedExisting.startsWith(managedHeader) &&
+        normalizedExisting.contains(managedPreamble);
+    if (normalizedExisting.trim().isEmpty || isLegacyMarkerlessHubFile) {
+      await ResilientFileOps.writeStringIfChanged(out, '$managedBlock\n');
+      return items;
     }
-    await out.writeAsString(buffer.toString());
+
+    await ResilientFileOps.writeStringIfChanged(
+      out,
+      CursorRuleMarkdown.mergeMarked(
+        existing,
+        managedBlock,
+        targetName: 'AGENTS.md',
+      ),
+    );
     return items;
   }
 }

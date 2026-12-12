@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../common/resilient_file_ops.dart';
 import '../skill_folder_copy.dart';
+import 'managed_skills_manifest.dart';
 import 'skill_md_document.dart';
 
 /// 单个 Skill 包 Cursor → Codex 的转换结果。
@@ -42,9 +44,13 @@ class CodexSkillConvertAllResult {
 class CursorToCodexSkillConverter {
   const CursorToCodexSkillConverter({
     this.folderCopy = const SkillFolderCopy(),
+    this.managedManifest = const ManagedSkillsManifest(),
   });
 
+  static const managedScope = 'codex-skills';
+
   final SkillFolderCopy folderCopy;
+  final ManagedSkillsManifest managedManifest;
 
   /// 批量转换 [cursorSkillsDir] 下全部 Skill 包到 [codexSkillsDir]。
   ///
@@ -65,6 +71,8 @@ class CursorToCodexSkillConverter {
 
     final items = <CodexSkillConvertItem>[];
     final errors = <String>[];
+    final writtenNames = <String>{};
+    final failedNames = <String>{};
     await for (final entity in sourceRoot.list(followLinks: false)) {
       if (entity is! Directory) continue;
       final name = p.basename(entity.path);
@@ -80,15 +88,19 @@ class CursorToCodexSkillConverter {
             codexSkillsDir: codexSkillsDir,
           ),
         );
+        writtenNames.add(name);
       } catch (error) {
+        failedNames.add(name);
         errors.add('$name: $error');
       }
     }
 
     items.sort((a, b) => a.packageName.compareTo(b.packageName));
-    final removedPackages = await folderCopy.removeStaleSkillPackages(
-      sourceSkillsDir: cursorSkillsDir,
-      targetSkillsDir: codexSkillsDir,
+    final removedPackages = await managedManifest.syncAndPrune(
+      targetDir: codexSkillsDir,
+      scope: managedScope,
+      currentManagedNames: writtenNames,
+      failedNames: failedNames,
     );
     return CodexSkillConvertAllResult(
       items: items,
@@ -122,8 +134,7 @@ class CursorToCodexSkillConverter {
     );
 
     final yamlPath = p.join(targetDir, 'agents', 'openai.yaml');
-    await File(yamlPath).parent.create(recursive: true);
-    await File(yamlPath).writeAsString(yaml);
+    await ResilientFileOps.writeStringIfChanged(File(yamlPath), yaml);
 
     return CodexSkillConvertItem(
       packageName: packageName,

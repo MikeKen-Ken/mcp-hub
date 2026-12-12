@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../common/resilient_file_ops.dart';
 import '../skill_folder_copy.dart';
 import 'managed_skills_manifest.dart';
 import 'skill_md_document.dart';
@@ -78,25 +79,37 @@ class CursorToDoubaoConverter {
       final sourceName = p.basename(entity.path);
       String? resolvedName;
       try {
-        final doc = await SkillMdDocument.parseFile(
-          p.join(entity.path, 'SKILL.md'),
-        );
+        final sourceSkillMdPath = p.join(entity.path, 'SKILL.md');
+        final rawSkillMd = await File(sourceSkillMdPath).readAsString();
+        final doc = SkillMdDocument.parse(rawSkillMd);
         final name = StandardSkillFrontmatter.skillNameFor(
           sourceName,
           doc.name,
         );
         resolvedName = name;
         final packageDir = p.join(targetDir, name);
-        final mirrored = await folderCopy.mirrorContents(
+        final mirrored = await folderCopy.mirrorContentsExcludingRoot(
           sourceDir: entity.path,
           targetDir: packageDir,
+          skipRootNames: const {'SKILL.md'},
         );
-        if (await frontmatter.ensure(packageDir: packageDir, name: name)) {
+        final normalized = frontmatter.normalizeRaw(rawSkillMd, name: name);
+        final targetSkillMd = File(p.join(packageDir, 'SKILL.md'));
+        if (normalized.rewritten) {
+          await ResilientFileOps.writeStringIfChanged(
+            targetSkillMd,
+            normalized.content,
+          );
           rewrittenSkills += 1;
+        } else {
+          await ResilientFileOps.copyFileIfChanged(
+            File(sourceSkillMdPath),
+            targetSkillMd,
+          );
         }
         writtenNames.add(name);
         packages += 1;
-        copiedFiles += mirrored.copiedFiles;
+        copiedFiles += mirrored.copiedFiles + 1;
         deletedEntries += mirrored.deletedEntries;
       } catch (error) {
         failedNames.add(sourceName);

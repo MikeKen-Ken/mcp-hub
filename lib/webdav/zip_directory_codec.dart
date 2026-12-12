@@ -7,6 +7,7 @@ import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import '../common/resilient_file_ops.dart';
 import '../common/sync_pack_filter.dart';
 import '../common/writable_temp.dart';
 import 'zip_package_meta.dart';
@@ -244,12 +245,17 @@ class ZipDirectoryCodec {
         final target = Directory(targetDir);
         await target.parent.create(recursive: true);
         if (await target.exists()) {
-          await target.delete(recursive: true);
+          await ResilientFileOps.deleteEntityResilient(target);
         }
         try {
-          await staging.rename(target.path);
+          await ResilientFileOps.withLockRetry(
+            () => staging.rename(target.path),
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
         } on FileSystemException {
-          await _copyDirectoryTree(staging.path, target.path);
+          await Isolate.run(
+            () => _copyDirectoryTreeSync(staging.path, target.path),
+          );
         }
         return ZipExtractResult(
           fileCount: result.fileCount,
@@ -258,7 +264,10 @@ class ZipDirectoryCodec {
       } finally {
         try {
           if (await staging.exists()) {
-            await staging.delete(recursive: true);
+            await ResilientFileOps.deleteEntityResilient(
+              staging,
+              delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+            );
           }
         } catch (_) {}
       }
@@ -290,19 +299,19 @@ class ZipDirectoryCodec {
     return res.fileCount;
   }
 
-  Future<void> _copyDirectoryTree(String srcDir, String dstDir) async {
-    final src = Directory(srcDir);
-    await Directory(dstDir).create(recursive: true);
-    await for (final entity in src.list(followLinks: false)) {
-      final name = p.basename(entity.path);
-      final destPath = p.join(dstDir, name);
-      if (entity is Directory) {
-        await _copyDirectoryTree(entity.path, destPath);
-      } else if (entity is File) {
-        await entity.copy(destPath);
-      }
+void _copyDirectoryTreeSync(String srcDir, String dstDir) {
+  final src = Directory(srcDir);
+  Directory(dstDir).createSync(recursive: true);
+  for (final entity in src.listSync(followLinks: false)) {
+    final name = p.basename(entity.path);
+    final destPath = p.join(dstDir, name);
+    if (entity is Directory) {
+      _copyDirectoryTreeSync(entity.path, destPath);
+    } else if (entity is File) {
+      ResilientFileOps.copyFileIfChangedSync(entity, File(destPath));
     }
   }
+}
 
   static bool _hasDotSegment(String relativePosixOrOs) {
     return SyncPackFilter.hasDisallowedDotSegment(

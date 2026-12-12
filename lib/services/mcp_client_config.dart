@@ -72,9 +72,10 @@ abstract final class McpClientConfig {
           )
         : <String, dynamic>{};
 
-    for (final id in {...managedIds, ...removeIds}) {
-      map.remove(id);
-    }
+    final targetLowers = {...managedIds, ...removeIds}
+        .map((e) => e.toLowerCase())
+        .toSet();
+    map.removeWhere((k, _) => targetLowers.contains(k.toLowerCase()));
 
     for (final server in servers) {
       if (!server.enabled) continue;
@@ -135,7 +136,7 @@ abstract final class McpClientConfig {
         nestedById[canonicalId] = stripped.nested;
       }
     }
-    text = _ensureCodexRmcpClient(text);
+    text = _stripDeprecatedCodexRmcpClient(text);
 
     final blocks = <String>[];
     for (final server in servers) {
@@ -157,12 +158,18 @@ abstract final class McpClientConfig {
     return '$trimmed\n\n$appended\n';
   }
 
+  static String _formatTomlKey(String key) {
+    if (RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(key)) return key;
+    return '"${_escapeToml(key)}"';
+  }
+
   static String _codexBlock(McpServerEntry server) {
-    final buffer = StringBuffer('[mcp_servers.${server.id}]\n');
+    final tableKey = _formatTomlKey(server.id);
+    final buffer = StringBuffer('[mcp_servers.$tableKey]\n');
     buffer.writeln('enabled = ${server.enabled}');
     switch (server.transport) {
       case McpTransport.http:
-        buffer.writeln('url = "${server.url ?? ''}"');
+        buffer.writeln('url = "${_escapeToml(server.url ?? '')}"');
       case McpTransport.stdio:
         buffer.writeln('command = "${_escapeToml(server.command ?? '')}"');
         if (server.args.isNotEmpty) {
@@ -174,10 +181,10 @@ abstract final class McpClientConfig {
         }
         if (server.env.isNotEmpty) {
           buffer.writeln();
-          buffer.writeln('[mcp_servers.${server.id}.env]');
+          buffer.writeln('[mcp_servers.$tableKey.env]');
           for (final entry in server.env.entries) {
             buffer.writeln(
-              '${entry.key} = "${_escapeToml(entry.value)}"',
+              '${_formatTomlKey(entry.key)} = "${_escapeToml(entry.value)}"',
             );
           }
         }
@@ -442,7 +449,8 @@ abstract final class McpClientConfig {
     return diagnoseCodexServer(existing, server: server).isAligned;
   }
 
-  /// Codex 是否已开启 `rmcp_client = true`（与写入逻辑一致）。
+  /// Codex 已在最新 Schema 中移除 `rmcp_client`；保留此方法仅作兼容。
+  @Deprecated('Codex removed rmcp_client feature flag')
   static bool hasCodexRmcpClient(String? existing) {
     if (existing == null || existing.trim().isEmpty) return false;
     return RegExp(
@@ -451,10 +459,106 @@ abstract final class McpClientConfig {
     ).hasMatch(existing);
   }
 
-  /// 合并 [servers] 到 OpenCode `opencode.json` 的 `mcp.<name>`。
+  /// 解析 JSON / JSONC（剔除字符串外的 `//`、`/* ... */` 注释与尾逗号）。
+  static Object? decodeJsonc(String raw) {
+    final cleaned = _stripJsoncCommentsAndTrailingCommas(raw);
+    return jsonDecode(cleaned);
+  }
+
+  static String _stripJsoncCommentsAndTrailingCommas(String raw) {
+    final withoutComments = StringBuffer();
+    var inString = false;
+    var escaped = false;
+    var i = 0;
+    while (i < raw.length) {
+      final ch = raw[i];
+      if (inString) {
+        withoutComments.write(ch);
+        if (escaped) {
+          escaped = false;
+        } else if (ch == r'\') {
+          escaped = true;
+        } else if (ch == '"') {
+          inString = false;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch == '"') {
+        inString = true;
+        withoutComments.write(ch);
+        i += 1;
+        continue;
+      }
+      if (ch == '/' && i + 1 < raw.length) {
+        final next = raw[i + 1];
+        if (next == '/') {
+          i += 2;
+          while (i < raw.length && raw[i] != '\n' && raw[i] != '\r') {
+            i += 1;
+          }
+          continue;
+        }
+        if (next == '*') {
+          i += 2;
+          while (i + 1 < raw.length && !(raw[i] == '*' && raw[i + 1] == '/')) {
+            i += 1;
+          }
+          i = (i + 1 < raw.length) ? i + 2 : raw.length;
+          continue;
+        }
+      }
+      withoutComments.write(ch);
+      i += 1;
+    }
+
+    final src = withoutComments.toString();
+    final out = StringBuffer();
+    inString = false;
+    escaped = false;
+    for (var j = 0; j < src.length; j += 1) {
+      final ch = src[j];
+      if (inString) {
+        out.write(ch);
+        if (escaped) {
+          escaped = false;
+        } else if (ch == r'\') {
+          escaped = true;
+        } else if (ch == '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch == '"') {
+        inString = true;
+        out.write(ch);
+        continue;
+      }
+      if (ch == ',') {
+        var k = j + 1;
+        while (k < src.length && _isJsonWhitespace(src.codeUnitAt(k))) {
+          k += 1;
+        }
+        if (k < src.length && (src[k] == '}' || src[k] == ']')) {
+          continue;
+        }
+      }
+      out.write(ch);
+    }
+    return out.toString();
+  }
+
+  static bool _isJsonWhitespace(int codeUnit) =>
+      codeUnit == 0x20 ||
+      codeUnit == 0x09 ||
+      codeUnit == 0x0A ||
+      codeUnit == 0x0D;
+
+  /// 合并 [servers] 到 OpenCode `opencode.json` / `opencode.jsonc` 的 `mcp.servers.<name>`。
   ///
-  /// 现行 OpenCode（Desktop 1.x）要求服务器直接挂在 `mcp` 下；
-  /// 若发现旧版误写的 `mcp.servers`，会提升为扁平结构后删除该嵌套键。
+  /// 现行 OpenCode（2.x Schema `https://opencode.ai/config.json`）将服务器放在
+  /// `mcp.servers.<name>` 下，停用使用 `disabled: true`（不允许旧版 `enabled`）；
+  /// 若发现旧版扁平 `mcp.<name>`，会自动迁移到 `mcp.servers` 并清理旧字段。
   ///
   /// 环境变量处理：
   /// - 整值占位符 `${env:NAME}` → `{env:NAME}`（留给 OpenCode 运行时展开，适合密钥）
@@ -471,7 +575,7 @@ abstract final class McpClientConfig {
     if (existing == null || existing.trim().isEmpty) {
       root = {};
     } else {
-      final decoded = jsonDecode(existing);
+      final decoded = decodeJsonc(existing);
       if (decoded is! Map<String, dynamic>) {
         throw const FormatException('OpenCode opencode.json 根节点必须是对象');
       }
@@ -483,31 +587,87 @@ abstract final class McpClientConfig {
         ? Map<String, dynamic>.from(mcp.map((k, v) => MapEntry(k.toString(), v)))
         : <String, dynamic>{};
 
-    _promoteLegacyOpenCodeServers(mcpMap);
+    final existingServers = mcpMap['servers'];
+    final serversMap = existingServers is Map
+        ? Map<String, dynamic>.from(
+            existingServers.map((k, v) => MapEntry(k.toString(), v)),
+          )
+        : <String, dynamic>{};
 
-    for (final id in {...managedIds, ...removeIds}) {
-      mcpMap.remove(id);
-    }
+    _migrateLegacyOpenCodeFlatServers(mcpMap, serversMap);
+
+    final targetLowers = {...managedIds, ...removeIds}
+        .map((e) => e.toLowerCase())
+        .toSet();
+    serversMap.removeWhere((k, _) => targetLowers.contains(k.toLowerCase()));
+    mcpMap.removeWhere(
+      (k, v) =>
+          k != 'servers' &&
+          k != 'timeout' &&
+          targetLowers.contains(k.toLowerCase()) &&
+          _isOpenCodeServerEntry(v),
+    );
 
     for (final server in servers) {
-      mcpMap[server.id] = _openCodeEntry(server, environment: environment);
+      serversMap[server.id] = _openCodeEntry(server, environment: environment);
     }
 
+    mcpMap['servers'] = serversMap;
     root['mcp'] = mcpMap;
     return const JsonEncoder.withIndent('  ').convert(root);
   }
 
-  /// 把误写在 `mcp.servers` 下的条目提升到 `mcp`，再删除 `servers` 键。
-  static void _promoteLegacyOpenCodeServers(Map<String, dynamic> mcpMap) {
-    final legacy = mcpMap.remove('servers');
-    if (legacy is! Map) return;
-    for (final entry in legacy.entries) {
-      final key = entry.key.toString();
-      if (key.isEmpty || mcpMap.containsKey(key)) continue;
+  /// 把旧版扁平 `mcp.<name>` 迁移到 `mcp.servers.<name>`，并把 `enabled` 规范为 `disabled`。
+  static void _migrateLegacyOpenCodeFlatServers(
+    Map<String, dynamic> mcpMap,
+    Map<String, dynamic> serversMap,
+  ) {
+    final flatKeys = <String>[];
+    for (final entry in mcpMap.entries) {
+      final key = entry.key;
+      if (key == 'servers' || key == 'timeout') continue;
       if (_isOpenCodeServerEntry(entry.value)) {
-        mcpMap[key] = entry.value;
+        flatKeys.add(key);
       }
     }
+    for (final key in flatKeys) {
+      final rawValue = mcpMap.remove(key);
+      if (rawValue is! Map) continue;
+      if (serversMap.containsKey(key)) continue;
+      final normalized = Map<String, dynamic>.from(
+        rawValue.map((k, v) => MapEntry(k.toString(), v)),
+      );
+      final legacyEnabled = normalized.remove('enabled');
+      if (legacyEnabled == false && !normalized.containsKey('disabled')) {
+        normalized['disabled'] = true;
+      }
+      serversMap[key] = normalized;
+    }
+  }
+
+  /// 读取端兼容聚合：合并 `mcp.servers.<name>` 与旧版扁平 `mcp.<name>`（优先 `mcp.servers`）。
+  static Map<String, dynamic> _collectOpenCodeServersMap(
+    Map<String, dynamic> mcpMap,
+  ) {
+    final result = <String, dynamic>{};
+    final nested = mcpMap['servers'];
+    if (nested is Map) {
+      for (final entry in nested.entries) {
+        final key = entry.key.toString();
+        if (key.isEmpty) continue;
+        result[key] = entry.value;
+      }
+    }
+    for (final entry in mcpMap.entries) {
+      final key = entry.key;
+      if (key == 'servers' || key == 'timeout' || result.containsKey(key)) {
+        continue;
+      }
+      if (_isOpenCodeServerEntry(entry.value)) {
+        result[key] = entry.value;
+      }
+    }
+    return result;
   }
 
   static bool _isOpenCodeServerEntry(Object? value) {
@@ -526,7 +686,7 @@ abstract final class McpClientConfig {
       McpTransport.http => {
           'type': 'remote',
           'url': map(server.url ?? ''),
-          'enabled': server.enabled,
+          if (!server.enabled) 'disabled': true,
         },
       McpTransport.stdio => {
           'type': 'local',
@@ -535,13 +695,13 @@ abstract final class McpClientConfig {
               map(server.command!),
             ...server.args.map(map),
           ],
-          'enabled': server.enabled,
           if (server.env.isNotEmpty)
             'environment': {
               for (final e in server.env.entries) e.key: map(e.value),
             },
           if (server.cwd != null && server.cwd!.isNotEmpty)
             'cwd': map(server.cwd!),
+          if (!server.enabled) 'disabled': true,
         },
     };
   }
@@ -584,7 +744,7 @@ abstract final class McpClientConfig {
       return McpServerConfigDiagnosis(serverId: server.id, missing: true);
     }
     try {
-      final decoded = jsonDecode(existing);
+      final decoded = decodeJsonc(existing);
       if (decoded is! Map) {
         return McpServerConfigDiagnosis(serverId: server.id, missing: true);
       }
@@ -592,8 +752,24 @@ abstract final class McpClientConfig {
       if (mcp is! Map) {
         return McpServerConfigDiagnosis(serverId: server.id, missing: true);
       }
-      final entry = mcp[server.id];
+      final serversNode = mcp['servers'];
+      final entry = serversNode is Map ? serversNode[server.id] : null;
       if (entry is! Map) {
+        final legacyEntry = mcp[server.id];
+        if (legacyEntry is Map) {
+          return McpServerConfigDiagnosis(
+            serverId: server.id,
+            missing: false,
+            diffs: [
+              McpClientFieldDiff(
+                serverId: server.id,
+                field: 'location',
+                expected: 'mcp.servers',
+                actual: 'mcp (deprecated)',
+              ),
+            ],
+          );
+        }
         return McpServerConfigDiagnosis(serverId: server.id, missing: true);
       }
       final map = entry.map((k, v) => MapEntry(k.toString(), v));
@@ -615,16 +791,25 @@ abstract final class McpClientConfig {
     Map<String, String> environment = const {},
   }) {
     final diffs = <McpClientFieldDiff>[];
-    final actualEnabled = entry['enabled'] is bool
-        ? entry['enabled'] as bool
+    final actualEnabled = entry['disabled'] is bool
+        ? !(entry['disabled'] as bool)
         : true;
-    if (actualEnabled != server.enabled) {
+    if (entry.containsKey('enabled')) {
       diffs.add(
         McpClientFieldDiff(
           serverId: server.id,
-          field: 'enabled',
-          expected: '${server.enabled}',
-          actual: '$actualEnabled',
+          field: 'disabled',
+          expected: server.enabled ? 'omitted' : 'true',
+          actual: 'legacy enabled=${entry['enabled']}',
+        ),
+      );
+    } else if (actualEnabled != server.enabled) {
+      diffs.add(
+        McpClientFieldDiff(
+          serverId: server.id,
+          field: 'disabled',
+          expected: '${!server.enabled}',
+          actual: '${entry['disabled'] ?? false}',
         ),
       );
     }
@@ -765,9 +950,10 @@ abstract final class McpClientConfig {
           )
         : <String, dynamic>{};
 
-    for (final id in {...managedIds, ...removeIds}) {
-      map.remove(id);
-    }
+    final targetLowers = {...managedIds, ...removeIds}
+        .map((e) => e.toLowerCase())
+        .toSet();
+    map.removeWhere((k, _) => targetLowers.contains(k.toLowerCase()));
 
     for (final server in servers) {
       final entry = _antigravityEntry(server);
@@ -940,16 +1126,21 @@ abstract final class McpClientConfig {
   static CodexServerTable? readCodexServerTable(String source, String id) =>
       _extractCodexServerTable(source, id);
 
-  static void prepareOpenCodeMcpMap(Map<String, dynamic> mcpMap) =>
-      _promoteLegacyOpenCodeServers(mcpMap);
+  static void prepareOpenCodeMcpMap(Map<String, dynamic> mcpMap) {
+    final collected = _collectOpenCodeServersMap(mcpMap);
+    mcpMap
+      ..clear()
+      ..addAll(collected);
+  }
 
   static bool isOpenCodeServerEntry(Object? value) =>
       _isOpenCodeServerEntry(value);
 
   static _CodexServerTable? _extractCodexServerTable(String source, String id) {
+    final tableKey = _formatTomlKey(id);
     // 必须整行精确匹配，避免命中 `[mcp_servers.id.env]`
     final exact = RegExp(
-      '^\\[mcp_servers\\.${RegExp.escape(id)}\\]\\s*\$',
+      '^\\[mcp_servers\\.${RegExp.escape(tableKey)}\\]\\s*\$',
       multiLine: true,
     ).firstMatch(source);
     if (exact == null) return null;
@@ -986,19 +1177,25 @@ abstract final class McpClientConfig {
     }
 
     Map<String, String>? env;
-    final envHeader = '[mcp_servers.$id.env]';
-    final envStart = source.indexOf(envHeader);
-    if (envStart >= 0) {
-      final envRest = source.substring(envStart + envHeader.length);
+    final tableKey = _formatTomlKey(id);
+    final envMatch = RegExp(
+      '^\\[mcp_servers\\.${RegExp.escape(tableKey)}\\.env\\]\\s*\$',
+      multiLine: true,
+    ).firstMatch(source);
+    if (envMatch != null) {
+      final envRest = source.substring(envMatch.end);
       final envNext = RegExp(r'^\[', multiLine: true).firstMatch(envRest);
       final envBody =
           envNext == null ? envRest : envRest.substring(0, envNext.start);
       env = {};
       for (final match in RegExp(
-        r'''^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"''',
+        r'''^(?:"((?:\\.|[^"\\])+)"|([A-Za-z0-9_-]+))\s*=\s*"((?:\\.|[^"\\])*)"''',
         multiLine: true,
       ).allMatches(envBody)) {
-        env[match.group(1)!] = _unescapeToml(match.group(2)!);
+        final key = match.group(1) != null
+            ? _unescapeToml(match.group(1)!)
+            : match.group(2)!;
+        env[key] = _unescapeToml(match.group(3)!);
       }
     }
 
@@ -1063,24 +1260,44 @@ abstract final class McpClientConfig {
     return '{${keys.map((k) => '$k=${jsonEncode(values[k])}').join(', ')}}';
   }
 
-  static String _ensureCodexRmcpClient(String source) {
-    if (hasCodexRmcpClient(source)) {
-      return source;
+  static String _stripDeprecatedCodexRmcpClient(String source) {
+    if (source.isEmpty) return source;
+    final lines = source.replaceAll('\r\n', '\n').split('\n');
+    final featuresIndex = lines.indexWhere(
+      (line) => line.trim() == '[features]',
+    );
+    if (featuresIndex == -1) return source;
+
+    var sectionEnd = lines.length;
+    for (var i = featuresIndex + 1; i < lines.length; i += 1) {
+      if (lines[i].trimLeft().startsWith('[')) {
+        sectionEnd = i;
+        break;
+      }
     }
 
-    final featuresHeader = RegExp(r'^\[features\]\s*$', multiLine: true);
-    final match = featuresHeader.firstMatch(source);
-    if (match == null) {
-      final trimmed = source.trimRight();
-      const block = '[features]\nrmcp_client = true\n';
-      if (trimmed.isEmpty) return block;
-      return '$trimmed\n\n$block';
+    final rmcpLine = RegExp(
+      r'^\s*rmcp_client\s*=\s*(true|false)\s*(?:#.*)?$',
+    );
+    var changed = false;
+    for (var i = sectionEnd - 1; i > featuresIndex; i -= 1) {
+      if (rmcpLine.hasMatch(lines[i])) {
+        lines.removeAt(i);
+        sectionEnd -= 1;
+        changed = true;
+      }
+    }
+    if (!changed) return source;
+
+    final hasRemainingContent = lines
+        .sublist(featuresIndex + 1, sectionEnd)
+        .any((line) => line.trim().isNotEmpty);
+    if (!hasRemainingContent) {
+      lines.removeRange(featuresIndex, sectionEnd);
     }
 
-    final insertAt = match.end;
-    return '${source.substring(0, insertAt)}\n'
-        'rmcp_client = true'
-        '${source.substring(insertAt)}';
+    final joined = lines.join('\n').replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+    return joined.isEmpty ? '' : '$joined\n';
   }
 }
 

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../common/resilient_file_ops.dart';
 import '../skill_folder_copy.dart';
 import 'managed_skills_manifest.dart';
 
@@ -120,7 +121,10 @@ class CursorToWorkBuddyConverter {
           ..writeln('---')
           ..writeln()
           ..writeln(raw.trim());
-        await output.writeAsString('${buf.toString().trimRight()}\n');
+        await ResilientFileOps.writeStringIfChanged(
+          output,
+          '${buf.toString().trimRight()}\n',
+        );
         written.add(p.normalize(output.path));
       }
     } else {
@@ -133,8 +137,7 @@ class CursorToWorkBuddyConverter {
         final relative = p.relative(entity.path, from: source.path);
         if (p.split(relative).any((part) => part.startsWith('.'))) continue;
         final output = File(p.join(managed.path, relative));
-        await output.parent.create(recursive: true);
-        await entity.copy(output.path);
+        await ResilientFileOps.copyFileIfChanged(entity, output);
         written.add(p.normalize(output.path));
       }
     }
@@ -146,7 +149,7 @@ class CursorToWorkBuddyConverter {
       if (entity is File &&
           _isRuleFile(entity.path) &&
           !written.contains(p.normalize(entity.path))) {
-        await entity.delete();
+        await ResilientFileOps.deleteEntityResilient(entity);
       }
     }
     await _pruneEmptyDirectories(managed);
@@ -162,7 +165,7 @@ class CursorToWorkBuddyConverter {
     for (final dir in dirs) {
       if (!await dir.exists()) continue;
       if (await dir.list(followLinks: false).isEmpty) {
-        await dir.delete();
+        await ResilientFileOps.deleteEntityResilient(dir);
       }
     }
   }

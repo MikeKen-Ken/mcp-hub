@@ -1,7 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../common/resilient_file_ops.dart';
+import '../cursor_hooks_bundle.dart';
 import '../skill_folder_copy.dart';
 import 'cursor_rule_markdown.dart';
 import 'managed_skills_manifest.dart';
@@ -23,8 +26,23 @@ class CursorSkillsConvertResult {
   final List<String> errors;
 }
 
-/// 将 Antigravity 主源的 Skill（`~/.gemini/config/skills`）和 Rule（`~/.gemini/GEMINI.md`）
-/// 向下同步到 Cursor（`~/.cursor/skills` 与 `~/.cursor/rules/common/gemini-sync.mdc`）。
+/// Antigravity → Cursor Hook 转换结果。
+class CursorHooksConvertResult {
+  const CursorHooksConvertResult({
+    required this.copiedFiles,
+    required this.convertedHooks,
+    this.skippedEvents = const [],
+    this.deletedEntries = 0,
+  });
+
+  final int copiedFiles;
+  final int convertedHooks;
+  final List<String> skippedEvents;
+  final int deletedEntries;
+}
+
+/// 将 Antigravity 主源的 Skill（`~/.gemini/config/skills`）、Rule（`~/.gemini/GEMINI.md`）
+/// 与 Hook（`~/.gemini/config/hooks.json` + `hooks/`）向下同步到 Cursor。
 class AntigravityToCursorConverter {
   const AntigravityToCursorConverter({
     this.folderCopy = const SkillFolderCopy(),
@@ -100,9 +118,7 @@ class AntigravityToCursorConverter {
     final rules = await CursorRuleMarkdown.loadGlobalRules(sourcePath);
     final outFile = File(p.join(cursorRulesDir, 'common', 'gemini-sync.mdc'));
     if (rules.isEmpty) {
-      if (await outFile.exists()) {
-        await outFile.delete();
-      }
+      await ResilientFileOps.deleteEntityResilient(outFile);
       return 0;
     }
 
@@ -119,8 +135,191 @@ class AntigravityToCursorConverter {
         ..writeln()
         ..writeln(r.body);
     }
-    await outFile.parent.create(recursive: true);
-    await outFile.writeAsString('${buf.toString().trimRight()}\n');
+    await ResilientFileOps.writeStringIfChanged(
+      outFile,
+      '${buf.toString().trimRight()}\n',
+    );
     return rules.length;
+  }
+
+  static const _cursorEventMap = <String, String>{
+    'SessionStart': 'sessionStart',
+    'SessionEnd': 'sessionEnd',
+    'UserPromptSubmit': 'beforeSubmitPrompt',
+    'PreToolUse': 'preToolUse',
+    'PostToolUse': 'postToolUse',
+    'PreCompact': 'preCompact',
+    'SubagentStart': 'subagentStart',
+    'SubagentStop': 'subagentStop',
+    'Stop': 'stop',
+  };
+
+  /// 将 Antigravity `hooks.json` 与 `hooks/` 同步转换为 Cursor `version: 1` 格式。
+  Future<CursorHooksConvertResult> convertHooks({
+    required CursorHooksLayout source,
+    required CursorHooksLayout target,
+  }) async {
+    final SkillFolderCopyResult scripts;
+    final srcHooksDir = Directory(source.hooksDirectoryPath);
+    if (await srcHooksDir.exists()) {
+      scripts = await folderCopy.mirrorContents(
+        sourceDir: source.hooksDirectoryPath,
+        targetDir: target.hooksDirectoryPath,
+      );
+    } else {
+      scripts = SkillFolderCopyResult(
+        copiedFiles: 0,
+        copiedDirs: 0,
+        sourcePath: source.hooksDirectoryPath,
+        targetPath: target.hooksDirectoryPath,
+      );
+    }
+
+    final srcJson = File(source.hooksJsonPath);
+    final skipped = <String>{};
+    var converted = 0;
+    final grouped = <String, List<Map<String, Object?>>>{};
+
+    if (await srcJson.exists()) {
+      final decoded = jsonDecode(await srcJson.readAsString());
+      if (decoded is! Map) {
+        throw const FormatException('hooks.json root must be an object');
+      }
+      final hooksNode = decoded['hooks'];
+      if (hooksNode is Map) {
+        // 已是 Cursor { "hooks": { "event": [...] } } 结构时直接规范化拷贝。
+        for (final entry in hooksNode.entries) {
+          final eventName = '${entry.key}';
+          final items = entry.value;
+          if (items is! List) continue;
+          for (final item in items) {
+            if (item is! Map) continue;
+            final itemMap = Map<String, Object?>.from(
+              item.map((k, v) => MapEntry('$k', v)),
+            );
+            final cmd = itemMap['command']?.toString();
+            if (cmd != null && cmd.trim().isNotEmpty) {
+              itemMap['command'] = _relocateHookCommandForCursor(cmd.trim());
+            }
+            grouped.putIfAbsent(eventName, () => []).add(itemMap);
+            converted += 1;
+          }
+        }
+      } else {
+        for (final namedEntry in decoded.entries) {
+          final hookCfg = namedEntry.value;
+          if (hookCfg is! Map) continue;
+          if (hookCfg['enabled'] == false) continue;
+          for (final evEntry in hookCfg.entries) {
+            final evName = '${evEntry.key}';
+            if (evName == 'enabled') continue;
+            final cursorEvent = _cursorEventMap[evName];
+            if (cursorEvent == null) {
+              skipped.add(evName);
+              continue;
+            }
+            final items = evEntry.value;
+            if (items is! List) continue;
+            for (final item in items) {
+              if (item is! Map) continue;
+              final itemMap = Map<String, dynamic>.from(item);
+              final rawMatcher = itemMap['matcher']?.toString().trim() ?? '';
+              final mappedMatcher = _mapMatcherForCursor(rawMatcher);
+              final rawHandlers = itemMap['hooks'];
+              if (rawHandlers is List) {
+                for (final h in rawHandlers) {
+                  if (h is! Map) continue;
+                  final hm = Map<String, dynamic>.from(h);
+                  final out = _toCursorHookEntry(hm, mappedMatcher);
+                  if (out != null) {
+                    grouped.putIfAbsent(cursorEvent, () => []).add(out);
+                    converted += 1;
+                  }
+                }
+              } else {
+                final out = _toCursorHookEntry(itemMap, mappedMatcher);
+                if (out != null) {
+                  grouped.putIfAbsent(cursorEvent, () => []).add(out);
+                  converted += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    final payload = <String, Object?>{'version': 1, 'hooks': grouped};
+    final destJson = File(target.hooksJsonPath);
+    await ResilientFileOps.writeStringIfChanged(
+      destJson,
+      '${const JsonEncoder.withIndent('  ').convert(payload)}\n',
+    );
+
+    return CursorHooksConvertResult(
+      copiedFiles: scripts.copiedFiles + 1,
+      convertedHooks: converted,
+      skippedEvents: (skipped.toList()..sort()),
+      deletedEntries: scripts.deletedEntries,
+    );
+  }
+
+  static Map<String, Object?>? _toCursorHookEntry(
+    Map<String, dynamic> handler,
+    String matcher,
+  ) {
+    final command = handler['command']?.toString().trim();
+    final prompt = handler['prompt']?.toString().trim();
+    if ((command == null || command.isEmpty) &&
+        (prompt == null || prompt.isEmpty)) {
+      return null;
+    }
+    final out = <String, Object?>{};
+    if (command != null && command.isNotEmpty) {
+      out['command'] = _relocateHookCommandForCursor(command);
+    }
+    if (prompt != null && prompt.isNotEmpty) {
+      out['prompt'] = prompt;
+    }
+    final type = handler['type']?.toString().trim();
+    if (type != null && type.isNotEmpty && type != 'command') {
+      out['type'] = type;
+    }
+    if (matcher.isNotEmpty) {
+      out['matcher'] = matcher;
+    }
+    final timeout = handler['timeout'];
+    if (timeout is num) {
+      out['timeout'] = timeout.toInt();
+    }
+    final failClosed = handler['failClosed'];
+    if (failClosed is bool) {
+      out['failClosed'] = failClosed;
+    }
+    return out;
+  }
+
+  static String _mapMatcherForCursor(String raw) {
+    if (raw.isEmpty || raw == '*') return raw;
+    return raw
+        .split('|')
+        .map((tok) {
+          final t = tok.trim();
+          if (t == 'run_command') return 'Shell';
+          if (t == 'read_file' || t == 'view_file') return 'Read';
+          if (t == 'write_file' || t == 'edit_file') return 'Write';
+          return t;
+        })
+        .join('|');
+  }
+
+  static String _relocateHookCommandForCursor(String command) {
+    var out = command.replaceAll(r'\', '/');
+    out = out.replaceAll('~/.gemini/config/hooks/', './hooks/');
+    out = out.replaceAll('.gemini/config/hooks/', './hooks/');
+    out = out.replaceAll('~/.codex/hooks/', './hooks/');
+    out = out.replaceAll('.codex/hooks/', './hooks/');
+    out = out.replaceAll('.cursor/hooks/', './hooks/');
+    return out;
   }
 }

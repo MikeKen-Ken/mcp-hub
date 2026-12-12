@@ -88,6 +88,27 @@ void main() {
       expect((servers['kanbanMCP'] as Map)['url'], httpServer.url);
     });
 
+    test('deduplicates case-variant server IDs in Cursor JSON', () {
+      const existing = '''
+{
+  "mcpServers": {
+    "unitymcp": { "url": "http://127.0.0.1:8080/mcp", "type": "http" },
+    "other": { "command": "echo" }
+  }
+}
+''';
+      final unity = httpServer.copyWith(id: 'unityMCP');
+      final text = McpClientConfig.upsertCursorJson(
+        existing,
+        servers: [unity],
+        managedIds: {'unityMCP'},
+      );
+      final servers = (jsonDecode(text) as Map)['mcpServers'] as Map;
+      expect(servers.containsKey('unitymcp'), isFalse);
+      expect(servers['unityMCP'], isNotNull);
+      expect(servers['other'], isNotNull);
+    });
+
     test('omits disabled managed servers from Cursor', () {
       final disabled = httpServer.copyWith(enabled: false);
       const existing = '''
@@ -110,9 +131,14 @@ void main() {
   });
 
   group('upsertCodexToml', () {
-    test('writes blocks and rmcp_client', () {
+    test('writes blocks without deprecated rmcp_client and strips legacy flag', () {
+      const existing = '''
+[features]
+rmcp_client = true
+hooks = true
+''';
       final text = McpClientConfig.upsertCodexToml(
-        null,
+        existing,
         servers: [httpServer, stdioServer],
         managedIds: {'kanbanMCP', 'filesystem'},
       );
@@ -124,7 +150,8 @@ void main() {
       expect(text, contains(r'cwd = "C:\\work\\project"'));
       expect(text, contains('[mcp_servers.filesystem.env]'));
       expect(text, contains('FOO = "bar"'));
-      expect(text, contains('rmcp_client = true'));
+      expect(text, isNot(contains('rmcp_client')));
+      expect(text, contains('hooks = true'));
       expect(
         McpClientConfig.isCodexServerConfigured(text, server: stdioServer),
         isTrue,
@@ -133,7 +160,22 @@ void main() {
         McpClientConfig.isCodexServerConfigured(text, server: httpServer),
         isTrue,
       );
-      expect(McpClientConfig.hasCodexRmcpClient(text), isTrue);
+    });
+
+    test('quotes server IDs containing dots in Codex TOML', () {
+      final dotted = httpServer.copyWith(id: 'my.mcp.server');
+      final text = McpClientConfig.upsertCodexToml(
+        null,
+        servers: [dotted],
+        managedIds: {'my.mcp.server'},
+      );
+      expect(text, contains('[mcp_servers."my.mcp.server"]'));
+      expect(
+        McpClientConfig.isCodexServerConfigured(text, server: dotted),
+        isTrue,
+      );
+      final parsed = McpClientConfigReader.parseCodexServers(text);
+      expect(parsed.single.id, 'my.mcp.server');
     });
 
     test('removes tombstoned tables', () {
@@ -350,7 +392,8 @@ FOO = "bar"
       );
     });
 
-    test('detects missing rmcp_client', () {
+    test('does not require removed rmcp_client flag in diagnoseAll', () async {
+      // Legacy helper remains for compatibility checks.
       expect(McpClientConfig.hasCodexRmcpClient('[mcp_servers.x]\ncommand = "a"\n'), isFalse);
       expect(
         McpClientConfig.hasCodexRmcpClient('[features]\nrmcp_client = true\n'),
@@ -360,15 +403,18 @@ FOO = "bar"
   });
 
   group('upsertOpenCodeJson', () {
-    test('writes local and remote entries under flat mcp', () {
+    test('writes local and remote entries under mcp.servers (v2 schema)', () {
       const existing = '''
 {
+  // OpenCode JSONC comment
   "mcp": {
-    "legacy": {
-      "type": "local",
-      "command": ["echo", "keep"]
-    }
-  }
+    "servers": {
+      "legacy": {
+        "type": "local",
+        "command": ["echo", "keep"],
+      },
+    },
+  },
 }
 ''';
       final text = McpClientConfig.upsertOpenCodeJson(
@@ -378,28 +424,30 @@ FOO = "bar"
       );
       final json = jsonDecode(text) as Map<String, dynamic>;
       final mcp = json['mcp'] as Map<String, dynamic>;
-      expect(mcp.containsKey('servers'), isFalse);
-      expect(mcp['legacy'], isNotNull);
-      expect((mcp['kanbanMCP'] as Map)['url'], httpServer.url);
-      expect((mcp['kanbanMCP'] as Map)['type'], 'remote');
-      expect((mcp['kanbanMCP'] as Map)['enabled'], isTrue);
-      final fs = mcp['filesystem'] as Map;
+      final servers = mcp['servers'] as Map<String, dynamic>;
+      expect(mcp.containsKey('kanbanMCP'), isFalse);
+      expect(servers['legacy'], isNotNull);
+      final kanban = servers['kanbanMCP'] as Map;
+      expect(kanban['url'], httpServer.url);
+      expect(kanban['type'], 'remote');
+      expect(kanban.containsKey('enabled'), isFalse);
+      expect(kanban.containsKey('disabled'), isFalse);
+      final fs = servers['filesystem'] as Map;
       expect(fs['type'], 'local');
       expect(fs['command'], ['npx', '-y', '@modelcontextprotocol/server-filesystem', '.']);
       expect(fs['cwd'], r'C:\work\project');
-      expect(fs['enabled'], isTrue);
+      expect(fs.containsKey('enabled'), isFalse);
       expect((fs['environment'] as Map)['FOO'], 'bar');
     });
 
-    test('migrates legacy mcp.servers into flat mcp', () {
+    test('migrates deprecated flat mcp.<id> into mcp.servers.<id> and normalizes enabled', () {
       const existing = '''
 {
   "mcp": {
-    "servers": {
-      "legacy": {
-        "type": "local",
-        "command": ["echo", "keep"]
-      }
+    "legacy": {
+      "type": "local",
+      "command": ["echo", "keep"],
+      "enabled": false
     }
   }
 }
@@ -411,9 +459,12 @@ FOO = "bar"
       );
       final json = jsonDecode(text) as Map<String, dynamic>;
       final mcp = json['mcp'] as Map<String, dynamic>;
-      expect(mcp.containsKey('servers'), isFalse);
-      expect(mcp['legacy'], isNotNull);
-      expect((mcp['kanbanMCP'] as Map)['type'], 'remote');
+      expect(mcp.containsKey('legacy'), isFalse);
+      final servers = mcp['servers'] as Map<String, dynamic>;
+      final legacy = servers['legacy'] as Map<String, dynamic>;
+      expect(legacy.containsKey('enabled'), isFalse);
+      expect(legacy['disabled'], isTrue);
+      expect((servers['kanbanMCP'] as Map)['type'], 'remote');
     });
 
     test('converts whole-value env placeholders to OpenCode {env:NAME}', () {
@@ -432,8 +483,8 @@ FOO = "bar"
         managedIds: {'tavily'},
       );
       final json = jsonDecode(text) as Map<String, dynamic>;
-      final env =
-          ((json['mcp'] as Map)['tavily'] as Map)['environment'] as Map;
+      final servers = (json['mcp'] as Map)['servers'] as Map;
+      final env = (servers['tavily'] as Map)['environment'] as Map;
       expect(env['TAVILY_API_KEY'], '{env:TAVILY_API_KEY}');
     });
 
@@ -457,8 +508,8 @@ FOO = "bar"
         environment: const {'USERPROFILE': r'C:\Users\Demo'},
       );
       final json = jsonDecode(text) as Map<String, dynamic>;
-      final env =
-          ((json['mcp'] as Map)['aseprite'] as Map)['environment'] as Map;
+      final servers = (json['mcp'] as Map)['servers'] as Map;
+      final env = (servers['aseprite'] as Map)['environment'] as Map;
       expect(
         env['ASEPRITE_PATH'],
         r'C:\Users\Demo/Downloads/aseprite/aseprite.exe',
@@ -467,13 +518,15 @@ FOO = "bar"
       expect(text, contains(r'C:\\Users\\Demo/Downloads/aseprite/aseprite.exe'));
     });
 
-    test('diagnoseOpenCodeServer detects missing and mismatched fields', () {
+    test('diagnoseOpenCodeServer detects missing, mismatched, and deprecated flat location', () {
       const text = '''
 {
   "mcp": {
-    "kanbanMCP": {
-      "type": "remote",
-      "url": "http://wrong"
+    "servers": {
+      "kanbanMCP": {
+        "type": "remote",
+        "url": "http://wrong"
+      }
     }
   }
 }
@@ -490,9 +543,27 @@ FOO = "bar"
       );
       expect(d.missing, isFalse);
       expect(d.diffs.single.field, 'url');
+
+      const deprecatedFlat = '''
+{
+  "mcp": {
+    "kanbanMCP": {
+      "type": "remote",
+      "url": "http://127.0.0.1:18765/mcp",
+      "enabled": true
+    }
+  }
+}
+''';
+      final depDiag = McpClientConfig.diagnoseOpenCodeServer(
+        deprecatedFlat,
+        server: httpServer,
+      );
+      expect(depDiag.isAligned, isFalse);
+      expect(depDiag.diffs.single.field, 'location');
     });
 
-    test('writes OpenCode enabled=false when Hub disabled', () {
+    test('writes OpenCode disabled=true when Hub disabled', () {
       final disabled = httpServer.copyWith(enabled: false);
       final text = McpClientConfig.upsertOpenCodeJson(
         null,
@@ -500,7 +571,10 @@ FOO = "bar"
         managedIds: {'kanbanMCP'},
       );
       final json = jsonDecode(text) as Map<String, dynamic>;
-      expect(((json['mcp'] as Map)['kanbanMCP'] as Map)['enabled'], isFalse);
+      final servers = (json['mcp'] as Map)['servers'] as Map;
+      final entry = servers['kanbanMCP'] as Map;
+      expect(entry['disabled'], isTrue);
+      expect(entry.containsKey('enabled'), isFalse);
       expect(
         McpClientConfig.diagnoseOpenCodeServer(text, server: disabled).isAligned,
         isTrue,
@@ -532,9 +606,10 @@ FOO = "bar"
       expect(servers.last.env['FOO'], 'bar');
     });
 
-    test('parseCodexServers reads tables', () {
+    test('parseCodexServers reads tables and preserves enabled state', () {
       final text = '''
 [mcp_servers.kanbanMCP]
+enabled = false
 url = "http://127.0.0.1:18765/mcp"
 
 [mcp_servers.filesystem]
@@ -547,28 +622,39 @@ FOO = "bar"
 ''';
       final servers = McpClientConfigReader.parseCodexServers(text);
       expect(servers.map((s) => s.id), containsAll(['kanbanMCP', 'filesystem']));
+      final kanban = servers.firstWhere((s) => s.id == 'kanbanMCP');
+      expect(kanban.enabled, isFalse);
+      final fs = servers.firstWhere((s) => s.id == 'filesystem');
+      expect(fs.enabled, isTrue);
     });
 
-    test('parseOpenCodeServers reads local and remote', () {
+    test('parseOpenCodeServers reads v2 mcp.servers and legacy flat mcp with JSONC', () {
       const text = '''
 {
+  // comment
   "mcp": {
-    "kanbanMCP": {
-      "type": "remote",
-      "url": "http://127.0.0.1:18765/mcp",
-      "enabled": true
+    "servers": {
+      "kanbanMCP": {
+        "type": "remote",
+        "url": "http://127.0.0.1:18765/mcp"
+      },
+      "filesystem": {
+        "type": "local",
+        "command": ["npx", "-y", "fs"],
+        "environment": { "FOO": "{env:FOO}" },
+        "disabled": true
+      }
     },
-    "filesystem": {
-      "type": "local",
-      "command": ["npx", "-y", "fs"],
-      "environment": { "FOO": "{env:FOO}" },
+    "legacyFlat": {
+      "type": "remote",
+      "url": "http://127.0.0.1:9999/mcp",
       "enabled": false
     }
   }
 }
 ''';
       final servers = McpClientConfigReader.parseOpenCodeServers(text);
-      expect(servers.length, 2);
+      expect(servers.length, 3);
       final remote = servers.firstWhere((s) => s.id == 'kanbanMCP');
       expect(remote.enabled, isTrue);
       final local = servers.firstWhere((s) => s.id == 'filesystem');
@@ -576,6 +662,8 @@ FOO = "bar"
       expect(local.args, ['-y', 'fs']);
       expect(local.env['FOO'], r'${env:FOO}');
       expect(local.enabled, isFalse);
+      final legacy = servers.firstWhere((s) => s.id == 'legacyFlat');
+      expect(legacy.enabled, isFalse);
     });
   });
 

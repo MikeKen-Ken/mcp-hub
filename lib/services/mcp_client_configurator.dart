@@ -278,7 +278,9 @@ abstract final class McpClientConfigurator {
 
     if (_usesJsonRootValidation(mcpConfig.format) && text.trim().isNotEmpty) {
       try {
-        final decoded = jsonDecode(text);
+        final decoded = mcpConfig.format == AgentMcpConfigFormat.openCodeJson
+            ? McpClientConfig.decodeJsonc(text)
+            : jsonDecode(text);
         if (decoded is! Map) {
           return McpClientAlignReport(
             platform: platform,
@@ -308,9 +310,7 @@ abstract final class McpClientConfigurator {
       }
     }
 
-    final rmcpMissing =
-        platform == AgentPlatformId.codex &&
-        !McpClientConfig.hasCodexRmcpClient(text);
+    final rmcpMissing = false;
 
     final hubIds = servers.map((s) => s.id).toSet();
     final extraServerIds = await _extraServerIds(platform, hubIds: hubIds);

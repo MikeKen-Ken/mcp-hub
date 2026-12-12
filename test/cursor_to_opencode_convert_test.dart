@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mcp_hub/features/skill_sync/convert/cursor_rule_markdown.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_opencode_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/opencode_skill_md.dart';
 import 'package:mcp_hub/features/skill_sync/convert/skill_md_document.dart';
@@ -97,11 +98,13 @@ disable-model-invocation: true
     );
     expect(
       await Directory(p.join(target.path, 'skills', 'stale')).exists(),
-      isFalse,
+      isTrue,
     );
     final agentsText = await File(
       p.join(target.path, 'AGENTS.md'),
     ).readAsString();
+    expect(agentsText, contains(CursorRuleMarkdown.rulesBegin));
+    expect(agentsText, contains(CursorRuleMarkdown.rulesEnd));
     expect(agentsText, contains('Use it.'));
     expect(agentsText, contains('Keep clean.'));
     expect(agentsText, isNot(contains('Skip rule.')));
@@ -144,7 +147,8 @@ disable-model-invocation: true
     );
 
     expect(count, 0);
-    expect(await agents.readAsString(), isEmpty);
+    expect(await agents.readAsString(), contains(CursorRuleMarkdown.rulesBegin));
+    expect(await agents.readAsString(), contains('# leftover'));
   });
 
   test('OpenCodeSkillMd 映射 disable-model-invocation 且保留既有 metadata', () {

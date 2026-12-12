@@ -7,6 +7,7 @@ import 'package:webdav_client/webdav_client.dart' hide File;
 
 import '../../common/app_locale.dart';
 import '../../common/package_time.dart';
+import '../../common/resilient_file_ops.dart';
 import '../../common/sync_progress.dart';
 import '../../common/writable_temp.dart';
 import '../../services/mcp_paths.dart';
@@ -761,7 +762,11 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           final dir = Directory(extra.path);
           if (await dir.exists()) {
             final delImpl =
-                deleteDirectoryFn ?? ((Directory d) => d.delete(recursive: true));
+                deleteDirectoryFn ??
+                ((Directory d) => ResilientFileOps.deleteEntityResilient(
+                  d,
+                  delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+                ));
             await delImpl(dir);
           }
           deletedPlugins += 1;
@@ -1170,7 +1175,10 @@ class AntigravityPluginSyncService extends ChangeNotifier {
 
   Future<void> _safeDeleteDir(Directory dir) async {
     try {
-      if (await dir.exists()) await dir.delete(recursive: true);
+      await ResilientFileOps.deleteEntityResilient(
+        dir,
+        delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+      );
     } catch (_) {}
   }
 }

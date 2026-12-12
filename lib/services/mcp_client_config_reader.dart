@@ -35,10 +35,14 @@ abstract final class McpClientConfigReader {
     if (text == null || text.trim().isEmpty) return const [];
     final ids = <String>{};
     for (final match in RegExp(
-      r'^\[mcp_servers\.([^.\]]+)\]\s*$',
+      r'^\[mcp_servers\.(?:"((?:\\.|[^"\\])+)"|([^.\]]+))\]\s*$',
       multiLine: true,
     ).allMatches(text)) {
-      final id = match.group(1)!;
+      final quoted = match.group(1);
+      final bare = match.group(2);
+      final id = quoted != null
+          ? quoted.replaceAll(r'\"', '"').replaceAll(r'\\', r'\')
+          : bare!.trim();
       if (id.isNotEmpty && id != HubMcpConstants.serverKey) ids.add(id);
     }
     final result = <McpServerEntry>[];
@@ -51,9 +55,10 @@ abstract final class McpClientConfigReader {
     return result;
   }
 
-  static List<McpServerEntry> parseOpenCodeServers(String? text) {    if (text == null || text.trim().isEmpty) return const [];
+  static List<McpServerEntry> parseOpenCodeServers(String? text) {
+    if (text == null || text.trim().isEmpty) return const [];
     try {
-      final decoded = jsonDecode(text);
+      final decoded = McpClientConfig.decodeJsonc(text);
       if (decoded is! Map) return const [];
       final mcp = decoded['mcp'];
       if (mcp is! Map) return const [];
@@ -161,8 +166,14 @@ abstract final class McpClientConfigReader {
   static McpServerEntry? _fromCodexTable(String id, CodexServerTable table) {
     final url = _nonEmpty(table.url);
     final command = _nonEmpty(table.command);
+    final enabled = table.enabled ?? true;
     if (url != null && command == null) {
-      return _entry(id: id, transport: McpTransport.http, url: url);
+      return _entry(
+        id: id,
+        transport: McpTransport.http,
+        url: url,
+        enabled: enabled,
+      );
     }
     if (command == null) return null;
     return _entry(
@@ -172,12 +183,15 @@ abstract final class McpClientConfigReader {
       args: table.args ?? const [],
       env: table.env ?? const {},
       cwd: _nonEmpty(table.cwd),
+      enabled: enabled,
     );
   }
 
   static McpServerEntry? _fromOpenCodeMap(String id, Map<String, dynamic> map) {
     final type = map['type']?.toString();
-    final enabled = map['enabled'] as bool? ?? true;
+    final enabled = map['disabled'] is bool
+        ? !(map['disabled'] as bool)
+        : (map['enabled'] as bool? ?? true);
     if (type == 'remote') {
       final url = _nonEmpty(map['url']);
       if (url == null) return null;

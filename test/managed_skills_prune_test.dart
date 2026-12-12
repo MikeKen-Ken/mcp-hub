@@ -3,8 +3,10 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_antigravity_converter.dart';
+import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_skill_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_deepseek_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_doubao_converter.dart';
+import 'package:mcp_hub/features/skill_sync/convert/cursor_to_opencode_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_workbuddy_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/managed_skills_manifest.dart';
 import 'package:path/path.dart' as p;
@@ -205,6 +207,29 @@ void main() {
         name: 'doubao',
         run: (s, t) async =>
             (await converter.convertSkills(sourceDir: s, targetDir: t))
+                .removedPackages,
+      );
+    });
+
+    test('CursorToOpenCodeConverter', () async {
+      const converter = CursorToOpenCodeConverter();
+      await verifyConverterPrune(
+        name: 'opencode',
+        run: (s, t) async =>
+            (await converter.convertSkills(sourceDir: s, targetDir: t))
+                .removedPackages,
+      );
+    });
+
+    test('CursorToCodexSkillConverter', () async {
+      const converter = CursorToCodexSkillConverter();
+      await verifyConverterPrune(
+        name: 'codex',
+        run: (s, t) async =>
+            (await converter.convertAll(
+                  cursorSkillsDir: s,
+                  codexSkillsDir: t,
+                ))
                 .removedPackages,
       );
     });

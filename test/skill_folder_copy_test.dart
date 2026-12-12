@@ -55,7 +55,7 @@ void main() {
       expect(AgentResourceKind.command.canConvertToCodex, isFalse);
       expect(AgentResourceKind.skill.canConvertToCursor, isTrue);
       expect(AgentResourceKind.rule.canConvertToCursor, isTrue);
-      expect(AgentResourceKind.hook.canConvertToCursor, isFalse);
+      expect(AgentResourceKind.hook.canConvertToCursor, isTrue);
       expect(
         AgentResourceKind.hook.canConvertTo(SkillTarget.openCode),
         isFalse,
