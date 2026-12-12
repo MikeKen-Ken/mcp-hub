@@ -141,7 +141,7 @@ class AntigravityPluginSelectionStore {
   bool isSelected(AntigravityPluginInfo plugin) {
     final override = _overrides[plugin.dirName];
     if (override != null) return override;
-    return !plugin.isExternalOrMarketplace;
+    return true;
   }
 
   Future<void> load() async {

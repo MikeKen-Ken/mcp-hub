@@ -89,7 +89,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  test('区分自研插件与市场/外部插件，默认仅勾选自研插件', () async {
+  test('区分自研插件与市场/外部插件，默认全选所有本地插件并支持手动取消勾选', () async {
     final temp = await Directory.systemTemp.createTemp('ag_plugin_detect_');
     addTearDown(() async => temp.delete(recursive: true));
 
@@ -129,16 +129,19 @@ void main() {
     expect(store.isSelected(byDir['bat-runner']!), isTrue);
 
     expect(byDir['agy-powertools']!.isExternalOrMarketplace, isTrue);
-    expect(store.isSelected(byDir['agy-powertools']!), isFalse);
+    expect(store.isSelected(byDir['agy-powertools']!), isTrue);
 
     expect(byDir['gdocs']!.isExternalOrMarketplace, isTrue);
-    expect(store.isSelected(byDir['gdocs']!), isFalse);
+    expect(store.isSelected(byDir['gdocs']!), isTrue);
 
     expect(byDir['-18707324']!.isExternalOrMarketplace, isTrue);
-    expect(store.isSelected(byDir['-18707324']!), isFalse);
+    expect(store.isSelected(byDir['-18707324']!), isTrue);
+
+    await store.setSelected('gdocs', false);
+    expect(store.isSelected(byDir['gdocs']!), isFalse);
   });
 
-  test('打包过滤 node_modules/.data/.git，应用不破坏市场插件与 .data 且自动装依赖', () async {
+  test('打包过滤 node_modules/.data/.git，应用全量镜像删除多余插件并保留已保留插件 .data', () async {
     final temp = await Directory.systemTemp.createTemp('ag_plugin_sync_');
     addTearDown(() async => temp.delete(recursive: true));
 
@@ -172,17 +175,20 @@ void main() {
       zipCodec: const ZipDirectoryCodec(),
     );
     await serviceA.initialize();
+    await serviceA.setPluginSelected('gdocs', false);
 
     final pushRes = await serviceA.pushToWebDav();
     expect(pushRes.ok, isTrue, reason: pushRes.message);
     final remoteZip = WebDavZipPaths.antigravityPluginsZip(configured);
     expect(transfer.remoteFiles.containsKey(remoteZip), isTrue);
 
-    // Machine B: already has gdocs + existing bat-runner/.data/state.json
+    // Machine B: already has gdocs + obsolete-local + existing bat-runner/.data/state.json
     final machineBPlugins = Directory(p.join(temp.path, 'b_plugins'))..createSync();
     final machineBCache = Directory(p.join(temp.path, 'b_cache'))..createSync();
     final bGdocs = Directory(p.join(machineBPlugins.path, 'gdocs'))..createSync();
     File(p.join(bGdocs.path, 'plugin.json')).writeAsStringSync('{"name":"gdocs","keep":true}');
+    final bObsolete = Directory(p.join(machineBPlugins.path, 'obsolete-local'))..createSync();
+    File(p.join(bObsolete.path, 'plugin.json')).writeAsStringSync('{"name":"obsolete-local"}');
     final bBatData = Directory(p.join(machineBPlugins.path, 'bat-runner', '.data'))
       ..createSync(recursive: true);
     File(p.join(bBatData.path, 'state.json')).writeAsStringSync('{"machine":"B"}');
@@ -222,7 +228,7 @@ void main() {
     final applyRes = await serviceB.applyFromCache();
     expect(applyRes.ok, isTrue, reason: applyRes.message);
 
-    // Deployed bat-runner files, preserved gdocs & machine B's .data, triggered npm install
+    // Deployed bat-runner files, preserved machine B's .data, removed extra plugins missing from cache, triggered npm install
     expect(
       File(p.join(machineBPlugins.path, 'bat-runner', 'dist', 'app.html')).readAsStringSync(),
       '<html>ok</html>',
@@ -231,10 +237,9 @@ void main() {
       File(p.join(machineBPlugins.path, 'bat-runner', '.data', 'state.json')).readAsStringSync(),
       '{"machine":"B"}',
     );
-    expect(
-      File(p.join(machineBPlugins.path, 'gdocs', 'plugin.json')).readAsStringSync(),
-      '{"name":"gdocs","keep":true}',
-    );
+    expect(Directory(p.join(machineBPlugins.path, 'gdocs')).existsSync(), isFalse);
+    expect(Directory(p.join(machineBPlugins.path, 'obsolete-local')).existsSync(), isFalse);
+    expect(applyRes.message, contains('清理多余插件 2 个'));
     expect(npmCalls.length, 1);
     expect(npmCalls.first.$2, containsAll(['install', '--omit=dev']));
   });
@@ -749,5 +754,157 @@ void main() {
     expect(launchedPath, 'Antigravity.exe');
     expect(File(p.join(pluginsDir.path, 'cold-mcp', 'plugin.json')).existsSync(), isTrue);
     expect(okRes.message, contains('已自动重启 Antigravity'));
+  });
+
+  test('缓存与已保留插件无变动但本地存在多余插件时仍会执行清理，空缓存保护不误删', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_plugin_prune_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+    final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+
+    // Case 1: Empty cache guard must keep local plugins intact.
+    final liveKeep = Directory(p.join(pluginsDir.path, 'keep-me'))..createSync();
+    File(p.join(liveKeep.path, 'plugin.json')).writeAsStringSync('{"name":"keep-me"}');
+
+    final emptyService = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+    );
+    await emptyService.initialize();
+    final emptyRes = await emptyService.applyFromCache();
+    expect(emptyRes.ok, isTrue);
+    expect(Directory(p.join(pluginsDir.path, 'keep-me')).existsSync(), isTrue);
+
+    // Case 2: Identical cached plugin + extra local plugin -> deletes extra plugin without skipping.
+    final cachedKeep = Directory(p.join(cacheDir.path, 'keep-me'))..createSync();
+    File(p.join(cachedKeep.path, 'plugin.json')).writeAsStringSync('{"name":"keep-me"}');
+    final liveExtra = Directory(p.join(pluginsDir.path, 'extra-plugin'))..createSync();
+    File(p.join(liveExtra.path, 'plugin.json')).writeAsStringSync('{"name":"extra-plugin"}');
+
+    final res = await emptyService.applyFromCache();
+    expect(res.ok, isTrue, reason: res.message);
+    expect(Directory(p.join(pluginsDir.path, 'keep-me')).existsSync(), isTrue);
+    expect(Directory(p.join(pluginsDir.path, 'extra-plugin')).existsSync(), isFalse);
+    expect(res.message, contains('清理多余插件 1 个'));
+  });
+
+  test('运行中清理冷插件：保守模式暂缓并在退出后清理，直接模式暴露文件锁诊断', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_plugin_prune_cold_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+    final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+
+    final cachedKeep = Directory(p.join(cacheDir.path, 'keep-me'))..createSync();
+    File(p.join(cachedKeep.path, 'plugin.json')).writeAsStringSync('{"name":"keep-me"}');
+
+    final extraCold = Directory(p.join(pluginsDir.path, 'extra-cold'))..createSync();
+    File(p.join(extraCold.path, 'plugin.json')).writeAsStringSync('{"name":"extra-cold"}');
+    File(p.join(extraCold.path, 'mcp_config.json')).writeAsStringSync('{"mcpServers":{}}');
+
+    // Part 1: deferColdWhenRunning: true defers deletion until Antigravity exits.
+    var running = true;
+    final deferredService = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+      processDetector: AntigravityProcessDetector(
+        detectFn: () async => AntigravityRuntimeStatus(isRunning: running),
+      ),
+      enableAutoApplyOnExit: false,
+    );
+    await deferredService.initialize();
+
+    final whileRunning = await deferredService.applyFromCache(deferColdWhenRunning: true);
+    expect(whileRunning.ok, isTrue, reason: whileRunning.message);
+    expect(Directory(extraCold.path).existsSync(), isTrue);
+    expect(deferredService.hasPendingColdApply, isTrue);
+    expect(deferredService.pendingColdItems.map((e) => e.id), contains('delete:extra-cold'));
+
+    running = false;
+    final afterExit = await deferredService.applyFromCache(deferColdWhenRunning: true);
+    expect(afterExit.ok, isTrue, reason: afterExit.message);
+    expect(Directory(extraCold.path).existsSync(), isFalse);
+    expect(deferredService.hasPendingColdApply, isFalse);
+
+    // Part 2: deferColdWhenRunning: false surfaces lock error into pending & failureReasons.
+    Directory(extraCold.path).createSync(recursive: true);
+    File(p.join(extraCold.path, 'plugin.json')).writeAsStringSync('{"name":"extra-cold"}');
+    File(p.join(extraCold.path, 'mcp_config.json')).writeAsStringSync('{"mcpServers":{}}');
+
+    final lockService = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+      processDetector: AntigravityProcessDetector(
+        detectFn: () async => const AntigravityRuntimeStatus(isRunning: true),
+      ),
+      enableAutoApplyOnExit: false,
+      deleteDirectoryFn: (_) async {
+        throw const FileSystemException(
+          'The process cannot access the file',
+          'extra-cold',
+          OSError('Sharing violation', 32),
+        );
+      },
+    );
+    await lockService.initialize();
+
+    final lockRes = await lockService.applyFromCache(deferColdWhenRunning: false);
+    expect(lockRes.ok, isFalse);
+    expect(lockService.lastFailureReasons, isNotEmpty);
+    expect(lockService.lastFailureReasons.first, contains('Win32 error 32'));
+    expect(lockService.pendingColdItems.map((e) => e.id), contains('delete:extra-cold'));
+  });
+
+  test('缓存 .antigravity-config 缺失 sidecars/plugin_data 子目录时也会清理本地非排除陈旧文件并保护凭据与二进制', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_cfg_prune_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final root = p.join(temp.path, 'home');
+    final layout = AntigravityConfigLayout(
+      homeDir: root,
+      configJsonPath: p.join(root, 'config', 'config.json'),
+      sidecarsDir: p.join(root, 'config', 'sidecars'),
+      pluginDataDir: p.join(root, 'antigravity', 'plugin_data'),
+    );
+
+    final pluginsDir = Directory(p.join(temp.path, 'plugins'))..createSync();
+    final cacheDir = Directory(p.join(temp.path, 'cache'))..createSync();
+    final cachedCfgDir = Directory(p.join(cacheDir.path, AntigravityConfigSync.bundleDirName))
+      ..createSync(recursive: true);
+    File(p.join(cachedCfgDir.path, 'config.json')).writeAsStringSync('{"plugins":{}}');
+
+    File(layout.configJsonPath)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync('{"plugins":{}}');
+    Directory(layout.sidecarsDir).createSync(recursive: true);
+    final staleSidecar = File(p.join(layout.sidecarsDir, 'stale.json'))
+      ..writeAsStringSync('{}');
+    Directory(p.join(layout.pluginDataDir, 'agy-powertools')).createSync(recursive: true);
+    final staleData = File(p.join(layout.pluginDataDir, 'agy-powertools', 'settings.json'))
+      ..writeAsStringSync('{}');
+    final keepAccounts = File(p.join(layout.pluginDataDir, 'agy-powertools', 'accounts.json'))
+      ..writeAsStringSync('{"secret":1}');
+    final keepExe = File(p.join(layout.pluginDataDir, 'gdocs', 'bin', 'gdocs.exe'))
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync('exe');
+
+    final service = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => pluginsDir.path,
+      cacheDirProvider: () => cacheDir.path,
+      configLayoutProvider: () => layout,
+    );
+    await service.initialize();
+
+    final res = await service.applyFromCache();
+    expect(res.ok, isTrue, reason: res.message);
+    expect(staleSidecar.existsSync(), isFalse);
+    expect(staleData.existsSync(), isFalse);
+    expect(keepAccounts.existsSync(), isTrue);
+    expect(keepExe.existsSync(), isTrue);
   });
 }

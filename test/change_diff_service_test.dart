@@ -237,7 +237,7 @@ void main() {
     final backupService = createBackupService();
     final diffService = createDiffService(backupService);
 
-    // Local-only Antigravity plugin (not in cache) should NOT appear as deleted.
+    // Local-only Antigravity plugin (not in cache) MUST appear as deleted under full-mirror apply.
     final localOnlyPlugin = File(
       p.join(liveAgyPluginsDir.path, 'local-only', 'plugin.json'),
     );
@@ -288,8 +288,13 @@ void main() {
     final summary = await diffService.computePendingApplyDiff();
     expect(summary.hasBaseline, isTrue);
     expect(
-      summary.items.any((e) => e.displayPath.contains('local-only')),
-      isFalse,
+      summary.items.any(
+        (e) =>
+            e.section == DiffSection.antigravityPlugins &&
+            e.displayPath == 'local-only/plugin.json' &&
+            e.status == FileChangeStatus.deleted,
+      ),
+      isTrue,
     );
     expect(
       summary.items.any(
@@ -350,6 +355,45 @@ void main() {
             e.section == DiffSection.antigravityPlugins &&
             e.displayPath.endsWith('config.json'),
       ),
+      isFalse,
+    );
+  });
+
+  test('computePendingApplyDiff previews plugin_data deletions when cached .antigravity-config lacks plugin_data/', () async {
+    final backupService = createBackupService();
+    final diffService = createDiffService(backupService);
+
+    final cachedConfigDir = Directory(
+      p.join(cacheAgyPluginsDir.path, AntigravityConfigSync.bundleDirName),
+    );
+    await cachedConfigDir.create(recursive: true);
+    await File(
+      p.join(cachedConfigDir.path, AntigravityConfigSync.configJsonRelative),
+    ).writeAsString('{"userSettings":{"theme":"dark"}}');
+
+    final staleData = File(
+      p.join(liveAgyHomeDir.path, 'antigravity', 'plugin_data', 'agy-powertools', 'settings.json'),
+    );
+    await staleData.parent.create(recursive: true);
+    await staleData.writeAsString('{"stale":true}');
+    final excludedCreds = File(
+      p.join(liveAgyHomeDir.path, 'antigravity', 'plugin_data', 'agy-powertools', 'accounts.json'),
+    );
+    await excludedCreds.writeAsString('{"secret":1}');
+
+    final summary = await diffService.computePendingApplyDiff();
+    expect(summary.hasBaseline, isTrue);
+    expect(
+      summary.items.any(
+        (e) =>
+            e.section == DiffSection.antigravityPlugins &&
+            e.displayPath == '.antigravity-config/plugin_data/agy-powertools/settings.json' &&
+            e.status == FileChangeStatus.deleted,
+      ),
+      isTrue,
+    );
+    expect(
+      summary.items.any((e) => e.displayPath.endsWith('accounts.json')),
       isFalse,
     );
   });

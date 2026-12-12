@@ -379,27 +379,51 @@ class ChangeDiffService extends ChangeNotifier {
         }
       }
 
-      // Antigravity plugins & `.antigravity-config`: applyFromCache is
-      // non-destructive for plugins not in cache, so only compare cached plugins.
+      // Antigravity plugins & `.antigravity-config`: full-mirror semantics
+      // whenever plugin or config cache is non-empty (matches applyFromCache).
       final agyLiveRoot = _antigravityPluginsPathProvider();
       final agyLayout = _antigravityConfigLayoutProvider();
-      for (final plugin in cachedAgyPlugins) {
-        final keyPrefix =
-            '${ConfigBackupPaths.antigravityPluginsZipDir}/${plugin.dirName}';
-        await _collectAntigravityPluginFiles(
-          pluginDirPath: plugin.path,
-          keyPrefix: keyPrefix,
-          displayPrefix: '${plugin.dirName}/',
-          targetMap: after,
-          attachLocalPath: false,
-        );
-        if (agyLiveRoot != null) {
-          final livePluginDir = p.join(agyLiveRoot, plugin.dirName);
-          if (await Directory(livePluginDir).exists()) {
+      if (cachedAgyPlugins.isNotEmpty || hasCachedAgyConfig) {
+        final cachedDirNames = {
+          for (final plugin in cachedAgyPlugins) plugin.dirName,
+        };
+        for (final plugin in cachedAgyPlugins) {
+          final keyPrefix =
+              '${ConfigBackupPaths.antigravityPluginsZipDir}/${plugin.dirName}';
+          await _collectAntigravityPluginFiles(
+            pluginDirPath: plugin.path,
+            keyPrefix: keyPrefix,
+            displayPrefix: '${plugin.dirName}/',
+            targetMap: after,
+            attachLocalPath: false,
+          );
+          if (agyLiveRoot != null) {
+            final livePluginDir = p.join(agyLiveRoot, plugin.dirName);
+            if (await Directory(livePluginDir).exists()) {
+              await _collectAntigravityPluginFiles(
+                pluginDirPath: livePluginDir,
+                keyPrefix: keyPrefix,
+                displayPrefix: '${plugin.dirName}/',
+                targetMap: before,
+                attachLocalPath: true,
+              );
+            }
+          }
+        }
+        if (agyLiveRoot != null && await Directory(agyLiveRoot).exists()) {
+          await for (final entity in Directory(
+            agyLiveRoot,
+          ).list(followLinks: false)) {
+            if (entity is! Directory) continue;
+            final dirName = p.basename(entity.path);
+            if (dirName.startsWith('.') || cachedDirNames.contains(dirName)) {
+              continue;
+            }
             await _collectAntigravityPluginFiles(
-              pluginDirPath: livePluginDir,
-              keyPrefix: keyPrefix,
-              displayPrefix: '${plugin.dirName}/',
+              pluginDirPath: entity.path,
+              keyPrefix:
+                  '${ConfigBackupPaths.antigravityPluginsZipDir}/$dirName',
+              displayPrefix: '$dirName/',
               targetMap: before,
               attachLocalPath: true,
             );
@@ -868,7 +892,8 @@ class ChangeDiffService extends ChangeNotifier {
       }
     }
 
-    // Compare sidecars & plugin_data if cached subdirs exist.
+    // Compare sidecars & plugin_data independently so missing cache subdirs
+    // also preview deletions of non-excluded live files.
     final cachedSidecars = p.join(
       cachedConfigDir,
       AntigravityConfigSync.sidecarsRelative,
@@ -884,19 +909,18 @@ class ChangeDiffService extends ChangeNotifier {
         isExcluded: AntigravityConfigSync.isSidecarExcluded,
         attachLocalPath: false,
       );
-      if (liveLayout != null && await Directory(liveLayout.sidecarsDir).exists()) {
-        await _collectFilteredFiles(
-          dirPath: liveLayout.sidecarsDir,
-          keyPrefix:
-              '$configKeyPrefix/${AntigravityConfigSync.sidecarsRelative}',
-          displayPrefix:
-              '${AntigravityConfigSync.bundleDirName}/${AntigravityConfigSync.sidecarsRelative}/',
-          section: DiffSection.antigravityPlugins,
-          targetMap: beforeMap,
-          isExcluded: AntigravityConfigSync.isSidecarExcluded,
-          attachLocalPath: true,
-        );
-      }
+    }
+    if (liveLayout != null && await Directory(liveLayout.sidecarsDir).exists()) {
+      await _collectFilteredFiles(
+        dirPath: liveLayout.sidecarsDir,
+        keyPrefix: '$configKeyPrefix/${AntigravityConfigSync.sidecarsRelative}',
+        displayPrefix:
+            '${AntigravityConfigSync.bundleDirName}/${AntigravityConfigSync.sidecarsRelative}/',
+        section: DiffSection.antigravityPlugins,
+        targetMap: beforeMap,
+        isExcluded: AntigravityConfigSync.isSidecarExcluded,
+        attachLocalPath: true,
+      );
     }
 
     final cachedPluginData = p.join(
@@ -915,20 +939,20 @@ class ChangeDiffService extends ChangeNotifier {
         isExcluded: AntigravityConfigSync.isPluginDataExcluded,
         attachLocalPath: false,
       );
-      if (liveLayout != null &&
-          await Directory(liveLayout.pluginDataDir).exists()) {
-        await _collectFilteredFiles(
-          dirPath: liveLayout.pluginDataDir,
-          keyPrefix:
-              '$configKeyPrefix/${AntigravityConfigSync.pluginDataRelative}',
-          displayPrefix:
-              '${AntigravityConfigSync.bundleDirName}/${AntigravityConfigSync.pluginDataRelative}/',
-          section: DiffSection.antigravityPlugins,
-          targetMap: beforeMap,
-          isExcluded: AntigravityConfigSync.isPluginDataExcluded,
-          attachLocalPath: true,
-        );
-      }
+    }
+    if (liveLayout != null &&
+        await Directory(liveLayout.pluginDataDir).exists()) {
+      await _collectFilteredFiles(
+        dirPath: liveLayout.pluginDataDir,
+        keyPrefix:
+            '$configKeyPrefix/${AntigravityConfigSync.pluginDataRelative}',
+        displayPrefix:
+            '${AntigravityConfigSync.bundleDirName}/${AntigravityConfigSync.pluginDataRelative}/',
+        section: DiffSection.antigravityPlugins,
+        targetMap: beforeMap,
+        isExcluded: AntigravityConfigSync.isPluginDataExcluded,
+        attachLocalPath: true,
+      );
     }
   }
 

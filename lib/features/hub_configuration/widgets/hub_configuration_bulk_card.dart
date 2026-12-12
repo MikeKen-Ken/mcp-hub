@@ -382,12 +382,12 @@ Future<bool> confirmFolderResourcesApply(
           title: Text(tr('确认应用文件夹资源？', 'Apply Folder resources?')),
           content: Text(
             tr(
-              '这会把缓存中的文件夹资源与 Antigravity 插件/配置全量应用到 ~/.gemini。\n\n'
-                  'Antigravity 缓存中缺失的本地托管文件也会被清理；市场插件、二进制与本机凭据会保留。\n\n'
+              '这会把缓存中的文件夹资源与 Antigravity 插件/配置全量覆盖应用到 ~/.gemini。\n\n'
+                  '缓存中缺失的本地对应 Skill、Hook、配置项与插件目录（含市场/外部插件）都会被清理删除；已保留插件内的 node_modules/.data 以及本机二进制、凭据与主机名会保留。\n\n'
                   '此操作不会把 MCP 清单写入客户端配置；如需写入 MCP 请使用「写入客户端」。\n\n'
                   '此操作也不会自动转换 Cursor / Codex / OpenCode；如需分发请使用「转换文件夹资源」。',
-              'This will apply the cached Folder resources and Antigravity plugins/config to ~/.gemini.\n\n'
-                  'Local files missing from the cache will be removed; marketplace plugins, binaries, and credentials are preserved.\n\n'
+              'This will mirror-overwrite the cached Folder resources and Antigravity plugins/config into ~/.gemini.\n\n'
+                  'Local Skills, Hooks, config entries, and plugin directories missing from the cache (including marketplace/external plugins) will be deleted; node_modules/.data inside kept plugins, binaries, credentials, and hostnames are preserved.\n\n'
                   'This does not write the Catalog into Client MCP config. Use Write to Clients for MCP.\n\n'
                   'This does not convert downstream clients; use Convert Folder resources when needed.',
             ),

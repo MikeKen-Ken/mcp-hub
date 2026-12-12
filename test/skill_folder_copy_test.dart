@@ -184,6 +184,46 @@ void main() {
       expect(await File(p.join(target.path, 'gone.txt')).exists(), isFalse);
     });
 
+    test('目标路径存在同名目录冲突时仍可安全覆盖文件并继续清理多余项', () async {
+      final source = Directory(p.join(temp.path, 'src'));
+      final target = Directory(p.join(temp.path, 'dst'));
+      await source.create(recursive: true);
+      await target.create(recursive: true);
+
+      final srcSkill = Directory(p.join(source.path, 'demo-skill'));
+      await srcSkill.create(recursive: true);
+      await File(p.join(srcSkill.path, 'SKILL.md')).writeAsString('# ok\n');
+      await File(p.join(srcSkill.path, 'icon.svg')).writeAsString('<svg/>');
+
+      // Simulate destination path collision where icon.svg is a directory on disk.
+      await Directory(
+        p.join(target.path, 'demo-skill', 'icon.svg'),
+      ).create(recursive: true);
+      await File(
+        p.join(target.path, 'demo-skill', 'icon.svg', 'stale.txt'),
+      ).writeAsString('old');
+      await Directory(p.join(target.path, 'stale-skill')).create(recursive: true);
+      await File(
+        p.join(target.path, 'stale-skill', 'SKILL.md'),
+      ).writeAsString('# stale\n');
+
+      final res = await const SkillFolderCopy().mirrorContents(
+        sourceDir: source.path,
+        targetDir: target.path,
+      );
+
+      expect(res.copiedFiles, 2);
+      expect(res.deletedEntries, 1);
+      expect(
+        await File(p.join(target.path, 'demo-skill', 'icon.svg')).readAsString(),
+        '<svg/>',
+      );
+      expect(
+        await Directory(p.join(target.path, 'stale-skill')).exists(),
+        isFalse,
+      );
+    });
+
     test('源目录不存在时抛错', () async {
       final copy = const SkillFolderCopy();
       expect(

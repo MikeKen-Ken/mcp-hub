@@ -429,22 +429,18 @@ abstract final class AntigravityConfigSync {
     }
 
     final sidecarsSrc = p.join(sourceConfigBundleDir, sidecarsRelative);
-    final sidecarsDiff = await Directory(sidecarsSrc).exists()
-        ? await AntigravityDiffSync.computeDirectoryDiff(
-            sourceDir: sidecarsSrc,
-            targetDir: layout.sidecarsDir,
-            isExcluded: isSidecarExcluded,
-          )
-        : FileDiffPlan.empty;
+    final sidecarsDiff = await AntigravityDiffSync.computeDirectoryDiff(
+      sourceDir: sidecarsSrc,
+      targetDir: layout.sidecarsDir,
+      isExcluded: isSidecarExcluded,
+    );
 
     final pluginDataSrc = p.join(sourceConfigBundleDir, pluginDataRelative);
-    final pluginDataDiff = await Directory(pluginDataSrc).exists()
-        ? await AntigravityDiffSync.computeDirectoryDiff(
-            sourceDir: pluginDataSrc,
-            targetDir: layout.pluginDataDir,
-            isExcluded: isPluginDataExcluded,
-          )
-        : FileDiffPlan.empty;
+    final pluginDataDiff = await AntigravityDiffSync.computeDirectoryDiff(
+      sourceDir: pluginDataSrc,
+      targetDir: layout.pluginDataDir,
+      isExcluded: isPluginDataExcluded,
+    );
 
     return AntigravityConfigDiffSummary(
       configJsonChanged: configChanged,
