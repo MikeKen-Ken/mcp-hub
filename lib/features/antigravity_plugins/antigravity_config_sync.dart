@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
+import '../../common/resilient_file_ops.dart';
 import '../../services/mcp_paths.dart';
 import '../../webdav/zip_directory_codec.dart';
 import 'antigravity_diff_sync.dart';
@@ -670,8 +671,7 @@ abstract final class AntigravityConfigSync {
       final relParts = p.split(p.relative(entity.path, from: source.path));
       if (isExcluded(relParts, isDirectory: false)) continue;
       final dest = File(p.joinAll([targetDir, ...relParts]));
-      await dest.parent.create(recursive: true);
-      await entity.copy(dest.path);
+      await ResilientFileOps.copyFileIfChanged(entity, dest);
       copied += 1;
     }
     return copied;

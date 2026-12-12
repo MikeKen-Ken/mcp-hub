@@ -63,7 +63,9 @@ enum AgentResourceKind {
 
   /// 是否支持以本机 Antigravity 为源一键转换到 Cursor。
   bool get canConvertToCursor =>
-      this == AgentResourceKind.skill || this == AgentResourceKind.rule;
+      this == AgentResourceKind.skill ||
+      this == AgentResourceKind.rule ||
+      this == AgentResourceKind.hook;
 
   /// 是否有已确认格式的转换器（主源 Antigravity 不再自转）。
   bool canConvertTo(SkillTarget target) => switch (target) {

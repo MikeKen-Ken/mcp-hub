@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../common/resilient_file_ops.dart';
 import 'skill_md_document.dart';
 
 /// 按 Agent Skills 规范校正 `SKILL.md` 的 `name` / `description`。
@@ -26,15 +27,12 @@ class StandardSkillFrontmatter {
     return 'skill';
   }
 
-  /// 校正包内 `SKILL.md`；只在确实需要时改写，返回是否写入。
-  Future<bool> ensure({
-    required String packageDir,
+  /// 计算校正后的 `SKILL.md` 文本；[rewritten] 表示是否相对原始文本发生了语义改写。
+  ({String content, bool rewritten}) normalizeRaw(
+    String raw, {
     required String name,
     int maxDescriptionLength = 1024,
-  }) async {
-    final file = File(p.join(packageDir, 'SKILL.md'));
-    if (!await file.exists()) return false;
-    final raw = await file.readAsString();
+  }) {
     final doc = SkillMdDocument.parse(raw);
 
     final description = _descriptionFor(doc, name, maxDescriptionLength);
@@ -43,7 +41,9 @@ class StandardSkillFrontmatter {
         doc.description != null &&
         doc.description!.trim().isNotEmpty &&
         doc.description!.length <= maxDescriptionLength;
-    if (nameOk && descriptionOk) return false;
+    if (nameOk && descriptionOk) {
+      return (content: raw, rewritten: false);
+    }
 
     final others = <String, String>{
       for (final entry in doc.frontmatter.entries)
@@ -73,7 +73,25 @@ class StandardSkillFrontmatter {
         ..writeln(body);
     }
     buffer.writeln();
-    await file.writeAsString(buffer.toString());
+    return (content: buffer.toString(), rewritten: true);
+  }
+
+  /// 校正包内 `SKILL.md`；只在确实需要时改写，返回是否写入。
+  Future<bool> ensure({
+    required String packageDir,
+    required String name,
+    int maxDescriptionLength = 1024,
+  }) async {
+    final file = File(p.join(packageDir, 'SKILL.md'));
+    if (!await file.exists()) return false;
+    final raw = await file.readAsString();
+    final result = normalizeRaw(
+      raw,
+      name: name,
+      maxDescriptionLength: maxDescriptionLength,
+    );
+    if (!result.rewritten) return false;
+    await ResilientFileOps.writeStringIfChanged(file, result.content);
     return true;
   }
 

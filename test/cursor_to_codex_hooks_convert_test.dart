@@ -183,4 +183,46 @@ void main() {
     expect(relocated.unix, 'python3 ~/.codex/hooks/check.py');
     expect(relocated.windows, r'python3 "%USERPROFILE%\.codex\hooks\check.py"');
   });
+
+  test('Antigravity UserPromptSubmit 与 SessionEnd 事件映射到 Codex', () async {
+    final agyDir = Directory(p.join(temp.path, 'agy'))..createSync();
+    final codexDir = Directory(p.join(temp.path, 'codex'))..createSync();
+    await File(p.join(agyDir.path, 'hooks.json')).writeAsString(
+      jsonEncode({
+        'lifecycle-hook': {
+          'enabled': true,
+          'UserPromptSubmit': [
+            {
+              'hooks': [
+                {'type': 'command', 'command': 'node ./hooks/prompt.mjs'},
+              ],
+            },
+          ],
+          'SessionEnd': [
+            {
+              'hooks': [
+                {'type': 'command', 'command': 'node ./hooks/end.mjs'},
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    final result = await const CursorToCodexHooksConverter().convertAll(
+      cursor: CursorHooksLayout(configDirectory: agyDir.path),
+      codex: CursorHooksLayout(configDirectory: codexDir.path),
+    );
+
+    expect(result.convertedHooks, 2);
+    expect(result.skippedEvents, isEmpty);
+    final decoded =
+        jsonDecode(
+              await File(p.join(codexDir.path, 'hooks.json')).readAsString(),
+            )
+            as Map<String, dynamic>;
+    final hooks = decoded['hooks'] as Map<String, dynamic>;
+    expect(hooks['UserPromptSubmit'], isNotEmpty);
+    expect(hooks['SessionEnd'], isNotEmpty);
+  });
 }

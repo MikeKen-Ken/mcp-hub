@@ -5,6 +5,7 @@ import '../../common/app_locale.dart';
 import '../../services/mcp_paths.dart';
 import 'agent_resource_kind.dart';
 import 'convert/antigravity_to_cursor_converter.dart';
+import 'cursor_hooks_bundle.dart';
 import 'skill_sync_result.dart';
 import 'skill_target.dart';
 
@@ -30,13 +31,7 @@ class CursorConversion {
     }
 
     final configDir = McpPaths.cursorConfigDirectory;
-    final source = switch (resource) {
-      AgentResourceKind.skill => McpPaths.antigravitySkillsPath,
-      AgentResourceKind.rule => McpPaths.antigravityGeminiMdPath,
-      _ => null,
-    };
-    final destination = AgentPlatforms.localResourcePath(resource, target);
-    if (configDir == null || source == null || destination == null) {
+    if (configDir == null) {
       throw StateError(
         tr('当前平台不支持 Cursor 同步', 'Cursor sync is not supported on this platform'),
       );
@@ -49,6 +44,22 @@ class CursorConversion {
           'Cursor 未安装（未找到 $configDir），已跳过',
           'Cursor is not installed ($configDir not found), skipped',
         ),
+      );
+    }
+
+    if (resource == AgentResourceKind.hook) {
+      return _convertHooks();
+    }
+
+    final source = switch (resource) {
+      AgentResourceKind.skill => McpPaths.antigravitySkillsPath,
+      AgentResourceKind.rule => McpPaths.antigravityGeminiMdPath,
+      _ => null,
+    };
+    final destination = AgentPlatforms.localResourcePath(resource, target);
+    if (source == null || destination == null) {
+      throw StateError(
+        tr('当前平台不支持 Cursor 同步', 'Cursor sync is not supported on this platform'),
       );
     }
     final sourceExists = FileSystemEntity.typeSync(source) != FileSystemEntityType.notFound;
@@ -67,6 +78,49 @@ class CursorConversion {
       AgentResourceKind.skill => _convertSkills(source, destination),
       _ => _convertRules(source, destination),
     };
+  }
+
+  Future<SkillSyncResult> _convertHooks() async {
+    final source = CursorHooksLayout.antigravityUser();
+    final target = CursorHooksLayout.cursorUser();
+    if (source == null || target == null) {
+      throw StateError(
+        tr('当前平台不支持 Hook 转换', 'Hook conversion is not supported on this platform'),
+      );
+    }
+    final hasJson = await File(source.hooksJsonPath).exists();
+    final hooksDir = Directory(source.hooksDirectoryPath);
+    final hasHooks = await hooksDir.exists() &&
+        !await hooksDir.list(followLinks: false).isEmpty;
+    if (!hasJson && !hasHooks) {
+      return SkillSyncResult(
+        ok: true,
+        target: SkillTarget.cursor,
+        message: tr(
+          'Antigravity Hook 主源为空，已跳过（保留 Cursor 既有 hooks.json）',
+          'Antigravity Hooks source is empty, skipped (kept existing Cursor hooks.json)',
+        ),
+      );
+    }
+    final result = await converter.convertHooks(source: source, target: target);
+    final skipHint = result.skippedEvents.isEmpty
+        ? ''
+        : tr(
+            '；已跳过无 Cursor 对应事件：${result.skippedEvents.join("、")}',
+            '; skipped unsupported Cursor events: ${result.skippedEvents.join(", ")}',
+          );
+    return SkillSyncResult(
+      ok: true,
+      target: SkillTarget.cursor,
+      deployedFiles: result.copiedFiles,
+      packageCount: result.convertedHooks,
+      message: tr(
+        '已从 Antigravity 同步 ${result.convertedHooks} 条 Hook 到 Cursor'
+            '（复制 ${result.copiedFiles} 个文件$skipHint）→ ${target.hooksJsonPath}',
+        'Synced ${result.convertedHooks} Hooks from Antigravity to Cursor'
+            ' (${result.copiedFiles} files$skipHint) → ${target.hooksJsonPath}',
+      ),
+    );
   }
 
   Future<SkillSyncResult> _convertSkills(

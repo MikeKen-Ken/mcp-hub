@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../../common/app_locale.dart';
+import '../../common/resilient_file_ops.dart';
 
 /// Byte-level file diff plan between a source directory and target directory.
 class FileDiffPlan {
@@ -164,8 +165,18 @@ abstract final class AntigravityDiffSync {
       return DiffApplyReport(unchangedFiles: plan.unchangedCount);
     }
 
-    final copyImpl = copyFileFn ?? ((File s, File d) => s.copy(d.path));
-    final deleteImpl = deleteFileFn ?? ((File d) => d.delete());
+    final copyImpl =
+        copyFileFn ??
+        ((File s, File d) => ResilientFileOps.withLockRetry(
+          () => s.copy(d.path),
+          delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+        ));
+    final deleteImpl =
+        deleteFileFn ??
+        ((File d) => ResilientFileOps.withLockRetry(
+          () => d.delete(),
+          delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+        ));
     var written = 0;
     var deleted = 0;
     final failures = <String>[];

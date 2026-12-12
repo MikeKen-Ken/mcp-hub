@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../common/resilient_file_ops.dart';
 import '../../services/mcp_paths.dart';
 import 'skill_folder_copy.dart';
 
@@ -55,16 +56,17 @@ class CursorHooksBundle {
     required String bundleDir,
   }) async {
     final bundle = Directory(bundleDir);
-    if (await bundle.exists()) {
-      await bundle.delete(recursive: true);
-    }
+    await ResilientFileOps.deleteEntityResilient(bundle);
     await bundle.create(recursive: true);
 
     var files = 0;
     var dirs = 0;
     final srcJson = File(layout.hooksJsonPath);
     if (await srcJson.exists()) {
-      await srcJson.copy(p.join(bundle.path, jsonFileName));
+      await ResilientFileOps.copyFileIfChanged(
+        srcJson,
+        File(p.join(bundle.path, jsonFileName)),
+      );
       files += 1;
     }
 
@@ -103,11 +105,10 @@ class CursorHooksBundle {
     final srcJson = File(p.join(bundle.path, jsonFileName));
     final destJson = File(layout.hooksJsonPath);
     if (await srcJson.exists()) {
-      await destJson.parent.create(recursive: true);
-      await srcJson.copy(destJson.path);
+      await ResilientFileOps.copyFileIfChanged(srcJson, destJson);
       files += 1;
     } else if (await destJson.exists()) {
-      await destJson.delete();
+      await ResilientFileOps.deleteEntityResilient(destJson);
       deleted += 1;
     }
 

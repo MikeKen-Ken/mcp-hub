@@ -58,8 +58,14 @@ class CursorToCodexHooksConverter {
 
   static const _antigravityEventMap = <String, String>{
     'SessionStart': 'SessionStart',
+    'SessionEnd': 'SessionEnd',
+    'UserPromptSubmit': 'UserPromptSubmit',
     'PreToolUse': 'PreToolUse',
     'PostToolUse': 'PostToolUse',
+    'PreCompact': 'PreCompact',
+    'SubagentStart': 'SubagentStart',
+    'SubagentStop': 'SubagentStop',
+    'PermissionRequest': 'PermissionRequest',
     'Stop': 'Stop',
   };
 

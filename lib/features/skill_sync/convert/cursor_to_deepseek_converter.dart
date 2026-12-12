@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../common/resilient_file_ops.dart';
 import '../skill_folder_copy.dart';
 import 'cursor_rule_markdown.dart';
 import 'managed_skills_manifest.dart';
@@ -83,16 +84,21 @@ class CursorToDeepSeekConverter {
       if (!await File(p.join(entity.path, 'SKILL.md')).exists()) continue;
       final name = p.basename(entity.path);
       try {
-        final mirrored = await folderCopy.mirrorContents(
+        final targetPackageDir = p.join(targetDir, name);
+        final mirrored = await folderCopy.mirrorContentsExcludingRoot(
           sourceDir: entity.path,
-          targetDir: p.join(targetDir, name),
+          targetDir: targetPackageDir,
+          skipRootNames: const {'SKILL.md'},
         );
-        if (await _ensureSkillFrontmatter(p.join(targetDir, name))) {
+        if (await _writeNormalizedSkillMd(
+          sourcePackageDir: entity.path,
+          targetPackageDir: targetPackageDir,
+        )) {
           rewrittenSkills += 1;
         }
         writtenNames.add(name);
         packages += 1;
-        copiedFiles += mirrored.copiedFiles;
+        copiedFiles += mirrored.copiedFiles + 1;
         deletedEntries += mirrored.deletedEntries;
       } catch (error) {
         failedNames.add(name);
@@ -145,8 +151,8 @@ class CursorToDeepSeekConverter {
 
     final file = File(agentsMdPath);
     final existing = await file.exists() ? await file.readAsString() : '';
-    await file.parent.create(recursive: true);
-    await file.writeAsString(
+    await ResilientFileOps.writeStringIfChanged(
+      file,
       CursorRuleMarkdown.mergeMarked(
         existing,
         managed.toString().trimRight(),
@@ -158,18 +164,25 @@ class CursorToDeepSeekConverter {
     return sections.length;
   }
 
-  Future<bool> _ensureSkillFrontmatter(String packageDir) async {
-    final file = File(p.join(packageDir, 'SKILL.md'));
-    final raw = await file.readAsString();
+  Future<bool> _writeNormalizedSkillMd({
+    required String sourcePackageDir,
+    required String targetPackageDir,
+  }) async {
+    final sourceFile = File(p.join(sourcePackageDir, 'SKILL.md'));
+    final targetFile = File(p.join(targetPackageDir, 'SKILL.md'));
+    final raw = await sourceFile.readAsString();
     final doc = SkillMdDocument.parse(raw);
-    final folder = p.basename(packageDir);
+    final folder = p.basename(targetPackageDir);
     final name = skillNameFor(folder, doc.name);
     final description = doc.description ?? doc.title ?? name;
     final legacy = doc.frontmatter.keys.any(_legacyKeys.contains);
     final nameOk = doc.name != null && _skillName.hasMatch(doc.name!);
     final descriptionOk =
         doc.description != null && doc.description!.isNotEmpty;
-    if (nameOk && descriptionOk && !legacy) return false;
+    if (nameOk && descriptionOk && !legacy) {
+      await ResilientFileOps.copyFileIfChanged(sourceFile, targetFile);
+      return false;
+    }
 
     final buffer = StringBuffer()..writeln('---');
     buffer.writeln('name: $name');
@@ -211,7 +224,7 @@ class CursorToDeepSeekConverter {
         ..writeln(body);
     }
     buffer.writeln();
-    await file.writeAsString(buffer.toString());
+    await ResilientFileOps.writeStringIfChanged(targetFile, buffer.toString());
     return true;
   }
 

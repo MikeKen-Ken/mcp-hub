@@ -50,16 +50,90 @@ abstract final class CodexMcpTomlRewriter {
     );
   }
 
+  static String _parseTomlKeyToken(String token) {
+    final trimmed = token.trim();
+    if (trimmed.length >= 2 &&
+        trimmed.startsWith('"') &&
+        trimmed.endsWith('"')) {
+      return trimmed
+          .substring(1, trimmed.length - 1)
+          .replaceAll(r'\"', '"')
+          .replaceAll(r'\\', r'\');
+    }
+    if (trimmed.length >= 2 &&
+        trimmed.startsWith("'") &&
+        trimmed.endsWith("'")) {
+      return trimmed.substring(1, trimmed.length - 1);
+    }
+    return trimmed;
+  }
+
+  static String _formatTomlKey(String key) {
+    if (RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(key)) return key;
+    final escaped = key.replaceAll(r'\', r'\\').replaceAll('"', r'\"');
+    return '"$escaped"';
+  }
+
   static ({String serverId, String? suffix})? _parseMcpServersTable(
     String tableName,
   ) {
-    final parts = tableName.split('.');
-    if (parts.length < 2) return null;
+    final parts = _splitTomlTablePath(tableName);
+    if (parts == null || parts.length < 2) return null;
     if (parts[0].toLowerCase() != 'mcp_servers') return null;
-    final serverId = parts[1];
+    final serverId = _parseTomlKeyToken(parts[1]);
     if (serverId.isEmpty) return null;
-    final suffix = parts.length == 2 ? null : parts.sublist(2).join('.');
+    final suffix = parts.length == 2
+        ? null
+        : parts.sublist(2).map(_parseTomlKeyToken).join('.');
     return (serverId: serverId, suffix: suffix);
+  }
+
+  static List<String>? _splitTomlTablePath(String tableName) {
+    final parts = <String>[];
+    final current = StringBuffer();
+    var inDouble = false;
+    var inSingle = false;
+    var escaped = false;
+
+    for (var i = 0; i < tableName.length; i++) {
+      final ch = tableName[i];
+      if (escaped) {
+        current.write(ch);
+        escaped = false;
+        continue;
+      }
+      if (inDouble) {
+        current.write(ch);
+        if (ch == r'\') {
+          escaped = true;
+        } else if (ch == '"') {
+          inDouble = false;
+        }
+        continue;
+      }
+      if (inSingle) {
+        current.write(ch);
+        if (ch == "'") {
+          inSingle = false;
+        }
+        continue;
+      }
+      if (ch == '"') {
+        inDouble = true;
+        current.write(ch);
+      } else if (ch == "'") {
+        inSingle = true;
+        current.write(ch);
+      } else if (ch == '.') {
+        parts.add(current.toString());
+        current.clear();
+      } else {
+        current.write(ch);
+      }
+    }
+    if (inDouble || inSingle) return null;
+    parts.add(current.toString());
+    return parts;
   }
 
   static bool _sameServerId(String left, String right) =>
@@ -74,7 +148,12 @@ abstract final class CodexMcpTomlRewriter {
     String suffix,
   ) {
     final newline = chunk.indexOf('\n');
-    final header = '[mcp_servers.$canonicalId.$suffix]';
+    final formattedId = _formatTomlKey(canonicalId);
+    final formattedSuffix = suffix
+        .split('.')
+        .map(_formatTomlKey)
+        .join('.');
+    final header = '[mcp_servers.$formattedId.$formattedSuffix]';
     if (newline < 0) return '$header\n';
     return '$header${chunk.substring(newline)}';
   }

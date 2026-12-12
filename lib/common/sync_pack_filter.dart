@@ -159,6 +159,16 @@ class SyncIgnoreRules {
     }
   }
 
+  static SyncIgnoreRules loadFromDirectorySync(Directory dir) {
+    final file = File(p.join(dir.path, SyncPackFilter.ignoreFileName));
+    if (!file.existsSync()) return empty;
+    try {
+      return parse(file.readAsStringSync());
+    } catch (_) {
+      return empty;
+    }
+  }
+
   bool matches(String relPosix, {required bool isDirectory}) {
     if (_patterns.isEmpty || relPosix.isEmpty) return false;
     final normalized = relPosix
@@ -225,6 +235,15 @@ class SyncIgnoreScope {
     String dirRelPosix,
   ) async {
     final rules = await SyncIgnoreRules.loadFromDirectory(dir);
+    return _withRules(rules, dirRelPosix);
+  }
+
+  SyncIgnoreScope enterDirectorySync(Directory dir, String dirRelPosix) {
+    final rules = SyncIgnoreRules.loadFromDirectorySync(dir);
+    return _withRules(rules, dirRelPosix);
+  }
+
+  SyncIgnoreScope _withRules(SyncIgnoreRules rules, String dirRelPosix) {
     if (rules.isEmpty) return this;
     final normalizedBase = dirRelPosix
         .replaceAll('\\', '/')

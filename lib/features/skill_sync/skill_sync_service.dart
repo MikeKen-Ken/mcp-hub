@@ -411,98 +411,32 @@ class SkillSyncService extends ChangeNotifier {
   Future<SkillSyncResult> _convertResourceToTargets(
     AgentResourceKind resource,
   ) async {
-    final parts = <String>[];
-    var deployedFiles = 0;
-    var packageCount = 0;
-    var allOk = true;
+    final tasks = <({String label, Future<SkillSyncResult> Function() run})>[
+      if (resource.canConvertToCodex)
+        (label: 'Codex', run: () => _conversion.convertCodex(resource)),
+      if (resource.canConvertTo(SkillTarget.openCode))
+        (
+          label: 'OpenCode',
+          run: () => _conversion.convertOpenCode(resource),
+        ),
+      if (resource.canConvertToDeepSeek)
+        (
+          label: 'DeepSeek Harness',
+          run: () => _deepSeekConversion.convert(resource),
+        ),
+      if (resource.canConvertToWorkBuddy)
+        for (final target in WorkBuddyConversion.targets)
+          (
+            label: target.label,
+            run: () => _workBuddyConversion.convert(resource, target),
+          ),
+      if (resource.canConvertToDoubao)
+        (label: tr('豆包', 'Doubao'), run: () => _doubaoConversion.convert(resource)),
+      if (resource.canConvertToCursor)
+        (label: 'Cursor', run: () => _cursorConversion.convert(resource)),
+    ];
 
-    if (resource.canConvertToCodex) {
-      try {
-        final codex = await _conversion.convertCodex(resource);
-        deployedFiles += codex.deployedFiles;
-        packageCount += codex.packageCount;
-        parts.add(codex.message);
-        if (!codex.ok) allOk = false;
-      } catch (error) {
-        allOk = false;
-        parts.add(tr('Codex：失败（$error）', 'Codex: failed ($error)'));
-        debugPrint('${resource.label} 转换 Codex 失败: $error');
-      }
-    }
-
-    if (resource.canConvertTo(SkillTarget.openCode)) {
-      try {
-        final openCode = await _conversion.convertOpenCode(resource);
-        deployedFiles += openCode.deployedFiles;
-        packageCount += openCode.packageCount;
-        parts.add(openCode.message);
-        if (!openCode.ok) allOk = false;
-      } catch (error) {
-        allOk = false;
-        parts.add(tr('Open Code：失败（$error）', 'OpenCode: failed ($error)'));
-        debugPrint('${resource.label} 转换 Open Code 失败: $error');
-      }
-    }
-
-    if (resource.canConvertToDeepSeek) {
-      try {
-        final result = await _deepSeekConversion.convert(resource);
-        deployedFiles += result.deployedFiles;
-        packageCount += result.packageCount;
-        parts.add(result.message);
-        if (!result.ok) allOk = false;
-      } catch (error) {
-        allOk = false;
-        parts.add(tr('DeepSeek Harness：失败（$error）', 'DeepSeek Harness: failed ($error)'));
-        debugPrint('${resource.label} 转换 DeepSeek Harness 失败: $error');
-      }
-    }
-
-    if (resource.canConvertToWorkBuddy) {
-      for (final target in WorkBuddyConversion.targets) {
-        try {
-          final result = await _workBuddyConversion.convert(resource, target);
-          deployedFiles += result.deployedFiles;
-          packageCount += result.packageCount;
-          parts.add(result.message);
-          if (!result.ok) allOk = false;
-        } catch (error) {
-          allOk = false;
-          parts.add(tr('${target.label}：失败（$error）', '${target.label}: failed ($error)'));
-          debugPrint('${resource.label} 转换 ${target.label} 失败: $error');
-        }
-      }
-    }
-
-    if (resource.canConvertToDoubao) {
-      try {
-        final result = await _doubaoConversion.convert(resource);
-        deployedFiles += result.deployedFiles;
-        packageCount += result.packageCount;
-        parts.add(result.message);
-        if (!result.ok) allOk = false;
-      } catch (error) {
-        allOk = false;
-        parts.add(tr('豆包：失败（$error）', 'Doubao: failed ($error)'));
-        debugPrint('${resource.label} 转换 Doubao 失败: $error');
-      }
-    }
-
-    if (resource.canConvertToCursor) {
-      try {
-        final result = await _cursorConversion.convert(resource);
-        deployedFiles += result.deployedFiles;
-        packageCount += result.packageCount;
-        parts.add(result.message);
-        if (!result.ok) allOk = false;
-      } catch (error) {
-        allOk = false;
-        parts.add(tr('Cursor：失败（$error）', 'Cursor: failed ($error)'));
-        debugPrint('${resource.label} 转换 Cursor 失败: $error');
-      }
-    }
-
-    if (parts.isEmpty) {
+    if (tasks.isEmpty) {
       return SkillSyncResult(
         ok: false,
         target: SkillTarget.antigravity,
@@ -512,6 +446,65 @@ class SkillSyncService extends ChangeNotifier {
         ),
       );
     }
+
+    final outcomes = List<({SkillSyncResult? result, Object? error})?>.filled(
+      tasks.length,
+      null,
+    );
+    var completed = 0;
+    final queue = Queue<int>.from(List.generate(tasks.length, (i) => i));
+    final workerCount = tasks.length < 4 ? tasks.length : 4;
+    _reportProgress(
+      tr('正在转换 ${resource.label}', 'Converting ${resource.label}'),
+      0,
+      tasks.length,
+    );
+
+    Future<void> worker() async {
+      while (queue.isNotEmpty) {
+        final index = queue.removeFirst();
+        final task = tasks[index];
+        try {
+          final res = await task.run();
+          outcomes[index] = (result: res, error: null);
+        } catch (error) {
+          outcomes[index] = (result: null, error: error);
+        } finally {
+          completed += 1;
+          _reportProgress(
+            tr('正在转换 ${resource.label}', 'Converting ${resource.label}'),
+            completed,
+            tasks.length,
+          );
+        }
+      }
+    }
+
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+
+    final parts = <String>[];
+    var deployedFiles = 0;
+    var packageCount = 0;
+    var allOk = true;
+    for (var i = 0; i < tasks.length; i++) {
+      final task = tasks[i];
+      final outcome = outcomes[i]!;
+      if (outcome.error != null) {
+        final error = outcome.error!;
+        allOk = false;
+        parts.add(
+          tr('${task.label}：失败（$error）', '${task.label}: failed ($error)'),
+        );
+        debugPrint('${resource.label} 转换 ${task.label} 失败: $error');
+      } else {
+        final res = outcome.result!;
+        deployedFiles += res.deployedFiles;
+        packageCount += res.packageCount;
+        parts.add(res.message);
+        if (!res.ok) allOk = false;
+      }
+    }
+
     return SkillSyncResult(
       ok: allOk,
       target: SkillTarget.antigravity,

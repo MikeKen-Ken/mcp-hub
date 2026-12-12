@@ -2,8 +2,10 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../common/resilient_file_ops.dart';
 import '../skill_folder_copy.dart';
 import 'cursor_rule_markdown.dart';
+import 'managed_skills_manifest.dart';
 import 'opencode_skill_md.dart';
 import 'skill_md_document.dart';
 
@@ -60,10 +62,14 @@ class CursorToOpenCodeConverter {
   const CursorToOpenCodeConverter({
     this.folderCopy = const SkillFolderCopy(),
     this.skillMd = const OpenCodeSkillMd(),
+    this.managedManifest = const ManagedSkillsManifest(),
   });
+
+  static const managedScope = 'opencode-skills';
 
   final SkillFolderCopy folderCopy;
   final OpenCodeSkillMd skillMd;
+  final ManagedSkillsManifest managedManifest;
 
   Future<OpenCodeConvertResult> convertAll({
     required String cursorSkillsDir,
@@ -111,6 +117,8 @@ class CursorToOpenCodeConverter {
     var copiedFiles = 0;
     var deletedEntries = 0;
     final errors = <String>[];
+    final writtenNames = <String>{};
+    final failedNames = <String>{};
     await for (final entity in source.list(followLinks: false)) {
       if (entity is! Directory || p.basename(entity.path).startsWith('.')) {
         continue;
@@ -120,22 +128,30 @@ class CursorToOpenCodeConverter {
       final name = p.basename(entity.path);
       final packageDir = p.join(targetDir, name);
       try {
-        final mirrored = await folderCopy.mirrorContents(
+        final mirrored = await folderCopy.mirrorContentsExcludingRoot(
           sourceDir: entity.path,
           targetDir: packageDir,
+          skipRootNames: const {'SKILL.md'},
         );
-        await _rewriteOpenCodeSkillMd(packageDir);
+        await _rewriteOpenCodeSkillMd(
+          sourcePackageDir: entity.path,
+          targetPackageDir: packageDir,
+        );
+        writtenNames.add(name);
         packages += 1;
-        copiedFiles += mirrored.copiedFiles;
+        copiedFiles += mirrored.copiedFiles + 1;
         deletedEntries += mirrored.deletedEntries;
       } catch (error) {
+        failedNames.add(name);
         errors.add('$name: $error');
       }
     }
 
-    final removedPackages = await folderCopy.removeStaleSkillPackages(
-      sourceSkillsDir: sourceDir,
-      targetSkillsDir: targetDir,
+    final removedPackages = await managedManifest.syncAndPrune(
+      targetDir: targetDir,
+      scope: managedScope,
+      currentManagedNames: writtenNames,
+      failedNames: failedNames,
     );
     return OpenCodeSkillsConvertResult(
       packages: packages,
@@ -146,11 +162,18 @@ class CursorToOpenCodeConverter {
     );
   }
 
-  Future<void> _rewriteOpenCodeSkillMd(String packageDir) async {
-    final skillMdFile = File(p.join(packageDir, 'SKILL.md'));
-    if (!await skillMdFile.exists()) return;
-    final doc = await SkillMdDocument.parseFile(skillMdFile.path);
-    await skillMdFile.writeAsString(skillMd.convert(doc));
+  Future<void> _rewriteOpenCodeSkillMd({
+    required String sourcePackageDir,
+    required String targetPackageDir,
+  }) async {
+    final sourceSkillMd = File(p.join(sourcePackageDir, 'SKILL.md'));
+    if (!await sourceSkillMd.exists()) return;
+    final doc = await SkillMdDocument.parseFile(sourceSkillMd.path);
+    final destSkillMd = File(p.join(targetPackageDir, 'SKILL.md'));
+    await ResilientFileOps.writeStringIfChanged(
+      destSkillMd,
+      skillMd.convert(doc),
+    );
   }
 
   Future<int> convertRules({
@@ -173,39 +196,56 @@ class CursorToOpenCodeConverter {
         existing.contains(CursorRuleMarkdown.rulesBegin) ||
         existing.contains(CursorRuleMarkdown.rulesEnd);
 
+    final managed = StringBuffer()
+      ..writeln(CursorRuleMarkdown.rulesBegin)
+      ..writeln('# Global working rules')
+      ..writeln()
+      ..writeln(
+        'OpenCode loads this file as the global `AGENTS.md`. '
+        'These sections were synced from Antigravity `~/.gemini/GEMINI.md`.',
+      )
+      ..writeln();
+    if (sections.isEmpty) {
+      managed.writeln(
+        '(The global rules source is empty; no sections were written.)',
+      );
+    } else {
+      managed.writeln(sections.join('\n\n'));
+    }
+    managed.writeln(CursorRuleMarkdown.rulesEnd);
+    final managedBlock = managed.toString().trimRight();
+
     if (hasMarkers) {
-      final managed = StringBuffer()
-        ..writeln(CursorRuleMarkdown.rulesBegin)
-        ..writeln('# Global working rules')
-        ..writeln()
-        ..writeln(
-          'OpenCode loads this file as the global `AGENTS.md`. '
-          'These sections were synced from Antigravity `~/.gemini/GEMINI.md`.',
-        )
-        ..writeln();
-      if (sections.isEmpty) {
-        managed.writeln(
-          '(The global rules source is empty; no sections were written.)',
-        );
-      } else {
-        managed.writeln(sections.join('\n\n'));
-      }
-      managed.writeln(CursorRuleMarkdown.rulesEnd);
-      await output.writeAsString(
+      await ResilientFileOps.writeStringIfChanged(
+        output,
         CursorRuleMarkdown.mergeMarked(
           existing,
-          managed.toString().trimRight(),
+          managedBlock,
           targetName: 'AGENTS.md',
         ),
       );
       return sections.length;
     }
 
-    if (sections.isEmpty) {
-      await output.writeAsString('');
-      return 0;
+    final normalizedExisting = existing.replaceAll('\r\n', '\n').trim();
+    if (normalizedExisting.isEmpty ||
+        (sections.isNotEmpty && normalizedExisting == sections.join('\n\n'))) {
+      if (sections.isEmpty && normalizedExisting.isEmpty) {
+        await ResilientFileOps.writeStringIfChanged(output, '');
+        return 0;
+      }
+      await ResilientFileOps.writeStringIfChanged(output, '$managedBlock\n');
+      return sections.length;
     }
-    await output.writeAsString('${sections.join('\n\n')}\n');
+
+    await ResilientFileOps.writeStringIfChanged(
+      output,
+      CursorRuleMarkdown.mergeMarked(
+        existing,
+        managedBlock,
+        targetName: 'AGENTS.md',
+      ),
+    );
     return sections.length;
   }
 
@@ -239,7 +279,10 @@ class CursorToOpenCodeConverter {
       await output.parent.create(recursive: true);
 
       final doc = await SkillMdDocument.parseFile(entity.path);
-      await output.writeAsString(_formatOpenCodeCommand(doc, normalizedRel));
+      await ResilientFileOps.writeStringIfChanged(
+        output,
+        _formatOpenCodeCommand(doc, normalizedRel),
+      );
       written.add(normalizedRel);
       count++;
     }
@@ -318,7 +361,7 @@ class CursorToOpenCodeConverter {
       final ext = p.extension(rel).toLowerCase();
       if (ext != '.md' && ext != '.mdc') continue;
       if (keepRelativePaths.contains(rel)) continue;
-      await entity.delete();
+      await ResilientFileOps.deleteEntityResilient(entity);
       deleted += 1;
     }
     await _pruneEmptyDirectories(target);
@@ -334,7 +377,7 @@ class CursorToOpenCodeConverter {
     for (final dir in dirs) {
       if (!await dir.exists()) continue;
       if (await dir.list(followLinks: false).isEmpty) {
-        await dir.delete();
+        await ResilientFileOps.deleteEntityResilient(dir);
       }
     }
   }

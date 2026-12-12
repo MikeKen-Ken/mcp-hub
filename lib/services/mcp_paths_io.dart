@@ -90,9 +90,15 @@ abstract final class McpPaths {
   static String get openCodeConfigDirectory =>
       p.join(_userProfile, '.config', 'opencode');
 
-  /// OpenCode MCP 配置（`~/.config/opencode/opencode.json`）。
-  static String get openCodeMcpConfigPath =>
-      p.join(openCodeConfigDirectory, 'opencode.json');
+  /// OpenCode MCP 配置（优先 `opencode.json`，若不存在而 `opencode.jsonc` 存在则选后者）。
+  static String get openCodeMcpConfigPath {
+    final jsonPath = p.join(openCodeConfigDirectory, 'opencode.json');
+    final jsoncPath = p.join(openCodeConfigDirectory, 'opencode.jsonc');
+    if (!File(jsonPath).existsSync() && File(jsoncPath).existsSync()) {
+      return jsoncPath;
+    }
+    return jsonPath;
+  }
 
   static String get openCodeSkillsPath =>
       p.join(openCodeConfigDirectory, 'skills');

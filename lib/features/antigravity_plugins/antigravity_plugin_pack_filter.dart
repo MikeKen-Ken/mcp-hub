@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../common/resilient_file_ops.dart';
 import '../../common/sync_pack_filter.dart';
 
 /// Filters out heavy/machine-local folders (`node_modules`, `.data`, `.git`, etc.)
@@ -67,8 +68,7 @@ abstract final class AntigravityPluginPackFilter {
           if (scope.matches(relPosix, isDirectory: false)) continue;
         }
         final destFile = File(p.join(dstDir.path, name));
-        await destFile.parent.create(recursive: true);
-        await entity.copy(destFile.path);
+        await ResilientFileOps.copyFileIfChanged(entity, destFile);
         files += 1;
       }
     }
