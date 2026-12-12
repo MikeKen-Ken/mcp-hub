@@ -129,8 +129,8 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               tr(
-                '按字节增量 Diff 直接写入插件及配置（config.json、sidecars、plugin_data）：无变动自动跳过，仅在遇到真实文件占用或写入失败时暂缓并展示原因。',
-                'Byte-level incremental diff writes plugins & config directly: skips unchanged files and only defers with exact diagnostics when a real file lock or write error occurs.',
+                '按字节增量 Diff 直接写入插件及配置（config.json、sidecars、plugin_data），并清理缓存中不存在的本地多余插件（保留已有插件内 node_modules/.data 与本机凭据）：无变动自动跳过，仅在遇到真实文件占用或写入失败时暂缓并展示原因。',
+                'Byte-level incremental diff writes plugins & config directly and removes extra local plugins missing from cache (preserving node_modules/.data inside kept plugins and local credentials): skips unchanged files and only defers with exact diagnostics on file lock or write error.',
               ),
               style: theme.textTheme.bodySmall,
             ),
@@ -223,8 +223,8 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                               'Download Antigravity plugins?',
                             ),
                             body: tr(
-                              '这会从 WebDAV 下载远端自研插件压缩包并覆盖本地缓存目录（尚未应用到 Antigravity 正式插件目录）。',
-                              'This downloads the remote Antigravity plugins archive and replaces the local cache without touching installed plugins yet.',
+                              '这会从 WebDAV 下载远端 Antigravity 插件与配置压缩包并覆盖本地缓存目录（尚未应用到 Antigravity 正式插件目录）。',
+                              'This downloads the remote Antigravity plugins & config archive and replaces the local cache without touching installed plugins yet.',
                             ),
                             packages: [
                               RemotePackageDateQuery(
@@ -254,8 +254,8 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                               'Merge Antigravity plugins?',
                             ),
                             body: tr(
-                              '这会保留本地已勾选的自研插件，并与远端插件包合并写入本地缓存（尚未覆盖正式目录）。',
-                              'This merges remote plugins with your locally selected custom plugins into the local cache.',
+                              '这会保留本地已勾选的插件与配置，并与远端插件包合并写入本地缓存（尚未覆盖正式目录）。',
+                              'This merges remote plugins & config with your locally selected plugins into the local cache.',
                             ),
                           );
                           if (!ok || !context.mounted) return;

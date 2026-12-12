@@ -113,8 +113,7 @@ class SkillFolderCopy {
           if (ignoreScope.matches(relPosix, isDirectory: false)) continue;
         }
         final destFile = File(p.join(target.path, name));
-        await destFile.parent.create(recursive: true);
-        await entity.copy(destFile.path);
+        await _copyFileOverwrite(entity, destFile);
         files += 1;
       }
     }
@@ -125,6 +124,28 @@ class SkillFolderCopy {
       sourcePath: rootSourcePath,
       targetPath: rootTargetPath,
     );
+  }
+
+  Future<void> _copyFileOverwrite(File source, File dest) async {
+    await dest.parent.create(recursive: true);
+    try {
+      await source.copy(dest.path);
+    } on FileSystemException {
+      final destType = await FileSystemEntity.type(
+        dest.path,
+        followLinks: false,
+      );
+      if (destType == FileSystemEntityType.directory) {
+        await Directory(dest.path).delete(recursive: true);
+      } else if (destType == FileSystemEntityType.link) {
+        await Link(dest.path).delete();
+      } else if (destType == FileSystemEntityType.file) {
+        await dest.delete();
+      } else {
+        rethrow;
+      }
+      await source.copy(dest.path);
+    }
   }
 
   /// 把 [sourceDir] 全量镜像到 [targetDir]：覆盖同名，并删除目标中多余项。

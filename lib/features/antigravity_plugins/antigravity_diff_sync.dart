@@ -90,6 +90,27 @@ abstract final class AntigravityDiffSync {
     return false;
   }
 
+  /// Returns `true` when [pluginDirPath] contains persistent process entries
+  /// (`sidecars/`, `mcp_config.json`, or native binaries).
+  static Future<bool> isColdPluginDirectory(String pluginDirPath) async {
+    final dir = Directory(pluginDirPath);
+    if (!await dir.exists()) return false;
+    if (await Directory(p.join(pluginDirPath, 'sidecars')).exists()) return true;
+    if (await File(p.join(pluginDirPath, 'mcp_config.json')).exists()) return true;
+    try {
+      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        final lower = entity.path.toLowerCase();
+        for (final suffix in _binarySuffixes) {
+          if (lower.endsWith(suffix)) return true;
+        }
+      }
+    } catch (_) {
+      return true;
+    }
+    return false;
+  }
+
   /// Computes byte-level differences between [sourceDir] and [targetDir].
   static Future<FileDiffPlan> computeDirectoryDiff({
     required String sourceDir,

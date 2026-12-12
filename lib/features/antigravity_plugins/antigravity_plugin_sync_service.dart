@@ -26,7 +26,7 @@ import 'antigravity_plugin_entry.dart';
 import 'antigravity_plugin_pack_filter.dart';
 import 'antigravity_process_detector.dart';
 
-/// Cross-machine WebDAV sync and non-destructive local deployment for
+/// Cross-machine WebDAV sync and full-mirror local deployment for
 /// Antigravity custom plugins (`~/.gemini/config/plugins/`) and config
 /// (`~/.gemini/config/config.json`, `sidecars/`, `antigravity/plugin_data/`).
 class AntigravityPluginSyncService extends ChangeNotifier {
@@ -44,6 +44,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     AntigravityPluginDeps? depsInstaller,
     AntigravityProcessDetector? processDetector,
     bool? enableAutoApplyOnExit,
+    @visibleForTesting this.deleteDirectoryFn,
   }) : _pluginsDirProvider =
            pluginsDirProvider ?? (() => McpPaths.antigravityPluginsPath),
        _cacheDirProvider =
@@ -80,6 +81,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   final AntigravityPluginDeps _depsInstaller;
   final AntigravityProcessDetector _processDetector;
   final bool _enableAutoApplyOnExit;
+  final Future<void> Function(Directory dir)? deleteDirectoryFn;
 
   SkillSyncStatus status = SkillSyncStatus.idle;
   List<AntigravityPluginInfo> plugins = const [];
@@ -661,6 +663,38 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         ));
       }
 
+      final cachedDirNames = {for (final item in cached) item.dirName};
+      final localByDir = {
+        for (final item in await AntigravityPluginInfo.scanDirectory(pDir))
+          item.dirName: item,
+      };
+      final extraPluginsToDelete = <({
+        String dirName,
+        String title,
+        String path,
+        bool isCold,
+      })>[];
+      await for (final entity in Directory(pDir).list(followLinks: false)) {
+        if (entity is! Directory) continue;
+        final dirName = p.basename(entity.path);
+        if (dirName.startsWith('.') || cachedDirNames.contains(dirName)) {
+          continue;
+        }
+        final title = localByDir[dirName]?.title ?? dirName;
+        final isCold = await AntigravityDiffSync.isColdPluginDirectory(
+          entity.path,
+        );
+        extraPluginsToDelete.add((
+          dirName: dirName,
+          title: title,
+          path: entity.path,
+          isCold: isCold,
+        ));
+      }
+      extraPluginsToDelete.sort(
+        (a, b) => a.dirName.toLowerCase().compareTo(b.dirName.toLowerCase()),
+      );
+
       final configLayout = _configLayoutProvider();
       final configDiff = (cachedHasConfig && configLayout != null)
           ? await AntigravityConfigSync.inspectLocalDiff(
@@ -669,7 +703,9 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             )
           : AntigravityConfigDiffSummary.empty;
 
-      if (pluginPlans.isEmpty && !configDiff.hasChanges) {
+      if (pluginPlans.isEmpty &&
+          extraPluginsToDelete.isEmpty &&
+          !configDiff.hasChanges) {
         isAntigravityRunning = (await _processDetector.detect()).isRunning;
         pendingColdItems = const [];
         lastFailureReasons = const [];
@@ -700,10 +736,57 @@ class AntigravityPluginSyncService extends ChangeNotifier {
 
       var totalFiles = 0;
       var appliedPlugins = 0;
+      var deletedPlugins = 0;
       var installedDeps = 0;
       var wroteColdWhileRunning = false;
       final failureReasons = <String>[];
       final nextPending = <AntigravityPendingItem>[];
+
+      for (final extra in extraPluginsToDelete) {
+        if (extra.isCold && runtime.isRunning && deferColdWhenRunning) {
+          nextPending.add(
+            AntigravityPendingItem(
+              id: 'delete:${extra.dirName}',
+              label: '${extra.title} (${extra.dirName})',
+              reason: tr(
+                '待清理的本地多余插件含常驻 Sidecar / MCP 进程或二进制，运行中删除可能触发文件锁',
+                'Extra local plugin to remove uses persistent Sidecar/MCP process or binaries; deleting while running risks locks',
+              ),
+              changeCount: 1,
+            ),
+          );
+          continue;
+        }
+        try {
+          final dir = Directory(extra.path);
+          if (await dir.exists()) {
+            final delImpl =
+                deleteDirectoryFn ?? ((Directory d) => d.delete(recursive: true));
+            await delImpl(dir);
+          }
+          deletedPlugins += 1;
+          totalFiles += 1;
+          if (extra.isCold && runtime.isRunning) {
+            wroteColdWhileRunning = true;
+          }
+        } catch (error) {
+          final reason = AntigravityDiffSync.describeApplyError(
+            error,
+            itemLabel: extra.dirName,
+            relativePath: '',
+            antigravityRunning: runtime.isRunning,
+          );
+          failureReasons.add(reason);
+          nextPending.add(
+            AntigravityPendingItem(
+              id: 'delete:${extra.dirName}',
+              label: '${extra.title} (${extra.dirName})',
+              reason: reason,
+              changeCount: 1,
+            ),
+          );
+        }
+      }
 
       for (final entry in pluginPlans) {
         if (entry.isCold && runtime.isRunning && deferColdWhenRunning) {
@@ -860,6 +943,14 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           tr(
             '已增量应用 $appliedPlugins 个插件 / $totalFiles 个文件$cfgHint$depsHint',
             'Incrementally applied $appliedPlugins plugins / $totalFiles files$cfgHint$depsHint',
+          ),
+        );
+      }
+      if (deletedPlugins > 0) {
+        parts.add(
+          tr(
+            '清理多余插件 $deletedPlugins 个',
+            'removed $deletedPlugins extra plugin(s)',
           ),
         );
       }
