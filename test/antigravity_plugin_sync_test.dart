@@ -321,6 +321,20 @@ void main() {
         .writeAsStringSync('{"secret":"a"}');
     File(p.join(aLayout.pluginDataDir, 'agy-powertools', 'db-events-cache.json'))
         .writeAsStringSync('{}');
+    File(p.join(aLayout.pluginDataDir, 'agy-powertools', 'quota-snapshots.json'))
+        .writeAsStringSync('{"q":1}');
+    File(p.join(aLayout.pluginDataDir, 'agy-client-tweaks', 'inspector-snapshots.json'))
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync('{"s":1}');
+    File(p.join(aLayout.pluginDataDir, 'bat-runner', 'debug-calls.jsonl'))
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync('{"call":1}\n');
+    File(p.join(aLayout.pluginDataDir, 'bat-runner', 'state.json'))
+        .writeAsStringSync('{"favorites":{"demo":true}}');
+    Directory(p.join(aLayout.pluginDataDir, 'agy-powertools', 'staging'))
+        .createSync(recursive: true);
+    File(p.join(aLayout.pluginDataDir, 'agy-powertools', 'staging', 'worker.mjs'))
+        .writeAsStringSync('console.log(1);');
     Directory(p.join(aLayout.pluginDataDir, 'gdocs', 'bin'))
         .createSync(recursive: true);
     File(p.join(aLayout.pluginDataDir, 'gdocs', 'bin', 'gdocs.exe'))
@@ -401,6 +415,54 @@ void main() {
       ).existsSync(),
       isFalse,
     );
+    expect(
+      File(
+        p.join(
+          bCache.path,
+          AntigravityConfigSync.bundleDirName,
+          'plugin_data',
+          'agy-powertools',
+          'quota-snapshots.json',
+        ),
+      ).existsSync(),
+      isFalse,
+    );
+    expect(
+      File(
+        p.join(
+          bCache.path,
+          AntigravityConfigSync.bundleDirName,
+          'plugin_data',
+          'agy-client-tweaks',
+          'inspector-snapshots.json',
+        ),
+      ).existsSync(),
+      isFalse,
+    );
+    expect(
+      File(
+        p.join(
+          bCache.path,
+          AntigravityConfigSync.bundleDirName,
+          'plugin_data',
+          'bat-runner',
+          'debug-calls.jsonl',
+        ),
+      ).existsSync(),
+      isFalse,
+    );
+    expect(
+      Directory(
+        p.join(
+          bCache.path,
+          AntigravityConfigSync.bundleDirName,
+          'plugin_data',
+          'agy-powertools',
+          'staging',
+        ),
+      ).existsSync(),
+      isFalse,
+    );
 
     final applyRes = await serviceB.applyFromCache();
     expect(applyRes.ok, isTrue, reason: applyRes.message);
@@ -423,6 +485,11 @@ void main() {
       File(p.join(bLayout.pluginDataDir, 'agy-powertools', 'settings.json'))
           .readAsStringSync(),
       '{"refresh":30}',
+    );
+    expect(
+      File(p.join(bLayout.pluginDataDir, 'bat-runner', 'state.json'))
+          .readAsStringSync(),
+      '{"favorites":{"demo":true}}',
     );
     // Merge preserves local non-excluded items
     expect(

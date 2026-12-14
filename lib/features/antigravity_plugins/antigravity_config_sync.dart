@@ -85,6 +85,8 @@ abstract final class AntigravityConfigSync {
     'node_modules',
     '.git',
     'tmp',
+    'staging',
+    'jobs',
   };
 
   static const _commonExcludedFileNames = {
@@ -101,6 +103,8 @@ abstract final class AntigravityConfigSync {
     'relaunch-ack.json',
     'relaunch-state.json',
     'update-check.json',
+    'update-state.json',
+    'device.json',
   };
 
   static const _pluginDataExcludedSuffixes = [
@@ -109,7 +113,9 @@ abstract final class AntigravityConfigSync {
     '.dylib',
     '.so',
     '.log',
+    '.jsonl',
     '-cache.json',
+    '-snapshots.json',
   ];
 
   static bool isSidecarExcluded(

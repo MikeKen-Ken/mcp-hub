@@ -7,6 +7,7 @@ class ConfigBackupManifest {
     this.fileCount = 0,
     this.includesCatalog = true,
     this.includesResources = true,
+    this.contentFingerprint,
     this.notes,
   });
 
@@ -19,6 +20,7 @@ class ConfigBackupManifest {
   final int fileCount;
   final bool includesCatalog;
   final bool includesResources;
+  final String? contentFingerprint;
   final String? notes;
 
   Map<String, dynamic> toJson() => {
@@ -28,10 +30,13 @@ class ConfigBackupManifest {
         'fileCount': fileCount,
         'includesCatalog': includesCatalog,
         'includesResources': includesResources,
+        if (contentFingerprint != null)
+          'contentFingerprint': contentFingerprint,
         if (notes != null) 'notes': notes,
       };
 
   factory ConfigBackupManifest.fromJson(Map<String, dynamic> json) {
+    final rawFingerprint = (json['contentFingerprint'] as String?)?.trim();
     return ConfigBackupManifest(
       formatVersion: json['formatVersion'] as int? ?? 0,
       exportedAt: DateTime.tryParse(json['exportedAt'] as String? ?? '') ??
@@ -40,6 +45,10 @@ class ConfigBackupManifest {
       fileCount: json['fileCount'] as int? ?? 0,
       includesCatalog: json['includesCatalog'] as bool? ?? true,
       includesResources: json['includesResources'] as bool? ?? true,
+      contentFingerprint:
+          rawFingerprint == null || rawFingerprint.isEmpty
+          ? null
+          : rawFingerprint,
       notes: json['notes'] as String?,
     );
   }

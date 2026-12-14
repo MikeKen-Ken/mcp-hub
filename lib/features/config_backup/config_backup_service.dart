@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:archive/archive_io.dart';
-import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
@@ -106,6 +106,7 @@ class ConfigBackupService {
   Future<ConfigBackupResult> exportToZip({
     required String zipPath,
     required List<McpServerEntry> servers,
+    String? contentFingerprint,
   }) async {
     if (!McpPaths.isDesktopSupported) {
       return ConfigBackupResult(
@@ -189,6 +190,7 @@ class ConfigBackupService {
         exportedAt: DateTime.now().toUtc(),
         appName: AppBrand.displayName,
         fileCount: fileCount,
+        contentFingerprint: contentFingerprint,
         notes:
             'Includes the MCP catalog, local Antigravity Skill/Rule/Hook resources, Antigravity plugins, and Codex AGENTS.md; '
             'excludes the WebDAV password and server repository clones.',
@@ -227,31 +229,28 @@ class ConfigBackupService {
     }
   }
 
-  /// 计算所有实际导出来源的内容指纹，不写入原文、密钥或文件路径。
+  /// 计算所有实际导出来源的内容指纹（在后台 Isolate 完成文件内容读取与 SHA-256），
+  /// 不写入原文、密钥或本机绝对路径。
   ///
   /// 自动备份只在该指纹变化时创建 zip；手动导出不依赖此方法。
   Future<String> contentFingerprint({
     required List<McpServerEntry> servers,
   }) async {
-    Digest? digest;
-    final converter = sha256.startChunkedConversion(
-      ChunkedConversionSink.withCallback((digests) => digest = digests.single),
-    );
+    final entries = <ZipSourceEntry>[
+      ZipSourceEntry(
+        relativePath: ConfigBackupPaths.catalogFile,
+        bytes: Uint8List.fromList(
+          utf8.encode(
+            const JsonEncoder.withIndent('  ').convert({
+              'version': 1,
+              'servers': servers.map((server) => server.toJson()).toList(),
+            }),
+          ),
+        ),
+      ),
+    ];
 
-    void addText(String value) {
-      final bytes = utf8.encode(value);
-      converter.add(utf8.encode('${bytes.length}:'));
-      converter.add(bytes);
-    }
-
-    addText('catalog.json');
-    addText(
-      const JsonEncoder.withIndent('  ').convert({
-        'version': 1,
-        'servers': servers.map((server) => server.toJson()).toList(),
-      }),
-    );
-
+    const codec = ZipDirectoryCodec();
     for (final source in _resourceSourcesProvider()) {
       final type = FileSystemEntity.typeSync(
         source.sourcePath,
@@ -259,42 +258,50 @@ class ConfigBackupService {
       );
       if (type == FileSystemEntityType.notFound) continue;
       if (type == FileSystemEntityType.file) {
-        final file = File(source.sourcePath);
-        addText('${source.zipPath}/${p.basename(file.path)}');
-        await for (final bytes in file.openRead()) {
-          converter.add(bytes);
-        }
+        entries.add(
+          ZipSourceEntry(
+            relativePath: '${source.zipPath}/${p.basename(source.sourcePath)}',
+            filePath: source.sourcePath,
+          ),
+        );
         continue;
       }
-      final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
+      final dirEntries = await codec.collectDirectoryEntries(
         sourceDir: source.sourcePath,
         skipDotEntries: true,
         useSyncPackFilter: true,
       );
-      for (final entry in entries) {
-        addText('${source.zipPath}/${entry.relativePath}');
-        await for (final bytes in File(entry.filePath!).openRead()) {
-          converter.add(bytes);
-        }
+      for (final entry in dirEntries) {
+        entries.add(
+          ZipSourceEntry(
+            relativePath: '${source.zipPath}/${entry.relativePath}',
+            filePath: entry.filePath,
+            bytes: entry.bytes,
+          ),
+        );
       }
     }
 
-    await _hashCursorHooks(addText, converter.add);
-    await _hashAntigravityPlugins(addText, converter.add);
+    await _collectCursorHookEntries(entries, codec);
+    await _collectAntigravityPluginEntries(entries, codec);
 
     final agentsMd = _codexAgentsMdPathProvider();
-    if (agentsMd != null) {
-      final file = File(agentsMd);
-      if (await file.exists()) {
-        addText(ConfigBackupPaths.codexAgentsMdZipPath);
-        await for (final bytes in file.openRead()) {
-          converter.add(bytes);
-        }
-      }
+    if (agentsMd != null && await File(agentsMd).exists()) {
+      entries.add(
+        ZipSourceEntry(
+          relativePath: ConfigBackupPaths.codexAgentsMdZipPath,
+          filePath: agentsMd,
+        ),
+      );
     }
 
-    converter.close();
-    return digest!.toString();
+    return codec.computeEntriesHash(entries);
+  }
+
+  /// 从已有备份 zip 流式读取 `manifest.json` 中记录的内容指纹（未记录或无效包返回 `null`）。
+  Future<String?> readManifestFingerprint(String zipPath) async {
+    if (!await File(zipPath).exists()) return null;
+    return Isolate.run(() => _readManifestFingerprintSync(zipPath));
   }
 
   static Iterable<ConfigBackupResourceSource> _defaultResourceSources() sync* {
@@ -536,9 +543,9 @@ class ConfigBackupService {
     return count;
   }
 
-  Future<void> _hashCursorHooks(
-    void Function(String value) addText,
-    void Function(List<int> bytes) addBytes,
+  Future<void> _collectCursorHookEntries(
+    List<ZipSourceEntry> out,
+    ZipDirectoryCodec codec,
   ) async {
     final layout = _cursorHooksLayoutProvider();
     if (layout == null) return;
@@ -548,25 +555,29 @@ class ConfigBackupService {
     );
     final jsonFile = File(layout.hooksJsonPath);
     if (await jsonFile.exists()) {
-      addText('$zipPrefix/${CursorHooksBundle.jsonFileName}');
-      await for (final bytes in jsonFile.openRead()) {
-        addBytes(bytes);
-      }
+      out.add(
+        ZipSourceEntry(
+          relativePath: '$zipPrefix/${CursorHooksBundle.jsonFileName}',
+          filePath: jsonFile.path,
+        ),
+      );
     }
     final hooksDir = Directory(layout.hooksDirectoryPath);
     if (!await hooksDir.exists()) return;
-    final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
+    final entries = await codec.collectDirectoryEntries(
       sourceDir: hooksDir.path,
       skipDotEntries: true,
       useSyncPackFilter: true,
     );
     for (final entry in entries) {
-      addText(
-        '$zipPrefix/${CursorHooksBundle.scriptsDirName}/${entry.relativePath}',
+      out.add(
+        ZipSourceEntry(
+          relativePath:
+              '$zipPrefix/${CursorHooksBundle.scriptsDirName}/${entry.relativePath}',
+          filePath: entry.filePath,
+          bytes: entry.bytes,
+        ),
       );
-      await for (final bytes in File(entry.filePath!).openRead()) {
-        addBytes(bytes);
-      }
     }
   }
 
@@ -625,41 +636,41 @@ class ConfigBackupService {
     return files;
   }
 
-  Future<void> _hashAntigravityPlugins(
-    void Function(String value) addText,
-    void Function(List<int> bytes) addBytes,
+  Future<void> _collectAntigravityPluginEntries(
+    List<ZipSourceEntry> out,
+    ZipDirectoryCodec codec,
   ) async {
     final pluginsRoot = _antigravityPluginsPathProvider();
     if (pluginsRoot != null) {
       final discovered = await AntigravityPluginInfo.scanDirectory(pluginsRoot);
       for (final plugin in discovered) {
         if (plugin.isExternalOrMarketplace) continue;
-        final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
+        final entries = await codec.collectDirectoryEntries(
           sourceDir: plugin.path,
           skipDotEntries: false,
           useSyncPackFilter: true,
         );
         for (final entry in entries) {
-          addText(
-            '${ConfigBackupPaths.antigravityPluginsZipDir}/${plugin.dirName}/${entry.relativePath}',
+          out.add(
+            ZipSourceEntry(
+              relativePath:
+                  '${ConfigBackupPaths.antigravityPluginsZipDir}/${plugin.dirName}/${entry.relativePath}',
+              filePath: entry.filePath,
+              bytes: entry.bytes,
+            ),
           );
-          await for (final bytes in File(entry.filePath!).openRead()) {
-            addBytes(bytes);
-          }
         }
       }
     }
     final configLayout = _antigravityConfigLayoutProvider();
     if (configLayout != null &&
         await AntigravityConfigSync.hasLocalConfig(configLayout)) {
-      await AntigravityConfigSync.visitFilteredFiles(
+      final configEntries = await AntigravityConfigSync.collectBundleEntries(
         layout: configLayout,
-        zipPrefix: ConfigBackupPaths.antigravityPluginsZipDir,
-        onEntry: (zipPath, bytes) async {
-          addText(zipPath);
-          addBytes(bytes);
-        },
+        bundlePrefix:
+            '${ConfigBackupPaths.antigravityPluginsZipDir}/${AntigravityConfigSync.bundleDirName}',
       );
+      out.addAll(configEntries);
     }
   }
 
@@ -713,5 +724,36 @@ class ConfigBackupService {
     } catch (error) {
       debugPrint('清理备份临时目录失败: $error');
     }
+  }
+}
+
+String? _readManifestFingerprintSync(String zipPath) {
+  final input = InputFileStream(zipPath);
+  try {
+    final archive = ZipDecoder().decodeStream(input);
+    ArchiveFile? manifestEntry;
+    for (final entry in archive.files) {
+      if (!entry.isFile) continue;
+      final normalized = entry.name.replaceAll('\\', '/');
+      if (normalized == ConfigBackupManifest.fileName) {
+        manifestEntry = entry;
+        break;
+      }
+      if (manifestEntry == null) {
+        final parts = normalized.split('/');
+        if (parts.length == 2 && parts[1] == ConfigBackupManifest.fileName) {
+          manifestEntry = entry;
+        }
+      }
+    }
+    if (manifestEntry == null) return null;
+    final bytes = manifestEntry.content as List<int>;
+    final decoded = jsonDecode(utf8.decode(bytes));
+    if (decoded is! Map<String, dynamic>) return null;
+    return ConfigBackupManifest.fromJson(decoded).contentFingerprint;
+  } catch (_) {
+    return null;
+  } finally {
+    input.closeSync();
   }
 }

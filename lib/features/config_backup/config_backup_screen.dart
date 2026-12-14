@@ -236,6 +236,13 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
     showHubNotice(context, message: result.message, ok: result.ok);
   }
 
+  String _formatLocalTime(DateTime dt) {
+    final local = dt.toLocal();
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${local.year}-${two(local.month)}-${two(local.day)} '
+        '${two(local.hour)}:${two(local.minute)}:${two(local.second)}';
+  }
+
   Future<void> _openAutoBackupDirectory() async {
     final path = context
         .read<HubController>()
@@ -356,8 +363,8 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
                     subtitle: Text(
                       automatic.settings.enabled
                           ? tr(
-                              '每 ${automatic.settings.intervalMinutes} 分钟检查并备份；自动备份保留 ${automatic.settings.retentionDays} 天',
-                              'Back up every ${automatic.settings.intervalMinutes} minutes; automatic files are kept for ${automatic.settings.retentionDays} days',
+                              '每 ${automatic.settings.intervalMinutes} 分钟检查，仅在配置变化时备份；自动备份保留 ${automatic.settings.retentionDays} 天',
+                              'Check every ${automatic.settings.intervalMinutes} minutes and back up only when changed; automatic files are kept for ${automatic.settings.retentionDays} days',
                             )
                           : tr(
                               '关闭后不会在后台自动创建备份',
@@ -453,8 +460,19 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
                     const SizedBox(height: 8),
                     Text(
                       tr(
-                        '最近备份：${automatic.lastBackupAt!.toLocal()}',
-                        'Last backup: ${automatic.lastBackupAt!.toLocal()}',
+                        '最近备份：${_formatLocalTime(automatic.lastBackupAt!)}',
+                        'Last backup: ${_formatLocalTime(automatic.lastBackupAt!)}',
+                      ),
+                      style: Theme.of(context).textTheme.labelSmall,
+                    ),
+                  ],
+                  if (automatic.lastCheckAt != null &&
+                      automatic.lastCheckSkipped) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      tr(
+                        '最近检查：${_formatLocalTime(automatic.lastCheckAt!)}（配置未变化，已跳过）',
+                        'Last check: ${_formatLocalTime(automatic.lastCheckAt!)} (unchanged, skipped)',
                       ),
                       style: Theme.of(context).textTheme.labelSmall,
                     ),
