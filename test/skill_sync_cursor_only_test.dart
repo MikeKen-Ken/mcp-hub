@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:mcp_hub/services/mcp_paths_io.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -14,6 +15,21 @@ import 'package:mcp_hub/features/skill_sync/skill_target.dart';
 import 'package:mcp_hub/features/skill_sync/skill_webdav_folder_sync.dart';
 import 'package:mcp_hub/webdav/webdav_config.dart';
 import 'package:webdav_client/webdav_client.dart';
+
+Future<void> _withSkills(Future<void> Function() body) async {
+  final home = await Directory.systemTemp.createTemp('agy-tmp-conversion-');
+  try {
+    await McpPaths.withProfile(home, () async {
+      final source = Directory(McpPaths.antigravitySkillsPath);
+      expect(p.isWithin(home.absolute.path, source.path), isTrue);
+      expect(p.isWithin(home.absolute.path, McpPaths.doubaoSkillsPath), isTrue);
+      await source.create(recursive: true);
+      await body();
+    });
+  } finally {
+    await home.delete(recursive: true);
+  }
+}
 
 void main() {
   group('SkillSyncService Antigravity-only WebDAV', () {
@@ -91,56 +107,64 @@ void main() {
       expect(result.message, contains('正式目录'));
     });
 
-    test('覆盖 Antigravity 后不自动转换；需显式一键转换', () async {
-      final temp = await Directory.systemTemp.createTemp('agy_apply_');
-      addTearDown(() async => temp.delete(recursive: true));
-      var openCodeCalls = 0;
-      final sync = SkillSyncService(
-        loadConfig: () async => WebDavConfig.empty,
-        folderCopy: const _NoopFolderCopy(),
-        cachePathResolver: (_, _) => p.join(temp.path, 'cache'),
-        deployPathResolver: (_, _) => p.join(temp.path, 'deploy'),
-        openCodeConverter: _RecordingOpenCodeConverter(
-          () => openCodeCalls += 1,
-        ),
-      );
+    test(
+      '覆盖 Antigravity 后不自动转换；需显式一键转换',
+      () => _withSkills(() async {
+        final temp = await Directory.systemTemp.createTemp('agy_apply_');
+        addTearDown(() async => temp.delete(recursive: true));
+        var openCodeCalls = 0;
+        final sync = SkillSyncService(
+          loadConfig: () async => WebDavConfig.empty,
+          folderCopy: const _NoopFolderCopy(),
+          cachePathResolver: (_, _) => p.join(temp.path, 'cache'),
+          deployPathResolver: (_, _) => p.join(temp.path, 'deploy'),
+          openCodeConverter: _RecordingOpenCodeConverter(
+            () => openCodeCalls += 1,
+          ),
+        );
 
-      final apply = await sync.applyResourceFromCache(AgentResourceKind.skill);
-      expect(apply.ok, isTrue);
-      expect(openCodeCalls, 0);
-      expect(apply.message, contains('请使用「转换」'));
+        final apply = await sync.applyResourceFromCache(
+          AgentResourceKind.skill,
+        );
+        expect(apply.ok, isTrue);
+        expect(openCodeCalls, 0);
+        expect(apply.message, contains('请使用「转换」'));
 
-      final convert = await sync.convertResourceToAllTargets(
-        AgentResourceKind.skill,
-      );
-      expect(convert.ok, isTrue);
-      expect(openCodeCalls, 1);
-      expect(convert.message, contains('Open Code'));
-    });
+        final convert = await sync.convertResourceToAllTargets(
+          AgentResourceKind.skill,
+        );
+        expect(convert.ok, isTrue);
+        expect(openCodeCalls, 1);
+        expect(convert.message, contains('Open Code'));
+      }),
+    );
 
-    test('批量一键转换包含 Skill 到 Codex', () async {
-      var codexSkillCalls = 0;
-      var openCodeSkillCalls = 0;
-      final sync = SkillSyncService(
-        loadConfig: () async => WebDavConfig.empty,
-        skillConverter: _RecordingCodexSkillConverter(
-          () => codexSkillCalls += 1,
-        ),
-        agentsConverter: _NoopAgentsConverter(),
-        hooksConverter: _NoopHooksConverter(),
-        openCodeConverter: _RecordingOpenCodeConverter(
-          () => openCodeSkillCalls += 1,
-        ),
-      );
+    test(
+      '批量一键转换包含 Skill 到 Codex',
+      () => _withSkills(() async {
+        var codexSkillCalls = 0;
+        var openCodeSkillCalls = 0;
+        final sync = SkillSyncService(
+          loadConfig: () async => WebDavConfig.empty,
+          skillConverter: _RecordingCodexSkillConverter(
+            () => codexSkillCalls += 1,
+          ),
+          agentsConverter: _NoopAgentsConverter(),
+          hooksConverter: _NoopHooksConverter(),
+          openCodeConverter: _RecordingOpenCodeConverter(
+            () => openCodeSkillCalls += 1,
+          ),
+        );
 
-      final result = await sync.convertAllFromCursor();
+        final result = await sync.convertAllFromCursor();
 
-      expect(result.ok, isTrue);
-      expect(codexSkillCalls, 1);
-      expect(openCodeSkillCalls, 1);
-      expect(result.message, contains('Codex'));
-      expect(result.message, contains('Open Code'));
-    });
+        expect(result.ok, isTrue);
+        expect(codexSkillCalls, 1);
+        expect(openCodeSkillCalls, 1);
+        expect(result.message, contains('Codex'));
+        expect(result.message, contains('Open Code'));
+      }),
+    );
   });
 }
 

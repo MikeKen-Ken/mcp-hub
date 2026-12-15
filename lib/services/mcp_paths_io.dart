@@ -1,12 +1,24 @@
+import 'dart:async';
 import 'dart:io';
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:path/path.dart' as p;
 
 /// Cursor / Codex config paths and Hub data directories.
 abstract final class McpPaths {
+  static final _profileKey = Object();
+
+  /// Scope all conversion paths to one test, including Windows local app data.
+  @visibleForTesting
+  static T withProfile<T>(Directory home, T Function() run) =>
+      runZoned(run, zoneValues: {_profileKey: home.absolute.path});
+
   static String get _userProfile {
     final fromEnv =
-        Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'];
+        Zone.current[_profileKey] as String? ??
+        Platform.environment['USERPROFILE'] ??
+        Platform.environment['HOME'];
     if (fromEnv != null && fromEnv.isNotEmpty) return fromEnv;
     return Directory.current.path;
   }
@@ -206,7 +218,9 @@ abstract final class McpPaths {
 
   /// 豆包电脑版数据目录（Windows：`%LOCALAPPDATA%\Doubao\User Data\Default`）。
   static String get _doubaoUserDataDirectory {
-    final localAppData = Platform.environment['LOCALAPPDATA'];
+    final localAppData = Zone.current[_profileKey] == null
+        ? Platform.environment['LOCALAPPDATA']
+        : null;
     final base = (localAppData != null && localAppData.isNotEmpty)
         ? localAppData
         : p.join(_userProfile, 'AppData', 'Local');
