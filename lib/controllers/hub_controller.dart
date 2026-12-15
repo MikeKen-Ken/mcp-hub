@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
@@ -28,6 +29,7 @@ import '../services/mcp_repo_post_pull.dart';
 import '../services/mcp_repo_service.dart';
 import '../models/mcp_server_runtime_info.dart';
 import '../services/mcp_server_runtime_resolver.dart';
+import '../services/platform_formats_exporter.dart';
 import '../services/repo_name.dart';
 import '../webdav/catalog_sync_document.dart';
 import '../webdav/catalog_sync_mapper.dart';
@@ -308,6 +310,7 @@ class HubController extends ChangeNotifier {
     await _syncHubMcpHost();
     await autoStartEnabledServers();
     await autoConfigBackup.initialize();
+    unawaited(_exportPlatformFormats());
     unawaited(changeDiff.refreshUncommittedBadge());
     if (webDavConfig.enabled &&
         webDavConfig.autoPull &&
@@ -1528,6 +1531,21 @@ class HubController extends ChangeNotifier {
     ];
     await _ensureBuiltInHubMcp(persist: false);
     await _persist();
+  }
+
+  Future<void> _exportPlatformFormats() async {
+    try {
+      var version = 'unknown';
+      try {
+        final info = await PackageInfo.fromPlatform();
+        if (info.version.trim().isNotEmpty) {
+          version = info.version.trim();
+        }
+      } catch (_) {}
+      await PlatformFormatsExporter.export(appVersion: version);
+    } catch (_) {
+      // 契约元数据刷新失败不影响 Hub 主流程。
+    }
   }
 
   Future<void> _persist({bool scheduleRemote = true}) async {

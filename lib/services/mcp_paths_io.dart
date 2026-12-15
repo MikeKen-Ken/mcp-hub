@@ -33,6 +33,10 @@ abstract final class McpPaths {
   static String get operationLogsPath =>
       p.join(hubDataRoot, 'operation_logs.json');
 
+  /// 平台配置格式与转换能力契约（只读导出，供外部雷达/诊断工具读取，不含密钥）。
+  static String get platformFormatsPath =>
+      p.join(hubDataRoot, 'platform-formats.json');
+
   static String get snapshotsRoot => p.join(hubDataRoot, 'snapshots');
 
   static String get lastSyncBaselineZipPath =>
