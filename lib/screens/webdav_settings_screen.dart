@@ -159,14 +159,8 @@ class _WebDavSettingsScreenState extends State<WebDavSettingsScreen> {
                     ),
                     SegmentedButton<AppLanguage>(
                       segments: const [
-                        ButtonSegment(
-                          value: AppLanguage.zh,
-                          label: Text('中文'),
-                        ),
-                        ButtonSegment(
-                          value: AppLanguage.en,
-                          label: Text('EN'),
-                        ),
+                        ButtonSegment(value: AppLanguage.zh, label: Text('中文')),
+                        ButtonSegment(value: AppLanguage.en, label: Text('EN')),
                       ],
                       selected: {AppLocale.current},
                       onSelectionChanged: (selected) async {
@@ -197,198 +191,188 @@ class _WebDavSettingsScreenState extends State<WebDavSettingsScreen> {
             ),
             const SizedBox(height: 12),
           ],
-            Card(
-              child: SwitchListTile(
-                title: Text(tr('启用 WebDAV 下载/上传', 'Enable WebDAV Download/Upload')),
-                subtitle: Text(
-                  tr(
-                    '连接配置仅保存在本机，密码绝不会上传',
-                    'Connection settings stay on this computer; the password is never uploaded',
+          Card(
+            child: SwitchListTile(
+              title: Text(
+                tr('启用 WebDAV 下载/上传', 'Enable WebDAV Download/Upload'),
+              ),
+              subtitle: Text(
+                tr(
+                  '连接配置仅保存在本机，密码绝不会上传',
+                  'Connection settings stay on this computer; the password is never uploaded',
+                ),
+              ),
+              value: _enabled,
+              onChanged: (v) => setState(() => _enabled = v),
+            ),
+          ),
+          if (_enabled) ...[
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _urlController,
+              decoration: InputDecoration(
+                labelText: tr('服务器地址', 'Server URL'),
+                hintText: 'https://dav.jianguoyun.com/dav/',
+                border: const OutlineInputBorder(),
+              ),
+              validator: (v) {
+                if (!_enabled) return null;
+                if (v == null || v.trim().isEmpty) {
+                  return tr('请输入服务器地址', 'Enter a server URL');
+                }
+                return null;
+              },
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _userController,
+              decoration: InputDecoration(
+                labelText: tr('用户名', 'Username'),
+                border: const OutlineInputBorder(),
+              ),
+              validator: (v) {
+                if (!_enabled) return null;
+                if (v == null || v.trim().isEmpty) {
+                  return tr('请输入用户名', 'Enter a username');
+                }
+                return null;
+              },
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _passController,
+              obscureText: _obscurePassword,
+              decoration: InputDecoration(
+                labelText: tr('密码 / 应用专用密码', 'Password / App Password'),
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  onPressed: () =>
+                      setState(() => _obscurePassword = !_obscurePassword),
+                  icon: Icon(
+                    _obscurePassword
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
                   ),
                 ),
-                value: _enabled,
-                onChanged: (v) => setState(() => _enabled = v),
+              ),
+              validator: (v) {
+                if (!_enabled) return null;
+                if (v == null || v.isEmpty) {
+                  return tr('请输入密码', 'Enter a password');
+                }
+                return null;
+              },
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _pathController,
+              decoration: InputDecoration(
+                labelText: tr('远端目录', 'Remote directory'),
+                hintText: WebDavConfig.defaultRemotePath,
+                border: const OutlineInputBorder(),
               ),
             ),
-            if (_enabled) ...[
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: _urlController,
-                decoration: InputDecoration(
-                  labelText: tr('服务器地址', 'Server URL'),
-                  hintText: 'https://dav.jianguoyun.com/dav/',
-                  border: const OutlineInputBorder(),
-                ),
-                validator: (v) {
-                  if (!_enabled) return null;
-                  if (v == null || v.trim().isEmpty) {
-                    return tr('请输入服务器地址', 'Enter a server URL');
-                  }
-                  return null;
-                },
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: _userController,
-                decoration: InputDecoration(
-                  labelText: tr('用户名', 'Username'),
-                  border: const OutlineInputBorder(),
-                ),
-                validator: (v) {
-                  if (!_enabled) return null;
-                  if (v == null || v.trim().isEmpty) {
-                    return tr('请输入用户名', 'Enter a username');
-                  }
-                  return null;
-                },
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: _passController,
-                obscureText: _obscurePassword,
-                decoration: InputDecoration(
-                  labelText: tr('密码 / 应用专用密码', 'Password / App Password'),
-                  border: const OutlineInputBorder(),
-                  suffixIcon: IconButton(
-                    onPressed: () =>
-                        setState(() => _obscurePassword = !_obscurePassword),
-                    icon: Icon(
-                      _obscurePassword
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off_outlined,
-                    ),
-                  ),
-                ),
-                validator: (v) {
-                  if (!_enabled) return null;
-                  if (v == null || v.isEmpty) {
-                    return tr('请输入密码', 'Enter a password');
-                  }
-                  return null;
-                },
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _pathController,
-                decoration: InputDecoration(
-                  labelText: tr('远端目录', 'Remote directory'),
-                  hintText: WebDavConfig.defaultRemotePath,
-                  border: const OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 8),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(tr('变更后自动上传', 'Upload changes automatically')),
-                subtitle: Text(
-                  tr(
-                    '将 MCP 清单打包为 catalog.zip 并覆盖远端副本',
-                    'Package the MCP catalog as catalog.zip and replace the remote copy',
-                  ),
-                ),
-                value: _autoSync,
-                onChanged: (v) => setState(() => _autoSync = v),
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(
-                  tr('启动与定时自动合并', 'Merge automatically on startup / schedule'),
-                ),
-                subtitle: Text(
-                  tr(
-                    '下载 catalog.zip 并与本地合并，不整包覆盖',
-                    'Download catalog.zip and merge it with local data without replacing the whole package',
-                  ),
-                ),
-                value: _autoPull,
-                onChanged: (v) => setState(() => _autoPull = v),
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(
-                  tr('自动合并间隔：$_pollSeconds 秒', 'Merge interval: ${_pollSeconds}s'),
-                ),
-                subtitle: Slider(
-                  min: WebDavConfig.minPollIntervalSeconds.toDouble(),
-                  max: WebDavConfig.maxPollIntervalSeconds.toDouble(),
-                  divisions: 9,
-                  value: _pollSeconds.toDouble(),
-                  label: '${_pollSeconds}s',
-                  onChanged: (v) => setState(() => _pollSeconds = v.round()),
-                ),
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(
-                  tr(
-                    '自动上传防抖：$_pushDebounceSeconds 秒',
-                    'Upload debounce: ${_pushDebounceSeconds}s',
-                  ),
-                ),
-                subtitle: Slider(
-                  min: WebDavConfig.minPushDebounceSeconds.toDouble(),
-                  max: WebDavConfig.maxPushDebounceSeconds.toDouble(),
-                  divisions: 11,
-                  value: _pushDebounceSeconds.toDouble(),
-                  label: '${_pushDebounceSeconds}s',
-                  onChanged: (v) =>
-                      setState(() => _pushDebounceSeconds = v.round()),
-                ),
-              ),
-              const SizedBox(height: 8),
-              OutlinedButton.icon(
-                onPressed: _testing ? null : _testConnection,
-                icon: _testing
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.wifi_tethering),
-                label: Text(tr('测试连接', 'Test connection')),
-              ),
-              if (_testResult != null) ...[
-                const SizedBox(height: 8),
-                Text(_testResult!),
-              ],
-              const SizedBox(height: 12),
-              Text(
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(tr('变更后自动上传', 'Upload changes automatically')),
+              subtitle: Text(
                 tr(
-                  '下载/上传对 MCP 清单与 Skill / Command / Rule / Hook 使用固定名压缩包'
-                      '（catalog.zip、skills.zip、commands.zip、rules.zip、hooks.zip），不会按日期堆积。\n'
-                      '上传时写入版本时间：清单取 catalog.json 的 updatedAt，资源包写入上传时间；旧压缩包回退读取 WebDAV 文件修改时间。\n'
-                      '「下载」会覆盖对应缓存或清单；「合并」会与本地数据合并（清单三路合并，资源覆盖同名并保留本地多余项）。\n'
-                      '永不传输：WebDAV 密码、本机路径、cwd、env 密钥、MCP 开关状态以及内置 hubMCP。\n'
-                      '旧版 catalog.json 与 {skills|commands|rules|hooks}/cursor/ 目录仅在压缩包不存在时回退读取。\n'
-                      '迁移新电脑步骤：配置同一 WebDAV → 下载或合并 MCP 清单 → 下载 Agent 配置到缓存 → 应用到 Cursor → 按需克隆仓库或写入客户端配置。',
-                  'Downloads/uploads use fixed-name packages for the MCP catalog and Skill / Command / Rule / Hook resources '
-                      '(catalog.zip, skills.zip, commands.zip, rules.zip, hooks.zip); files do not accumulate by date.\n'
-                      'Uploads include version timestamps: the catalog uses catalog.json updatedAt; resource packages include '
-                      'their upload time. Older packages fall back to the WebDAV file modification time.\n'
-                      'Download replaces the corresponding cache or catalog; Merge combines it with local data '
-                      '(catalogs use a three-way merge; resources replace matching items and keep local extras).\n'
-                      'Never transferred: WebDAV password, local paths, cwd, environment secrets, MCP enabled state, or built-in hubMCP.\n'
-                      'Legacy catalog.json and {skills|commands|rules|hooks}/cursor/ directories are read only when packages are absent.\n'
-                      'To move to another computer: configure the same WebDAV → download or merge the catalog → '
-                      'download Agent configuration to the cache → apply it to Cursor → clone repositories or write client configuration as needed.',
+                  '将 MCP 清单打包为 catalog.zip 并覆盖远端副本',
+                  'Package the MCP catalog as catalog.zip and replace the remote copy',
                 ),
-                style: Theme.of(context).textTheme.bodySmall,
               ),
-            ],
-            const SizedBox(height: 20),
-            FilledButton(
-              onPressed: _saving ? null : _save,
-              child: _saving
+              value: _autoSync,
+              onChanged: (v) => setState(() => _autoSync = v),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(
+                tr('启动与定时自动合并', 'Merge automatically on startup / schedule'),
+              ),
+              subtitle: Text(
+                tr(
+                  '下载 catalog.zip 并与本地合并，不整包覆盖',
+                  'Download catalog.zip and merge it with local data without replacing the whole package',
+                ),
+              ),
+              value: _autoPull,
+              onChanged: (v) => setState(() => _autoPull = v),
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(
+                tr(
+                  '自动合并间隔：$_pollSeconds 秒',
+                  'Merge interval: ${_pollSeconds}s',
+                ),
+              ),
+              subtitle: Slider(
+                min: WebDavConfig.minPollIntervalSeconds.toDouble(),
+                max: WebDavConfig.maxPollIntervalSeconds.toDouble(),
+                divisions: 9,
+                value: _pollSeconds.toDouble(),
+                label: '${_pollSeconds}s',
+                onChanged: (v) => setState(() => _pollSeconds = v.round()),
+              ),
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(
+                tr(
+                  '自动上传防抖：$_pushDebounceSeconds 秒',
+                  'Upload debounce: ${_pushDebounceSeconds}s',
+                ),
+              ),
+              subtitle: Slider(
+                min: WebDavConfig.minPushDebounceSeconds.toDouble(),
+                max: WebDavConfig.maxPushDebounceSeconds.toDouble(),
+                divisions: 11,
+                value: _pushDebounceSeconds.toDouble(),
+                label: '${_pushDebounceSeconds}s',
+                onChanged: (v) =>
+                    setState(() => _pushDebounceSeconds = v.round()),
+              ),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: _testing ? null : _testConnection,
+              icon: _testing
                   ? const SizedBox(
-                      width: 18,
-                      height: 18,
+                      width: 16,
+                      height: 16,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : Text(tr('保存', 'Save')),
+                  : const Icon(Icons.wifi_tethering),
+              label: Text(tr('测试连接', 'Test connection')),
+            ),
+            if (_testResult != null) ...[
+              const SizedBox(height: 8),
+              Text(_testResult!),
+            ],
+            const SizedBox(height: 12),
+            Text(
+              tr(
+                '在新电脑上设置同一 WebDAV，选择「下载 Hub 配置」。手动上传和下载包括服务开关、启动选项、路径、Hub 偏好、客户端资源与插件。WebDAV 设置、内置 hubMCP 和 MCP 环境变量值不上传。缺少的值在同步中心补填。合并与自动同步不迁移新增偏好。',
+                'Set up WebDAV locally and choose Download Hub configuration. Manual transfers include server flags, paths, preferences, client files and plugins. WebDAV settings, built-in hubMCP and environment values stay local. Fill missing values in Sync. Merge and automatic sync exclude new preferences.',
+              ),
+              style: Theme.of(context).textTheme.bodySmall,
             ),
           ],
-        ),
-      );
+          const SizedBox(height: 20),
+          FilledButton(
+            onPressed: _saving ? null : _save,
+            child: _saving
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Text(tr('保存', 'Save')),
+          ),
+        ],
+      ),
+    );
 
     if (widget.embedded) return formBody;
     return Scaffold(

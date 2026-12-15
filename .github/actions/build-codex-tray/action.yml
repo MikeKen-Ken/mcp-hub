@@ -1,0 +1,27 @@
+name: Build Codex tray companion
+description: Build the Windows-only tray from a pinned upstream checkout
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: codex-tweaks/codex-tweaks
+        ref: 49136d234cec07053b11257322f5cd061f9d4937 # v3.5.13
+        path: tray-source
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: tray-source/backend/go.mod
+        cache-dependency-path: tray-source/backend/go.sum
+    - uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: 10.0.x
+    - name: Compile and validate the bundled tray
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $src = Join-Path $env:GITHUB_WORKSPACE 'tray-source'
+        git -C $src apply "$env:GITHUB_ACTION_PATH/tray.patch"
+        if ($LASTEXITCODE) { throw 'Tray patch does not match pinned sources' }
+        & "$src/scripts/build-windows.ps1" -Version 3.5.13 -RuntimeIdentifiers win-x64
+        & "$env:GITHUB_ACTION_PATH/bundle.ps1" -Source $src -Release "$env:GITHUB_WORKSPACE/build/windows/x64/runner/Release"

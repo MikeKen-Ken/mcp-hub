@@ -1,4 +1,6 @@
 import 'dart:convert';
+import '../../common/portable_json.dart';
+import '../../common/sync_pack_filter.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -147,6 +149,10 @@ abstract final class AntigravityConfigSync {
     required Set<String> excludedFileNames,
     required List<String> excludedSuffixes,
   }) {
+    if (relativeSegments.isNotEmpty &&
+        SyncPackFilter.shouldSkipFileName(relativeSegments.last)) {
+      return true;
+    }
     if (relativeSegments.isEmpty) return false;
     final dirLimit = isDirectory
         ? relativeSegments.length
@@ -181,7 +187,8 @@ abstract final class AntigravityConfigSync {
 
   static Future<bool> _hasAnyIncludedFile(
     String dirPath,
-    bool Function(List<String> segments, {required bool isDirectory}) isExcluded,
+    bool Function(List<String> segments, {required bool isDirectory})
+    isExcluded,
   ) async {
     final dir = Directory(dirPath);
     if (!await dir.exists()) return false;
@@ -197,17 +204,13 @@ abstract final class AntigravityConfigSync {
   static String sanitizeConfigJsonForExport(String raw) {
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) return raw;
-      final root = _stringKeyMap(decoded);
-      final userSettings = root['userSettings'];
-      if (userSettings is Map) {
-        final copy = _stringKeyMap(userSettings);
-        copy.remove('remoteControlHostname');
-        root['userSettings'] = copy;
+      if (decoded is! Map) {
+        throw const FormatException('Invalid Antigravity config');
       }
-      return const JsonEncoder.withIndent('  ').convert(root);
-    } catch (_) {
-      return raw;
+      PortableJson.filter(decoded, const {});
+      return const JsonEncoder.withIndent('  ').convert(decoded);
+    } on FormatException {
+      throw const FormatException('Invalid Antigravity config');
     }
   }
 
@@ -216,31 +219,16 @@ abstract final class AntigravityConfigSync {
     required String sourceRaw,
     String? existingTargetRaw,
   }) {
-    if (existingTargetRaw == null || existingTargetRaw.trim().isEmpty) {
-      return sourceRaw;
+    final incoming = jsonDecode(sourceRaw);
+    final existing =
+        existingTargetRaw == null || existingTargetRaw.trim().isEmpty
+        ? {}
+        : jsonDecode(existingTargetRaw);
+    if (incoming is! Map || existing is! Map) {
+      throw const FormatException('Invalid Antigravity config');
     }
-    try {
-      final incomingDecoded = jsonDecode(sourceRaw);
-      final existingDecoded = jsonDecode(existingTargetRaw);
-      if (incomingDecoded is! Map || existingDecoded is! Map) {
-        return sourceRaw;
-      }
-      final incoming = _stringKeyMap(incomingDecoded);
-      final existing = _stringKeyMap(existingDecoded);
-      final existingSettings = existing['userSettings'];
-      if (existingSettings is Map &&
-          existingSettings.containsKey('remoteControlHostname')) {
-        final nextSettings = incoming['userSettings'] is Map
-            ? _stringKeyMap(incoming['userSettings'] as Map)
-            : <String, dynamic>{};
-        nextSettings['remoteControlHostname'] =
-            existingSettings['remoteControlHostname'];
-        incoming['userSettings'] = nextSettings;
-      }
-      return const JsonEncoder.withIndent('  ').convert(incoming);
-    } catch (_) {
-      return sourceRaw;
-    }
+    PortableJson.filter(incoming, existing);
+    return const JsonEncoder.withIndent('  ').convert(incoming);
   }
 
   /// 深度合并两份 `config.json`（保留双方不冲突的配置项，冲突键以 [incomingRaw] 为准）。
@@ -359,7 +347,10 @@ abstract final class AntigravityConfigSync {
   }) async {
     final source = Directory(sourceDir);
     if (!await source.exists()) return;
-    await for (final entity in source.list(recursive: true, followLinks: false)) {
+    await for (final entity in source.list(
+      recursive: true,
+      followLinks: false,
+    )) {
       if (entity is! File) continue;
       final relParts = p.split(p.relative(entity.path, from: source.path));
       if (isExcluded(relParts, isDirectory: false)) continue;
@@ -384,7 +375,9 @@ abstract final class AntigravityConfigSync {
 
     final srcConfig = File(p.join(sourceConfigBundleDir, configJsonRelative));
     if (await srcConfig.exists()) {
-      final destConfig = File(p.join(targetConfigBundleDir, configJsonRelative));
+      final destConfig = File(
+        p.join(targetConfigBundleDir, configJsonRelative),
+      );
       await destConfig.parent.create(recursive: true);
       final incoming = await srcConfig.readAsString();
       final next = await destConfig.exists()
@@ -421,7 +414,9 @@ abstract final class AntigravityConfigSync {
 
     var configChanged = false;
     String? nextConfigJson;
-    final cachedConfig = File(p.join(sourceConfigBundleDir, configJsonRelative));
+    final cachedConfig = File(
+      p.join(sourceConfigBundleDir, configJsonRelative),
+    );
     if (await cachedConfig.exists()) {
       final dest = File(layout.configJsonPath);
       final existing = await dest.exists() ? await dest.readAsString() : null;
@@ -646,7 +641,10 @@ abstract final class AntigravityConfigSync {
       final dir = Directory(spec.dirPath);
       if (!await dir.exists()) continue;
       final files = <({String relPosix, File file})>[];
-      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      await for (final entity in dir.list(
+        recursive: true,
+        followLinks: false,
+      )) {
         if (entity is! File) continue;
         final relParts = p.split(p.relative(entity.path, from: dir.path));
         if (spec.isExcluded(relParts, isDirectory: false)) continue;
@@ -672,7 +670,10 @@ abstract final class AntigravityConfigSync {
     if (!await source.exists()) return 0;
 
     var copied = 0;
-    await for (final entity in source.list(recursive: true, followLinks: false)) {
+    await for (final entity in source.list(
+      recursive: true,
+      followLinks: false,
+    )) {
       if (entity is! File) continue;
       final relParts = p.split(p.relative(entity.path, from: source.path));
       if (isExcluded(relParts, isDirectory: false)) continue;

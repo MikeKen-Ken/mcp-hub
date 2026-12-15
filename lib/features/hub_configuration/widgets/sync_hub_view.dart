@@ -9,6 +9,8 @@ import '../../../features/change_diff/change_diff.dart';
 import '../../../features/operation_logs/operation_logs.dart';
 import '../../../features/skill_sync/skill_sync.dart';
 import '../../../services/mcp_paths.dart';
+import '../../codex_tweaks/codex_tweaks_card.dart';
+import '../../codex_tweaks/codex_tweaks_sync.dart';
 import 'catalog_sync_card.dart';
 import 'folder_resource_sync_card.dart';
 import 'hub_configuration_bulk_card.dart';
@@ -42,7 +44,10 @@ class SyncHubView extends StatelessWidget {
         icon: Icons.dns_outlined,
         label: tr('MCP 服务', 'MCP Servers'),
         value: tr('${hub.servers.length} 个', '${hub.servers.length}'),
-        subtitle: tr('Antigravity 已写入 ${counts.mcp}', '${counts.mcp} in Antigravity'),
+        subtitle: tr(
+          'Antigravity 已写入 ${counts.mcp}',
+          '${counts.mcp} in Antigravity',
+        ),
         accentColor: scheme.primary,
         onTap: onOpenMcp,
       ),
@@ -57,9 +62,7 @@ class SyncHubView extends StatelessWidget {
       _KpiTile(
         icon: Icons.cloud_done_outlined,
         label: tr('WebDAV 云端', 'WebDAV Sync'),
-        value: hub.isWebDavReady
-            ? tr('已就绪', 'Ready')
-            : tr('未启用', 'Not set'),
+        value: hub.isWebDavReady ? tr('已就绪', 'Ready') : tr('未启用', 'Not set'),
         subtitle: hub.isWebDavReady
             ? tr('支持下载 / 合并 / 上传', 'Download · Merge · Upload')
             : tr('点击配置服务器', 'Click to configure'),
@@ -71,7 +74,9 @@ class SyncHubView extends StatelessWidget {
       _KpiTile(
         icon: Icons.history,
         label: tr('最近操作', 'Latest Activity'),
-        value: latestLog == null ? tr('暂无记录', 'No activity') : latestLog.status.label,
+        value: latestLog == null
+            ? tr('暂无记录', 'No activity')
+            : latestLog.status.label,
         subtitle: latestLog == null
             ? tr('点击打开日志中心', 'Click to open logs')
             : '${latestLog.action} · ${latestLog.formattedTime.substring(5, 16)}',
@@ -192,9 +197,22 @@ class SyncHubView extends StatelessWidget {
               },
             ),
             const SizedBox(height: 20),
-            SectionHeader(tr('Antigravity 专属插件（跨电脑同步）', 'Antigravity Plugins (Cross-PC Sync)')),
+            SectionHeader(
+              tr(
+                'Antigravity 专属插件（跨电脑同步）',
+                'Antigravity Plugins (Cross-PC Sync)',
+              ),
+            ),
             const SizedBox(height: 10),
             AntigravityPluginsSyncCard(onInspectChanges: onOpenChanges),
+            if (CodexTweaksSync.windowsRoot() != null) ...[
+              const SizedBox(height: 20),
+              SectionHeader(
+                tr('Codex Tweaks 插件（跨电脑同步）', 'Codex Tweaks (Cross-PC Sync)'),
+              ),
+              const SizedBox(height: 10),
+              const CodexTweaksCard(),
+            ],
             const SizedBox(height: 16),
             Text(
               tr(

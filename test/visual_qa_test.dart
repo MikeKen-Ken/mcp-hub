@@ -13,6 +13,7 @@ Future<void> _capture(GlobalKey key, String name) async {
       key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
   final image = await boundary.toImage(pixelRatio: 1);
   final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+  image.dispose();
   final file = File('build/visual_qa/$name.png');
   await file.parent.create(recursive: true);
   await file.writeAsBytes(bytes!.buffer.asUint8List());
@@ -38,6 +39,6 @@ void main() {
       ),
     );
     await tester.pump();
-    await _capture(key, 'home');
+    await tester.runAsync(() => _capture(key, 'home'));
   });
 }

@@ -1,0 +1,58 @@
+diff --git a/windows/CodexTweaks.Windows/App.xaml.cs b/windows/CodexTweaks.Windows/App.xaml.cs
+--- a/windows/CodexTweaks.Windows/App.xaml.cs
++++ b/windows/CodexTweaks.Windows/App.xaml.cs
+@@ -60,8 +60,16 @@ public partial class App : Microsoft.UI.Xaml.Application
+                 _trayIcon = null;
+                 Log($"Tray initialization failed; close will exit normally: {exception}");
+             }
+-            _window.Activate();
+-            Log("Window activated.");
++            if (_trayIcon is not null && Program.TrayOnly)
++            {
++                _window.StartInTray();
++                Log("Started in the notification area.");
++            }
++            else
++            {
++                _window.Activate();
++                Log("Window activated.");
++            }
+
+             Volatile.Write(ref _mainDispatcher, DispatcherQueue.GetForCurrentThread());
+             if (Interlocked.Exchange(ref _pendingActivation, 0) != 0)
+diff --git a/windows/CodexTweaks.Windows/MainWindow.xaml.cs b/windows/CodexTweaks.Windows/MainWindow.xaml.cs
+--- a/windows/CodexTweaks.Windows/MainWindow.xaml.cs
++++ b/windows/CodexTweaks.Windows/MainWindow.xaml.cs
+@@ -147,7 +147,11 @@ public sealed partial class MainWindow : Window
+         ShellNavigation.OpenPaneLength = Tokens.NavigationWidth;
+     }
+
+-    private async void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
++    internal void StartInTray() => StartBackend();
++
++    private void MainWindow_Activated(object sender, WindowActivatedEventArgs args) => StartBackend();
++
++    private async void StartBackend()
+     {
+         if (_started)
+         {
+diff --git a/windows/CodexTweaks.Windows/Program.cs b/windows/CodexTweaks.Windows/Program.cs
+--- a/windows/CodexTweaks.Windows/Program.cs
++++ b/windows/CodexTweaks.Windows/Program.cs
+@@ -7,6 +7,8 @@ internal static class Program
+ {
+     private static AppInstance? _mainInstance;
+
++    internal static bool TrayOnly => Environment.GetCommandLineArgs().Contains("--tray");
++
+     [STAThread]
+     private static void Main(string[] args)
+     {
+@@ -26,6 +28,7 @@ internal static class Program
+             var mainInstance = AppInstance.FindOrRegisterForKey("CodexTweaks.Main");
+             if (!mainInstance.IsCurrent)
+             {
++                if (TrayOnly) return false;
+                 var activationArguments = currentInstance.GetActivatedEventArgs();
+                 Task.Run(async () =>
+                         await mainInstance.RedirectActivationToAsync(activationArguments))

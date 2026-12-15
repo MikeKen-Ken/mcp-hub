@@ -23,6 +23,7 @@ class HubConfigurationSession extends ChangeNotifier {
     this._logRecorder,
     this._prefetchRemoteIndex,
     this._onUploadSucceeded,
+    this.portable,
     this._onDownloadOrMergeCompleted,
   });
 
@@ -37,17 +38,28 @@ class HubConfigurationSession extends ChangeNotifier {
   final Future<void> Function()? _onUploadSucceeded;
   final Future<void> Function()? _onDownloadOrMergeCompleted;
 
+  final Future<HubConfigurationResult> Function(bool, HubConfigurationResult)?
+  portable;
   bool busy = false;
+  bool downloading = false;
 
   Future<HubConfigurationResult> download() async {
     final result = await _run(
       actionName: tr('下载 Hub 配置', 'Download Hub configuration'),
-      action: () => downloadHubConfigurationPacks(
-        webDav: _webDav,
-        skillSync: _skillSync,
-        antigravityPlugins: _antigravityPlugins,
-        beforeSync: _prefetchRemoteIndex,
-      ),
+      action: () async {
+        downloading = true;
+        try {
+          final base = await downloadHubConfigurationPacks(
+            webDav: _webDav,
+            skillSync: _skillSync,
+            antigravityPlugins: _antigravityPlugins,
+            beforeSync: _prefetchRemoteIndex,
+          );
+          return portable == null ? base : await portable!(false, base);
+        } finally {
+          downloading = false;
+        }
+      },
     );
     if (result.ok) {
       unawaited(_onDownloadOrMergeCompleted?.call() ?? Future<void>.value());
@@ -74,12 +86,15 @@ class HubConfigurationSession extends ChangeNotifier {
   Future<HubConfigurationResult> upload() async {
     final result = await _run(
       actionName: tr('上传 Hub 配置', 'Upload Hub configuration'),
-      action: () => uploadHubConfigurationPacks(
-        webDav: _webDav,
-        skillSync: _skillSync,
-        antigravityPlugins: _antigravityPlugins,
-        beforeSync: _prefetchRemoteIndex,
-      ),
+      action: () async {
+        final base = await uploadHubConfigurationPacks(
+          webDav: _webDav,
+          skillSync: _skillSync,
+          antigravityPlugins: _antigravityPlugins,
+          beforeSync: _prefetchRemoteIndex,
+        );
+        return portable == null ? base : await portable!(true, base);
+      },
     );
     if (result.ok) {
       unawaited(_onUploadSucceeded?.call() ?? Future<void>.value());
@@ -97,18 +112,25 @@ class HubConfigurationSession extends ChangeNotifier {
             'Hub configuration (Catalog + Folders + Antigravity)',
           )
         : tr('Hub 配置（MCP 清单 + 文件夹资源）', 'Hub configuration (Catalog + Folders)');
+    if (busy) {
+      return HubConfigurationResult(
+        ok: false,
+        message: tr('同步进行中', 'Sync in progress'),
+      );
+    }
     if (!_ensureReady()) {
       final msg =
-          _currentMessage() ?? tr('请先配置并启用 WebDAV', 'Enable and configure WebDAV first');
+          _currentMessage() ??
+          tr('请先配置并启用 WebDAV', 'Enable and configure WebDAV first');
       final result = HubConfigurationResult(ok: false, message: msg);
       unawaited(
         _logRecorder?.record(
-          category: OperationLogCategory.sync,
-          action: actionName,
-          target: targetLabel,
-          ok: false,
-          message: msg,
-        ) ??
+              category: OperationLogCategory.sync,
+              action: actionName,
+              target: targetLabel,
+              ok: false,
+              message: msg,
+            ) ??
             Future<void>.value(),
       );
       return result;

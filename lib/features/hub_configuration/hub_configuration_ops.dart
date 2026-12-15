@@ -98,7 +98,7 @@ Future<HubConfigurationResult> uploadHubConfigurationPacks({
   return runHubConfigurationPacks(
     beforeSync: beforeSync,
     catalog: () async {
-      await webDav.pushNow();
+      await webDav.pushNow(skipEmpty: true);
       return catalogPackOutcome(
         ok: webDav.status == CatalogSyncStatus.success,
         successMessage: webDav.lastOpSkipped
@@ -108,6 +108,7 @@ Future<HubConfigurationResult> uploadHubConfigurationPacks({
       );
     },
     folders: () async {
+      await antigravityPlugins?.refreshLocalPlugins();
       if (antigravityPlugins == null ||
           (antigravityPlugins.selectedDirNames.isEmpty &&
               !antigravityPlugins.hasLocalConfig)) {

@@ -40,7 +40,9 @@ jobs:
   build_windows_zip_x86_64:
     needs: build
     if: ${{ inputs.build_all || inputs.build_windows }}
-    runs-on: windows-2022
+    runs-on: windows-2025
+    permissions:
+      contents: read
 
     steps:
       - name: Fix long file paths
@@ -70,8 +72,13 @@ jobs:
       - name: Dependencies
         run: flutter pub get
 
+      - name: Test Hub including portable sync
+        run: flutter test --no-pub -r expanded
+
       - name: Compile for Windows
         run: flutter build windows
+
+      - uses: ./.github/actions/build-codex-tray
 
       - name: Zip compiled files
         run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath McpHub.zip

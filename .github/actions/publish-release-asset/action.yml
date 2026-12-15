@@ -80,7 +80,7 @@ runs:
           exit 0
         fi
 
-        ARGS=(release create "$TAG" --repo "$REPO" --title "$TITLE" --notes-file "$NOTES_FILE")
+        ARGS=(release create "$TAG" --target "$SHA" --repo "$REPO" --title "$TITLE" --notes-file "$NOTES_FILE")
         if [ "$DRAFT" = "true" ]; then
           ARGS+=(--draft)
         fi
@@ -113,5 +113,12 @@ runs:
             exit 1
           fi
           echo "Uploading: $spec"
-          gh release upload "$TAG" "$spec" --clobber
+          asset_name="${spec#*#}"
+          upload_dir="$(mktemp -d)"
+          cp "$local_path" "$upload_dir/$asset_name"
+          (
+            cd "$upload_dir"
+            sha256sum "$asset_name" > "$asset_name.sha256"
+            gh release upload "$TAG" "$asset_name" "$asset_name.sha256" --repo "${{ github.repository }}" --clobber
+          )
         done <<< "$ASSETS"

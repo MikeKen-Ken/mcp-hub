@@ -11,6 +11,7 @@ class McpServerEntry {
     this.command,
     this.args = const [],
     this.env = const {},
+    this.envNames = const [],
     this.cwd,
     this.url,
     this.enabled = false,
@@ -29,7 +30,12 @@ class McpServerEntry {
   final List<String> args;
   final Map<String, String> env;
 
-  /// stdio 工作目录（写入 Cursor/Codex；本机字段，不进 WebDAV）
+  /// Names from other devices never become empty runtime overrides.
+  final List<String> envNames;
+  List<String> get requiredEnvNames =>
+      {...envNames, ...env.keys}.toList()..sort();
+
+  /// stdio working directory. Manual Hub migration rebases home paths.
   final String? cwd;
   final String? url;
   final bool enabled;
@@ -59,6 +65,7 @@ class McpServerEntry {
     String? command,
     List<String>? args,
     Map<String, String>? env,
+    List<String>? envNames,
     String? cwd,
     String? url,
     bool? enabled,
@@ -78,6 +85,7 @@ class McpServerEntry {
       command: command ?? this.command,
       args: args ?? this.args,
       env: env ?? this.env,
+      envNames: envNames ?? this.envNames,
       cwd: clearCwd ? null : (cwd ?? this.cwd),
       url: url ?? this.url,
       enabled: enabled ?? this.enabled,
@@ -99,6 +107,7 @@ class McpServerEntry {
     if (command != null) 'command': command,
     if (args.isNotEmpty) 'args': args,
     if (env.isNotEmpty) 'env': env,
+    if (envNames.isNotEmpty) 'envNames': envNames,
     if (cwd != null) 'cwd': cwd,
     if (url != null) 'url': url,
     'enabled': enabled,
@@ -121,6 +130,8 @@ class McpServerEntry {
       args: argsRaw is List
           ? argsRaw.map((e) => e.toString()).toList()
           : const [],
+      envNames:
+          (json['envNames'] as List?)?.whereType<String>().toList() ?? const [],
       env: envRaw is Map
           ? envRaw.map((k, v) => MapEntry(k.toString(), v.toString()))
           : const {},

@@ -172,7 +172,7 @@ class _AddServerScreenState extends State<AddServerScreen> {
               controller: _url,
               decoration: const InputDecoration(
                 labelText: 'URL',
-                hintText: 'http://127.0.0.1:18765/mcp',
+                hintText: 'https://example.com/mcp',
                 border: OutlineInputBorder(),
               ),
             ),

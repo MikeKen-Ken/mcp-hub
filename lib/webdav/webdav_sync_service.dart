@@ -56,7 +56,8 @@ class WebDavSyncService extends ChangeNotifier {
     required bool dataChanged,
     Duration? duration,
     String? error,
-  })? onAutoSyncLogged;
+  })?
+  onAutoSyncLogged;
 
   CatalogSyncStatus status = CatalogSyncStatus.idle;
   String? lastError;
@@ -153,7 +154,11 @@ class WebDavSyncService extends ChangeNotifier {
     await pushNow();
   }
 
-  Future<void> pushNow({bool automatic = false, bool force = false}) async {
+  Future<void> pushNow({
+    bool automatic = false,
+    bool force = false,
+    bool skipEmpty = false,
+  }) async {
     if (_inFlight) return;
     final config = await _loadConfig();
     if (!config.enabled || !config.isConfigured) return;
@@ -172,6 +177,12 @@ class WebDavSyncService extends ChangeNotifier {
     _setStatus(CatalogSyncStatus.syncing);
     try {
       final local = await _loadLocalDocument();
+      if (skipEmpty && local.servers.isEmpty) {
+        lastOpSkipped = true;
+        lastError = null;
+        _setStatus(CatalogSyncStatus.success);
+        return;
+      }
       final doc = CatalogSyncDocument(
         servers: local.servers,
         updatedAt: DateTime.now().millisecondsSinceEpoch,
@@ -192,7 +203,10 @@ class WebDavSyncService extends ChangeNotifier {
             lastOpSkipped = true;
             lastError = null;
             progress = SyncProgress(
-              label: tr('MCP 清单无变动，已跳过上传', 'MCP catalog unchanged; upload skipped'),
+              label: tr(
+                'MCP 清单无变动，已跳过上传',
+                'MCP catalog unchanged; upload skipped',
+              ),
               current: 2,
               total: 2,
             );
@@ -276,7 +290,10 @@ class WebDavSyncService extends ChangeNotifier {
         onAutoSyncLogged?.call(
           action: tr('自动上传 MCP 清单', 'Auto upload MCP catalog'),
           ok: false,
-          message: tr('后台自动上传失败：$error', 'Background auto upload failed: $error'),
+          message: tr(
+            '后台自动上传失败：$error',
+            'Background auto upload failed: $error',
+          ),
           dataChanged: false,
           duration: sw.elapsed,
           error: '$error',
@@ -428,7 +445,9 @@ class WebDavSyncService extends ChangeNotifier {
       );
       lastError = null;
       progress = SyncProgress(
-        label: merge ? tr('合并完成', 'Merge complete') : tr('下载完成', 'Download complete'),
+        label: merge
+            ? tr('合并完成', 'Merge complete')
+            : tr('下载完成', 'Download complete'),
         current: 3,
         total: 3,
       );
@@ -465,7 +484,10 @@ class WebDavSyncService extends ChangeNotifier {
         onAutoSyncLogged?.call(
           action: tr('自动合并 MCP 清单', 'Auto merge MCP catalog'),
           ok: false,
-          message: tr('后台自动合并失败：$error', 'Background auto merge failed: $error'),
+          message: tr(
+            '后台自动合并失败：$error',
+            'Background auto merge failed: $error',
+          ),
           dataChanged: false,
           duration: sw.elapsed,
           error: '$error',

@@ -1,4 +1,10 @@
 import 'dart:async';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../features/hub_configuration/portable_sync.dart';
+import '../features/hub_configuration/tray_settings.dart';
+import '../features/hub_configuration/portable_settings.dart';
+import '../features/hub_configuration/client_resources.dart';
+import '../features/codex_tweaks/codex_tweaks_sync.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -76,26 +82,27 @@ class HubController extends ChangeNotifier {
       versionStore: _packageVersions,
       syncStateStore: _packageSyncStates,
       attemptStore: syncAttempts,
-      onAutoSyncLogged: ({
-        required action,
-        required ok,
-        required message,
-        required dataChanged,
-        duration,
-        error,
-      }) {
-        if (!ok || dataChanged) {
-          unawaited(
-            _logRecorder.recordWebDavCatalog(
-              action: action,
-              ok: ok,
-              message: message,
-              durationMs: duration?.inMilliseconds,
-              trigger: OperationLogTrigger.auto,
-            ),
-          );
-        }
-      },
+      onAutoSyncLogged:
+          ({
+            required action,
+            required ok,
+            required message,
+            required dataChanged,
+            duration,
+            error,
+          }) {
+            if (!ok || dataChanged) {
+              unawaited(
+                _logRecorder.recordWebDavCatalog(
+                  action: action,
+                  ok: ok,
+                  message: message,
+                  durationMs: duration?.inMilliseconds,
+                  trigger: OperationLogTrigger.auto,
+                ),
+              );
+            }
+          },
     );
     webDavSync.addListener(_onWebDavChanged);
     skillSync = SkillSyncService(
@@ -123,6 +130,43 @@ class HubController extends ChangeNotifier {
       webDav: webDavSync,
       skillSync: skillSync,
       antigravityPlugins: antigravityPlugins,
+      portable: (upload, base) async {
+        final root = CodexTweaksSync.windowsRoot();
+        final detected = root != null && await TraySettings.installed();
+        final settings = PortableSettings(p.dirname(McpPaths.hubDataRoot!));
+        final prefs = await SharedPreferences.getInstance();
+        return PortableSync(
+          transfer: _zipTransfer,
+          clients: ClientResources.desktop(
+            skipCodex: root != null && !detected,
+          ),
+          hasCodex: () async => detected,
+          tweaks: root == null
+              ? null
+              : CodexTweaksSync(root, transfer: _zipTransfer),
+          capture: () async => {
+            'ui': PortableSettings.exportUi(prefs, autoConfigBackup.settings),
+            'servers': settings.exportServers(_servers),
+          },
+          restore: (data) async {
+            if (data['servers'] is Map) {
+              final next = settings.restoreServers(_servers, data['servers']);
+              await _catalogStore.save(next);
+              _servers = next;
+              notifyListeners();
+            }
+            if (data['ui'] is Map) {
+              final updated = await PortableSettings.restoreUi(
+                prefs,
+                data['ui'],
+                autoConfigBackup.settings,
+              );
+              await autoConfigBackup.updateSettings(updated);
+              await antigravityPlugins.initialize();
+            }
+          },
+        ).run(webDavConfig, upload, base);
+      },
       ensureReady: _ensureWebDavReadyForManualSync,
       currentMessage: () => _lastMessage,
       setMessage: (message) => _lastMessage = message,
@@ -387,7 +431,8 @@ class HubController extends ChangeNotifier {
     );
     notifyListeners();
     await refreshClientStatus();
-    // 合并后补拉本机已启用且有启动命令的 MCP。
+    // 批量下载仍需恢复开关和路径，避免按旧开关提前执行刚下载的命令。
+    if (hubConfiguration.downloading) return;
     await autoStartEnabledServers();
   }
 
@@ -524,7 +569,9 @@ class HubController extends ChangeNotifier {
     }
     await _logRecorder.record(
       category: OperationLogCategory.mcp,
-      action: enabled ? tr('启用 MCP', 'Enable MCP') : tr('停用 MCP', 'Disable MCP'),
+      action: enabled
+          ? tr('启用 MCP', 'Enable MCP')
+          : tr('停用 MCP', 'Disable MCP'),
       target: id,
       ok: sync.ok,
       message: _lastMessage ?? sync.message,
@@ -819,7 +866,10 @@ class HubController extends ChangeNotifier {
     if (id == HubMcpConstants.serverKey) {
       await hubMcpHost.start();
       _lastMessage = hubMcpHost.isRunning
-          ? tr('hubMCP 已启动：$hubEndpointUrl', 'hubMCP started at $hubEndpointUrl')
+          ? tr(
+              'hubMCP 已启动：$hubEndpointUrl',
+              'hubMCP started at $hubEndpointUrl',
+            )
           : (hubMcpHost.lastError ?? tr('启动失败', 'Failed to start'));
       notifyListeners();
       await _logRecorder.record(
@@ -845,7 +895,8 @@ class HubController extends ChangeNotifier {
         '已启动 ${server.name}（pid ${state.pid}）',
         'Started ${server.name} (pid ${state.pid})',
       ),
-      McpProcessStatus.error => state.lastError ?? tr('启动失败', 'Failed to start'),
+      McpProcessStatus.error =>
+        state.lastError ?? tr('启动失败', 'Failed to start'),
       _ => state.lastError ?? tr('未启动', 'Not started'),
     };
     notifyListeners();
@@ -1033,10 +1084,7 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> syncWebDavNow() async {
-    final action = tr(
-      '同步 MCP 清单（合并并上传）',
-      'Sync MCP catalog (merge & upload)',
-    );
+    final action = tr('同步 MCP 清单（合并并上传）', 'Sync MCP catalog (merge & upload)');
     if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
     final sw = Stopwatch()..start();
     await webDavSync.syncNow();
@@ -1069,10 +1117,7 @@ class HubController extends ChangeNotifier {
     final ok = webDavSync.status == CatalogSyncStatus.success;
     _lastMessage = ok
         ? (webDavSync.lastOpSkipped
-              ? tr(
-                  'MCP 清单无变动，已跳过下载',
-                  'MCP catalog unchanged; download skipped',
-                )
+              ? tr('MCP 清单无变动，已跳过下载', 'MCP catalog unchanged; download skipped')
               : (webDavSync.catalogUploadedAt == null
                     ? tr(
                         '已从 WebDAV 下载并覆盖本机 MCP 清单',
@@ -1131,7 +1176,10 @@ class HubController extends ChangeNotifier {
     _lastMessage = ok
         ? (webDavSync.lastOpSkipped
               ? tr('MCP 清单无变动，已跳过上传', 'MCP catalog unchanged; upload skipped')
-              : tr('已将 MCP 清单压缩包上传到 WebDAV', 'Uploaded the MCP catalog archive to WebDAV'))
+              : tr(
+                  '已将 MCP 清单压缩包上传到 WebDAV',
+                  'Uploaded the MCP catalog archive to WebDAV',
+                ))
         : tr(
             '上传失败：${webDavSync.lastError ?? tr('未知错误', 'Unknown error')}',
             'Upload failed: ${webDavSync.lastError ?? 'Unknown error'}',
@@ -1223,7 +1271,10 @@ class HubController extends ChangeNotifier {
   ) async {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.sync,
-      action: tr('下载 ${resource.label} 到缓存', 'Download ${resource.label} to cache'),
+      action: tr(
+        '下载 ${resource.label} 到缓存',
+        'Download ${resource.label} to cache',
+      ),
       target: 'Antigravity',
       run: () => skillSync.syncResourceToAllTargets(resource),
     );
@@ -1252,7 +1303,10 @@ class HubController extends ChangeNotifier {
   ) async {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.sync,
-      action: tr('合并 ${resource.label} 到缓存', 'Merge ${resource.label} into cache'),
+      action: tr(
+        '合并 ${resource.label} 到缓存',
+        'Merge ${resource.label} into cache',
+      ),
       target: 'Antigravity',
       run: () => skillSync.mergeResourceToAllTargets(resource),
     );
@@ -1358,7 +1412,10 @@ class HubController extends ChangeNotifier {
   ) async {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.apply,
-      action: tr('应用 ${resource.label} 到 Antigravity', 'Apply ${resource.label} to Antigravity'),
+      action: tr(
+        '应用 ${resource.label} 到 Antigravity',
+        'Apply ${resource.label} to Antigravity',
+      ),
       target: 'Antigravity',
       run: () => skillSync.applyResourceFromCache(resource),
     );
@@ -1393,9 +1450,7 @@ class HubController extends ChangeNotifier {
     return result;
   }
 
-  Future<({bool ok, String message})> restoreDiffFile(
-    FileDiffItem item,
-  ) async {
+  Future<({bool ok, String message})> restoreDiffFile(FileDiffItem item) async {
     final sw = Stopwatch()..start();
     final res = await changeDiff.restoreFileFromBefore(item);
     sw.stop();
@@ -1546,6 +1601,26 @@ class HubController extends ChangeNotifier {
     } catch (_) {
       // 契约元数据刷新失败不影响 Hub 主流程。
     }
+  }
+
+  Future<void> saveLocalVariable(String id, String key, String value) async {
+    final s = _servers.firstWhere((s) => s.id == id);
+    if (value.isEmpty ||
+        !s.requiredEnvNames.contains(key) ||
+        s.builtIn ||
+        isSyncBusy) {
+      throw StateError('Cannot update variable');
+    }
+    final next = [
+      for (final item in _servers)
+        if (item.id == id)
+          item.copyWith(env: {...item.env, key: value})
+        else
+          item,
+    ];
+    await _catalogStore.save(next);
+    _servers = next;
+    notifyListeners();
   }
 
   Future<void> _persist({bool scheduleRemote = true}) async {

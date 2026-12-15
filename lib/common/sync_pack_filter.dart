@@ -23,14 +23,14 @@ abstract final class SyncPackFilter {
     '.ds_store',
     'thumbs.db',
     'desktop.ini',
+    'mcp.json',
+    'mcp_config.json',
+    'auth.json',
+    'credentials.json',
+    'accounts.json',
   };
 
-  static const List<String> skippedSuffixes = [
-    '.tmp',
-    '.part',
-    '.pyc',
-    '.pyo',
-  ];
+  static const List<String> skippedSuffixes = ['.tmp', '.part', '.pyc', '.pyo'];
 
   static bool isAllowedDotEntry(String name) => name == ignoreFileName;
 
@@ -39,6 +39,7 @@ abstract final class SyncPackFilter {
 
   static bool shouldSkipFileName(String name) {
     final lower = name.toLowerCase();
+    if (lower == '.env' || lower.startsWith('.env.')) return true;
     if (skippedBaseNames.contains(lower)) return true;
     for (final suffix in skippedSuffixes) {
       if (lower.endsWith(suffix)) return true;
@@ -49,10 +50,7 @@ abstract final class SyncPackFilter {
   static bool shouldSkipRelativePath(String relativePosixPath) {
     final normalized = relativePosixPath.replaceAll('\\', '/');
     if (normalized.isEmpty) return true;
-    final segments = normalized
-        .split('/')
-        .where((s) => s.isNotEmpty)
-        .toList();
+    final segments = normalized.split('/').where((s) => s.isNotEmpty).toList();
     if (segments.isEmpty) return true;
 
     for (final seg in segments) {

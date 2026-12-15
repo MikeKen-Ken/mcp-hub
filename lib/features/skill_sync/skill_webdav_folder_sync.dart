@@ -1,3 +1,4 @@
+import '../../common/portable_json.dart';
 import 'dart:io' as io;
 
 import 'package:flutter/foundation.dart';
@@ -114,7 +115,9 @@ class SkillWebDavFolderSync {
         sourceDir: localDir,
         useSyncPackFilter: true,
       );
-      final currentCacheHash = await _zipCodec.computeEntriesHash(cachedEntries);
+      final currentCacheHash = await _zipCodec.computeEntriesHash(
+        cachedEntries,
+      );
       if (currentCacheHash == saved.localCacheHash) {
         onProgress?.call(1, 1);
         return SkillFolderTransferResult(
@@ -236,11 +239,7 @@ class SkillWebDavFolderSync {
     try {
       await _pullLegacyTree(
         client: client,
-        remoteDir: remoteResourceDir(
-          config,
-          resourceWireName,
-          targetWireName,
-        ),
+        remoteDir: remoteResourceDir(config, resourceWireName, targetWireName),
         localDir: staging.path,
         onProgress: onProgress,
       );
@@ -299,6 +298,21 @@ class SkillWebDavFolderSync {
       sourceDir: localDir,
       useSyncPackFilter: true,
     );
+    for (var i = 0; i < entries.length; i++) {
+      final e = entries[i];
+      if (e.relativePath.split('/').last.toLowerCase() == 'hooks.json') {
+        entries[i] = ZipSourceEntry(
+          relativePath: e.relativePath,
+          bytes: PortableJson.hooks(
+            e.bytes ?? await io.File(e.filePath!).readAsBytes(),
+          ),
+        );
+      }
+    }
+    if (entries.isEmpty) {
+      _lastPushSkippedByResource[resourceWireName] = true;
+      return const SkillFolderPushResult(fileCount: 0, skipped: true);
+    }
     final localHash = await _zipCodec.computeEntriesHash(entries);
     final scope = PackageSyncStateStore.scopeFor(config);
     final remoteZip = remoteResourceZip(config, resourceWireName);

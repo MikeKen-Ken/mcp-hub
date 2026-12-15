@@ -99,15 +99,16 @@ class HubConfigurationBulkCard extends StatelessWidget {
                     final confirmed = await confirmRemoteOverwrite(
                       context,
                       scope: tr(
-                        'Hub 配置（MCP 清单、文件夹资源与 Antigravity 插件/配置）',
-                        'Hub configuration (Catalog, Folder resources, and Antigravity plugins/config)',
+                        'Hub 配置、服务开关和路径、客户端资源、Antigravity 和 Codex 插件。环境变量只传名称。命令参数、URL 和文件内容会原样上传，请先确认没有写入密钥。',
+                        'Hub settings, service flags and paths, client files, Antigravity and Codex plugins. Only environment names are sent. Check arguments, URLs and files for secrets.',
                       ),
                       onInspectChanges: onInspectChanges == null
                           ? null
-                          : () => onInspectChanges!(DiffCompareMode.uncommitted),
+                          : () =>
+                                onInspectChanges!(DiffCompareMode.uncommitted),
                       loadWarningBanner: () async {
-                        final remoteCatAt =
-                            await hub.peekRemoteCatalogUploadedAt();
+                        final remoteCatAt = await hub
+                            .peekRemoteCatalogUploadedAt();
                         final localCatAt = hub.webDavSync.catalogUploadedAt;
                         if (remoteCatAt != null &&
                             (localCatAt == null ||
@@ -252,6 +253,51 @@ class HubConfigurationBulkCard extends StatelessWidget {
             ),
             const SizedBox(height: 10),
             const Divider(),
+            Text(
+              tr(
+                '上传和下载包含 Hub 偏好、客户端资源和插件。WebDAV 设置与 MCP 环境变量值保留在本机。合并仅处理原有清单与资源。',
+                'Upload and download include preferences, client files and plugins. WebDAV and environment values stay local. Merge handles only the original catalog and resources.',
+              ),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            for (final server in hub.servers.where((s) => !s.builtIn))
+              for (final name in server.requiredEnvNames)
+                if ((server.env[name] ?? '').isEmpty)
+                  TextButton(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            final value = await showDialog<String>(
+                              context: context,
+                              builder: (_) => LocalVariableDialog(
+                                label: '${server.name} · $name',
+                              ),
+                            );
+                            if (value == null ||
+                                value.isEmpty ||
+                                !context.mounted) {
+                              return;
+                            }
+                            try {
+                              await hub.saveLocalVariable(
+                                server.id,
+                                name,
+                                value,
+                              );
+                            } catch (_) {
+                              if (context.mounted) {
+                                showHubNotice(
+                                  context,
+                                  message: tr('保存失败，请重试', 'Could not save'),
+                                  ok: false,
+                                );
+                              }
+                            }
+                          },
+                    child: Text(
+                      '${tr("本机待填写", "Missing locally")} · ${server.name} · $name',
+                    ),
+                  ),
             ExpansionTile(
               tilePadding: EdgeInsets.zero,
               childrenPadding: const EdgeInsets.only(bottom: 6),
@@ -353,9 +399,9 @@ class _PipelineArrow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = Theme.of(context).colorScheme.onSurfaceVariant.withValues(
-      alpha: 0.45,
-    );
+    final color = Theme.of(
+      context,
+    ).colorScheme.onSurfaceVariant.withValues(alpha: 0.45);
     return Padding(
       padding: EdgeInsets.symmetric(
         horizontal: horizontal ? 4 : 0,
@@ -414,4 +460,45 @@ Future<bool> confirmFolderResourcesApply(
         ),
       ) ??
       false;
+}
+
+class LocalVariableDialog extends StatefulWidget {
+  const LocalVariableDialog({super.key, required this.label});
+  final String label;
+  @override
+  State<LocalVariableDialog> createState() => _LocalVariableState();
+}
+
+class _LocalVariableState extends State<LocalVariableDialog> {
+  final field = TextEditingController();
+  @override
+  void dispose() {
+    field.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.label),
+    content: TextField(
+      controller: field,
+      autofocus: true,
+      obscureText: true,
+      enableSuggestions: false,
+      autocorrect: false,
+      decoration: InputDecoration(
+        labelText: tr('只保存到本机', 'Save on this device only'),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: Text(tr('取消', 'Cancel')),
+      ),
+      FilledButton(
+        onPressed: () => Navigator.pop(context, field.text),
+        child: Text(tr('保存', 'Save')),
+      ),
+    ],
+  );
 }

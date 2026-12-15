@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:uuid/uuid.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -28,24 +29,15 @@ class WritableTemp {
   static Future<File> createFile(String prefix, String extension) async {
     final ext = extension.startsWith('.') ? extension : '.$extension';
     final dir = await resolveDir();
-    final file = File(
-      p.join(dir.path, '${prefix}_${DateTime.now().microsecondsSinceEpoch}$ext'),
-    );
-    await file.writeAsBytes(const <int>[], flush: true);
+    final file = File(p.join(dir.path, '${prefix}_${const Uuid().v4()}$ext'));
+    await file.create(exclusive: true);
     await _assertOpenable(file, FileMode.append);
     return file;
   }
 
   static Future<Directory> createDir(String prefix) async {
     final parent = await resolveDir();
-    final dir = Directory(
-      p.join(
-        parent.path,
-        '${prefix}_${DateTime.now().microsecondsSinceEpoch}',
-      ),
-    );
-    await dir.create(recursive: true);
-    return dir;
+    return parent.createTemp('${prefix}_');
   }
 
   @visibleForTesting
@@ -91,12 +83,7 @@ class WritableTemp {
     File? probe;
     try {
       await dir.create(recursive: true);
-      probe = File(
-        p.join(
-          dir.path,
-          '.mcp_hub_wprobe_${DateTime.now().microsecondsSinceEpoch}',
-        ),
-      );
+      probe = File(p.join(dir.path, '.mcp_hub_wprobe_${const Uuid().v4()}'));
       await probe.writeAsBytes(const <int>[0x6d], flush: true);
       await _assertOpenable(probe, FileMode.read);
       return await probe.length() == 1;
@@ -120,7 +107,9 @@ class WritableTemp {
       final resolved = await _canonicalizeIfUsable(raw);
       if (resolved != null) return resolved;
     }
-    throw StateError('No writable temporary directory found (tried: ${tried.join('; ')})');
+    throw StateError(
+      'No writable temporary directory found (tried: ${tried.join('; ')})',
+    );
   }
 
   static Future<Directory?> _canonicalizeIfUsable(String raw) async {

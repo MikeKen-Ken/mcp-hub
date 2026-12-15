@@ -275,7 +275,10 @@ void main() {
 
       await tester.ensureVisible(find.text('应用到 Antigravity'));
       await tester.tap(find.text('应用到 Antigravity'));
-      for (var i = 0; i < 100 && hub.operationLogs.entries.isEmpty; i++) {
+      // Real filesystem I/O can take longer on shared Windows runners.
+      final deadline = Stopwatch()..start();
+      while (hub.operationLogs.entries.isEmpty &&
+          deadline.elapsed < const Duration(seconds: 15)) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 10)),
         );

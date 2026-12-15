@@ -59,12 +59,7 @@ abstract final class CatalogSyncMapper {
     for (final sync in doc.servers) {
       if (sync.id == HubMcpConstants.serverKey) continue;
       final existing = byId[sync.id];
-      result.add(
-        fromSyncable(
-          sync,
-          existing: existing,
-        ),
-      );
+      result.add(fromSyncable(sync, existing: existing));
     }
 
     // Keep purely local non-synced extras? Deletions in doc remove them.
@@ -77,8 +72,8 @@ abstract final class CatalogSyncMapper {
     McpServerEntry? existing,
   }) {
     final root = McpPaths.serversRoot;
-    final localPath = existing?.localPath ??
-        (root == null ? null : p.join(root, sync.id));
+    final localPath =
+        existing?.localPath ?? (root == null ? null : p.join(root, sync.id));
     return McpServerEntry(
       id: sync.id,
       name: sync.name,
@@ -88,6 +83,7 @@ abstract final class CatalogSyncMapper {
       command: sync.command,
       args: sync.args,
       env: existing?.env ?? const {},
+      envNames: existing?.envNames ?? const [],
       cwd: existing?.cwd,
       url: sync.url,
       // 开/关仅本机：拉取时保留本地状态；新条目默认关闭

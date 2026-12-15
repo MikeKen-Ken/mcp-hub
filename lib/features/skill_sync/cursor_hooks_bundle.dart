@@ -1,3 +1,4 @@
+import '../../common/portable_json.dart';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -105,9 +106,20 @@ class CursorHooksBundle {
     final srcJson = File(p.join(bundle.path, jsonFileName));
     final destJson = File(layout.hooksJsonPath);
     if (await srcJson.exists()) {
-      await ResilientFileOps.copyFileIfChanged(srcJson, destJson);
+      final bytes = PortableJson.hooks(
+        await srcJson.readAsBytes(),
+        await destJson.exists() ? await destJson.readAsBytes() : null,
+      );
+      await destJson.parent.create(recursive: true);
+      await destJson.writeAsBytes(bytes, flush: true);
       files += 1;
     } else if (await destJson.exists()) {
+      final local = await destJson.readAsBytes();
+      if (!identical(PortableJson.hooks(local), local)) {
+        throw const FormatException(
+          'Missing hooks.json would remove local settings',
+        );
+      }
       await ResilientFileOps.deleteEntityResilient(destJson);
       deleted += 1;
     }

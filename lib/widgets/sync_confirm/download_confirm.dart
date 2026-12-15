@@ -70,10 +70,8 @@ Future<bool> confirmHubConfigurationDownload(
     context,
     title: tr('确认下载 Hub 配置？', 'Download Hub configuration?'),
     body: tr(
-      'MCP 清单下载会立即替换 Hub 列表；文件夹资源下载会替换本地 Hub 缓存。\n\n'
-          'Cursor 正式目录和客户端 MCP 配置暂不会改动。',
-      'Catalog download replaces the Hub list now. Folder resource download replaces the Hub cache.\n\n'
-          'Cursor folders and Client MCP config do not change.',
+      '只从可信的 WebDAV 下载。将替换 MCP 清单、缓存，恢复服务开关、自启和 Hub 偏好。环境变量只接收名称，保留本机值。\n\n已安装客户端的同名资源和 Codex 插件会直接更新，可能包含可执行代码。按源机设置启用或关闭 Hub 创建的托盘登录启动，其他启动项保留。不会自动授予 Node 权限。Antigravity 缓存仍需手动应用。',
+      'Use trusted WebDAV only. Replaces the catalog and cache, restores service flags, startup and Hub preferences. Environment values stay local. Installed client files and Codex plugin code are updated directly. Hub-managed tray startup follows the source. Other startup entries are kept. No Node grants. Apply Antigravity cache separately.',
     ),
     packages: [
       RemotePackageDateQuery(
