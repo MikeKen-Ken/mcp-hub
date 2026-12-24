@@ -115,65 +115,80 @@ class PortableSync {
       return bytes == null ? null : clients.restore(bytes);
     });
     if (tweaks != null) {
-      await part('Codex Tweaks', () async {
-        if (!await hasCodex()) {
-          notes.add(
-            tr('未检测到 Codex，已跳过插件和托盘', 'Codex absent, skipped tweaks and tray'),
+      if (!await hasCodex()) {
+        notes.add(
+          tr('未检测到 Codex，已跳过插件和托盘', 'Codex absent, skipped tweaks and tray'),
+        );
+      } else {
+        try {
+          final packages = await tweaks!.discover(
+            remoteConfig: upload ? null : config,
           );
-          return null;
-        }
-        final sync = tweaks!;
-        final local = await sync.local();
-        if (upload && local == null) return null;
-        final remote = await sync.remote(config);
-        if (upload) {
-          if (remote?.fingerprint != local!.fingerprint) {
-            await sync.upload(config, local, remote?.fingerprint);
-          }
-        } else {
-          if (remote == null) return null;
-          if (local?.fingerprint != remote.fingerprint) {
-            await sync.apply(remote, local?.fingerprint);
-          }
-        }
-        const path = 'codex-preferences-v1.json';
-        if (upload) {
-          final appearance = await readAppearance();
-          final mode = await tray();
-          if (appearance != null || mode == 'tray' || mode == 'off') {
-            final old = appearance == null ? await read(path) : null;
-            await write(path, {
-              'appearance': TraySettings.clean(
-                appearance ?? old?['appearance'] ?? {},
-              ),
-              if (mode == 'tray' || mode == 'off') 'tray': mode == 'tray',
+          for (final sync in packages) {
+            await part('Codex Tweaks · ${sync.id}', () async {
+              final local = await sync.local();
+              if (upload && local == null) return null;
+              final remote = await sync.remote(config);
+              if (!upload && remote == null) {
+                if (sync.id != 'ct-ken') throw const CodexSyncConflict();
+                return null;
+              }
+              if (local?.fingerprint != remote?.fingerprint) {
+                if (upload) {
+                  await sync.upload(config, local!, remote?.fingerprint);
+                } else {
+                  await sync.apply(remote!, local?.fingerprint);
+                }
+              }
+              return (upload ? local! : remote!).count;
             });
           }
-        } else {
-          final data = await read(path);
-          if (data?['appearance'] is Map) {
-            await writeAppearance(TraySettings.clean(data!['appearance']));
-          }
-          if (data?['tray'] is bool) {
-            final mode = await tray(apply: data!['tray']);
-            if (mode == 'removed') {
-              notes.add(tr('已关闭 Hub 托盘登录启动', 'Hub tray startup disabled'));
-            }
-            if (mode == 'missing') {
-              failed = true;
-              notes.add(tr('缺少随附的 CodexTray 目录', 'Missing bundled CodexTray'));
-            }
-            if (mode == 'created') {
-              notes.add(tr('已设置下次登录启动托盘', 'Tray enabled for next sign-in'));
-            }
-            if (mode == 'existing') {
-              notes.add(tr('已保留原启动项', 'Existing startup entry preserved'));
-            }
-          }
-          notes.add(tr('请在加载器中检查插件授权', 'Check permissions in the loader'));
+        } catch (e) {
+          failed = true;
+          notes.add('Codex Tweaks × (${e.runtimeType})');
         }
-        return (upload ? local! : remote!).count;
-      });
+        await part(tr('外观和托盘', 'Appearance and tray'), () async {
+          const path = 'codex-preferences-v1.json';
+          if (upload) {
+            final appearance = await readAppearance();
+            final mode = await tray();
+            if (appearance != null || mode == 'tray' || mode == 'off') {
+              final old = appearance == null ? await read(path) : null;
+              await write(path, {
+                'appearance': TraySettings.clean(
+                  appearance ?? old?['appearance'] ?? {},
+                ),
+                if (mode == 'tray' || mode == 'off') 'tray': mode == 'tray',
+              });
+            }
+          } else {
+            final data = await read(path);
+            if (data?['appearance'] is Map) {
+              await writeAppearance(TraySettings.clean(data!['appearance']));
+            }
+            if (data?['tray'] is bool) {
+              final mode = await tray(apply: data!['tray']);
+              if (mode == 'removed') {
+                notes.add(tr('已关闭 Hub 托盘登录启动', 'Hub tray startup disabled'));
+              }
+              if (mode == 'missing') {
+                failed = true;
+                notes.add(
+                  tr('缺少随附的 CodexTray 目录', 'Missing bundled CodexTray'),
+                );
+              }
+              if (mode == 'created') {
+                notes.add(tr('已设置下次登录启动托盘', 'Tray enabled for next sign-in'));
+              }
+              if (mode == 'existing') {
+                notes.add(tr('已保留原启动项', 'Existing startup entry preserved'));
+              }
+            }
+            notes.add(tr('请在加载器中检查插件授权', 'Check permissions in the loader'));
+          }
+          return null;
+        });
+      }
     }
     final ok = base.ok && !failed;
     return HubConfigurationResult(

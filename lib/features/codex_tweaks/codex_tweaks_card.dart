@@ -20,12 +20,12 @@ class CodexTweaksCard extends StatefulWidget {
 class _CodexTweaksCardState extends State<CodexTweaksCard> {
   late final CodexTweaksSync service =
       widget.sync ?? CodexTweaksSync(CodexTweaksSync.windowsRoot()!);
-  CodexPackage? local;
+  List<CodexPackage> local = [];
   bool busy = false;
   bool confirming = false;
   String? status;
   bool failed = false;
-  String? backup;
+  final backups = <String, String>{};
 
   @override
   void initState() {
@@ -53,23 +53,47 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
         status = tr('未检测到 Codex，已跳过同步。', 'Codex not installed. Skipped.');
         return;
       }
-      final current = await service.local();
+      final installed = <CodexPackage>[];
+      final changes =
+          <
+            ({
+              CodexTweaksSync sync,
+              CodexPackage? current,
+              CodexPackage? cloud,
+              CodexPackage source,
+            })
+          >[];
+      var found = false;
+      for (final sync in await service.discover(
+        remoteConfig: upload == false ? config : null,
+      )) {
+        final current = await sync.local();
+        if (current != null) installed.add(current);
+        if (upload == null || (upload && current == null)) continue;
+        final cloud = await sync.remote(config);
+        final source = upload ? current : cloud;
+        if (source == null) {
+          if (sync.id != 'ct-ken') throw const CodexSyncConflict();
+          continue;
+        }
+        found = true;
+        if (cloud?.fingerprint != current?.fingerprint) {
+          changes.add((
+            sync: sync,
+            current: current,
+            cloud: cloud,
+            source: source,
+          ));
+        }
+      }
       if (!mounted) return;
-      setState(() => local = current);
+      if (upload != false) setState(() => local = installed);
       if (upload == null) return;
-      final cloud = await service.remote(config);
-      if (!mounted) return;
-      final source = upload ? current : cloud;
-      if (source == null) {
-        status = upload
-            ? tr('未找到已安装的 ct-ken。', 'ct-ken is not installed.')
-            : tr(
-                '云端还没有 ct-ken，请先在源电脑上传。',
-                'Upload ct-ken from the source PC first.',
-              );
+      if (!found) {
+        status = tr('来源端没有可同步的 ct-ken 插件。', 'No ct-ken packages at source.');
         return;
       }
-      if (cloud?.fingerprint == current?.fingerprint) {
+      if (changes.isEmpty) {
         status = tr('两端内容相同，无需覆盖。', 'Already identical. No changes made.');
         return;
       }
@@ -86,24 +110,27 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('${tr("本机", "Local")}   ${describe(current)}'),
-                Text('${tr("云端", "Cloud")}   ${describe(cloud)}'),
+                for (final item in changes) ...[
+                  Text(item.sync.id),
+                  Text('${tr("本机", "Local")}   ${describe(item.current)}'),
+                  Text('${tr("云端", "Cloud")}   ${describe(item.cloud)}'),
+                  SelectableText(
+                    'SHA-256\n${item.source.fingerprint}',
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 const SizedBox(height: 14),
                 Text(
                   upload
                       ? tr(
-                          '将替换云端的 ct-ken 包。不会上传账号、授权或设备偏好。',
-                          'Replace the cloud ct-ken package. Accounts, permissions and preferences stay local.',
+                          '将上传以上插件，覆盖云端同名包。不会上传账号、授权或设备偏好。',
+                          'Upload listed packages and replace matching copies. Accounts, permissions and preferences stay local.',
                         )
                       : tr(
                           '仅应用来自可信电脑的代码。请核对上方摘要。旧版会在本机备份。应用后在 Codex Tweaks 中更新功能包并核对 Node 授权。',
                           'Only install code you trust. Compare the fingerprints. Your current package will be backed up. Rebuild in Codex Tweaks and review Node permissions.',
                         ),
-                ),
-                const SizedBox(height: 10),
-                SelectableText(
-                  'SHA-256\n${source.fingerprint}',
-                  style: Theme.of(ctx).textTheme.bodySmall,
                 ),
               ],
             ),
@@ -122,21 +149,26 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
       );
       if (!mounted || yes != true) return;
       setState(() => confirming = false);
-      if (hub.webDavConfig != config) throw const CodexSyncConflict();
-      if (upload) {
-        await service.upload(config, source, cloud?.fingerprint);
-        status = tr(
-          '已上传并回读校验 ct-ken v${source.version}。',
-          'Uploaded and verified ct-ken v${source.version}.',
-        );
-      } else {
-        backup = await service.apply(source, current?.fingerprint);
-        local = await service.local();
-        status = tr(
-          '已写入 v${source.version}。请在 Codex Tweaks 中刷新并更新功能包，按提示核对授权。',
-          'Installed v${source.version}. Refresh and rebuild in Codex Tweaks, then review permissions.',
-        );
+      for (final item in changes) {
+        if (hub.webDavConfig != config) throw const CodexSyncConflict();
+        if (upload) {
+          await item.sync.upload(config, item.source, item.cloud?.fingerprint);
+        } else {
+          final path = await item.sync.apply(
+            item.source,
+            item.current?.fingerprint,
+          );
+          if (path != null) backups[item.sync.id] = path;
+          local = [...local.where((e) => e.id != item.sync.id), item.source];
+        }
       }
+      final names = changes.map((e) => e.sync.id).join(', ');
+      status = upload
+          ? tr('已上传并回读校验 $names。', 'Uploaded and verified $names.')
+          : tr(
+              '已写入 $names。请在 Codex Tweaks 中刷新并更新功能包，按提示核对授权。',
+              'Installed $names. Refresh and rebuild in Codex Tweaks, then review permissions.',
+            );
     } catch (e) {
       failed = true;
       status = switch (e) {
@@ -182,7 +214,7 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
               children: [
                 Expanded(
                   child: Text(
-                    'ct-ken  ·  ${local == null ? tr("未安装", "Not installed") : describe(local)}',
+                    '${local.isEmpty ? 'ct-ken' : local.first.id}  ·  ${local.isEmpty ? tr("未安装", "Not installed") : describe(local.first)}',
                     style: theme.textTheme.titleMedium,
                   ),
                 ),
@@ -193,6 +225,8 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
                 ),
               ],
             ),
+            for (final pkg in local.skip(1))
+              Text("${pkg.id}  ·  ${describe(pkg)}"),
             Text(
               tr(
                 '这里单独同步插件代码。迁移外观和托盘启动请用上方「上传 / 下载 Hub 配置」。账号与授权保留在本机。',
@@ -202,15 +236,15 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
             const SizedBox(height: 8),
             DirectoryPathRow(
               label: tr('本机目录', 'Local folder'),
-              displayPath: service.target.path,
-              directoryPath: service.target.path,
-              enabled: local != null,
+              displayPath: service.packages.path,
+              directoryPath: service.packages.path,
+              enabled: local.isNotEmpty,
             ),
-            if (backup != null)
+            for (final backup in backups.entries)
               DirectoryPathRow(
-                label: tr('上版备份', 'Previous version'),
-                displayPath: backup,
-                directoryPath: backup,
+                label: '${backup.key} · ${tr('上版备份', 'Previous version')}',
+                displayPath: backup.value,
+                directoryPath: backup.value,
                 enabled: true,
               ),
             if (busy && !confirming) const LinearProgressIndicator(),
@@ -231,7 +265,7 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
               runSpacing: 8,
               children: [
                 OutlinedButton.icon(
-                  onPressed: ready && local != null
+                  onPressed: ready && local.isNotEmpty
                       ? () => _run(upload: true)
                       : null,
                   icon: const Icon(Icons.cloud_upload_outlined, size: 17),

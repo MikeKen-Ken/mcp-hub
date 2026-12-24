@@ -121,6 +121,16 @@ void main() {
         switch (r.method) {
           case 'OPTIONS':
             res.statusCode = 200;
+          case 'PROPFIND':
+            res.statusCode = 207;
+            res.headers.contentType = ContentType('application', 'xml');
+            res.write('<d:multistatus xmlns:d="DAV:">');
+            for (final name in ['', ...cloud.keys]) {
+              res.write(
+                '<d:response><d:href>/AgentHub/$name</d:href><d:propstat><d:prop><d:displayname>$name</d:displayname><d:resourcetype>${name.isEmpty ? "<d:collection/>" : ""}</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>',
+              );
+            }
+            res.write('</d:multistatus>');
           case 'MKCOL':
             res.statusCode = 201;
           case 'GET':
@@ -208,6 +218,28 @@ void main() {
       for (final name in ['index.js', 'node.js', 'style.css']) {
         await put(p.join(sourceTweak.target.path, 'src', name), 'ok');
       }
+      for (final id in [
+        'ct-ken-cloud',
+        'ct-ken-privacy',
+        'ct-ken-next',
+        'unrelated',
+      ]) {
+        final dir = p.join(sourceTweak.target.parent.path, id);
+        await put(
+          p.join(dir, 'package.json'),
+          jsonEncode({
+            'name': id,
+            'version': '1.0.0',
+            'codexTweaks': {
+              'apiVersion': 3,
+              'entrypoints': {'renderer': 'src/index.js'},
+            },
+          }),
+        );
+        for (final name in ['index.js', 'style.css']) {
+          await put(p.join(dir, 'src', name), id);
+        }
+      }
       bool codex = true;
       var starts = 0;
       Map appearance = {};
@@ -254,7 +286,9 @@ void main() {
       );
       final uploaded = await machine(a).run(cfg, true, base);
       expect(uploaded.ok, isTrue, reason: uploaded.message);
-      expect(cloud.length, 5);
+      expect(cloud.length, 8);
+      expect(cloud.keys, isNot(contains('codex-tweaks-unrelated.zip')));
+      expect(uploaded.message, contains('ct-ken-next'));
       final text = cloud.entries
           .where((e) => e.key.endsWith('.json'))
           .map((e) => utf8.decode(e.value))
@@ -297,6 +331,33 @@ void main() {
         'colors': {'k22': '#123456'},
       });
       expect(starts, 1);
+      final dest = CodexTweaksSync(Directory(p.join(b, 'Tweaks')));
+      for (final id in ['ct-ken-cloud', 'ct-ken-privacy', 'ct-ken-next']) {
+        expect(
+          await File(
+            p.join(dest.target.parent.path, id, 'src', 'index.js'),
+          ).readAsString(),
+          id,
+        );
+      }
+      expect((await machine(b).run(cfg, false, base)).ok, isTrue);
+      expect(
+        await Directory(p.join(dest.root.path, 'HubBackups')).list().isEmpty,
+        isTrue,
+      );
+      final original = cloud['codex-tweaks-ct-ken-cloud.zip']!;
+      cloud['codex-tweaks-ct-ken-cloud.zip'] =
+          cloud['codex-tweaks-ct-ken-next.zip']!;
+      final mismatch = await machine(b).run(cfg, false, base);
+      expect(mismatch.ok, isFalse);
+      expect(mismatch.message, contains('ct-ken-cloud ×'));
+      expect(
+        await File(
+          p.join(dest.target.parent.path, 'ct-ken-cloud', 'src', 'index.js'),
+        ).readAsString(),
+        'ct-ken-cloud',
+      );
+      cloud['codex-tweaks-ct-ken-cloud.zip'] = original;
       expect(target.single.env, {'KEY': 'second-secret'});
       cloud['client-resources-v1.zip'] = ZipEncoder().encodeBytes(
         Archive()..addFile(ArchiveFile('cursor/commands/../outside', 1, [0])),

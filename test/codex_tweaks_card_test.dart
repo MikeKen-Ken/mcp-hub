@@ -18,6 +18,9 @@ import 'package:provider/provider.dart';
 
 class MemorySync extends CodexTweaksSync {
   MemorySync(this.active) : super(Directory('Codex Tweaks'));
+  @override
+  Future<List<CodexTweaksSync>> discover({WebDavConfig? remoteConfig}) async =>
+      [this];
   CodexPackage? active;
   CodexPackage? cloud;
   int uploads = 0, applies = 0;

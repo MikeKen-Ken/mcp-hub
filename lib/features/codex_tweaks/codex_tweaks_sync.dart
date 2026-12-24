@@ -15,22 +15,23 @@ import '../../webdav/webdav_zip_transfer.dart';
 class CodexPackage {
   static const maxBytes = 4 * 1024 * 1024;
   final Map<String, Uint8List> _files;
+  final String id;
   final String version;
   final String fingerprint;
   int get count => _files.length;
 
-  CodexPackage._(this._files, this.version, this.fingerprint);
+  CodexPackage._(this._files, this.id, this.version, this.fingerprint);
 
   static bool allowed(String name) =>
       name == 'package.json' ||
       name == 'README.md' ||
       RegExp(r'^src/[A-Za-z0-9_-]+\.(js|css)$').hasMatch(name);
 
-  static CodexPackage _parse(Map<String, Uint8List> files) {
+  static CodexPackage _parse(Map<String, Uint8List> files, String expectedId) {
     if (!files.keys.toSet().containsAll({
           'package.json',
           'src/index.js',
-          'src/node.js',
+          if (expectedId == 'ct-ken') 'src/node.js',
           'src/style.css',
         }) ||
         files.length > 100 ||
@@ -40,10 +41,16 @@ class CodexPackage {
     final manifest = jsonDecode(utf8.decode(files['package.json']!));
     final entry = manifest['codexTweaks']?['entrypoints'];
     final version = manifest['version'];
-    if (manifest['name'] != 'ct-ken' ||
+    if (!CodexTweaksSync.validId(expectedId) ||
+        manifest['name'] != expectedId ||
         manifest['codexTweaks']?['apiVersion'] != 3 ||
         entry?['renderer'] != 'src/index.js' ||
-        entry?['node'] != 'src/node.js' ||
+        entry is! Map ||
+        entry.keys.any((k) => k != 'renderer' && k != 'node') ||
+        (entry.containsKey('node')
+            ? entry['node'] != 'src/node.js' ||
+                  !files.containsKey('src/node.js')
+            : expectedId == 'ct-ken' || files.containsKey('src/node.js')) ||
         version is! String ||
         !RegExp(r'^\d+\.\d+\.\d+([+-][\w.-]+)?$').hasMatch(version) ||
         (manifest['scripts'] ?? {}).isNotEmpty ||
@@ -61,10 +68,13 @@ class CodexPackage {
           ),
         )
         .toString();
-    return CodexPackage._(files, version, digest);
+    return CodexPackage._(files, expectedId, version, digest);
   }
 
-  static Future<CodexPackage?> read(Directory dir) async {
+  static Future<CodexPackage?> read(
+    Directory dir, {
+    String expectedId = 'ct-ken',
+  }) async {
     final kind = await FileSystemEntity.type(dir.path, followLinks: false);
     if (kind == FileSystemEntityType.notFound) return null;
     if (kind != FileSystemEntityType.directory) {
@@ -89,7 +99,7 @@ class CodexPackage {
         files[name] = await entity.readAsBytes();
       }
     }
-    return _parse(files);
+    return _parse(files, expectedId);
   }
 
   Uint8List zip() {
@@ -101,7 +111,7 @@ class CodexPackage {
     return ZipEncoder().encodeBytes(archive);
   }
 
-  static CodexPackage unpack(Uint8List bytes) {
+  static CodexPackage unpack(Uint8List bytes, {String expectedId = 'ct-ken'}) {
     if (bytes.length > maxBytes) throw const FormatException('ZIP too large');
     final archive = ZipDecoder().decodeBytes(bytes, verify: true);
     final files = <String, Uint8List>{};
@@ -123,13 +133,53 @@ class CodexPackage {
       }
       files[file.name] = Uint8List.fromList(raw);
     }
-    return _parse(files);
+    return _parse(files, expectedId);
   }
 }
 
 class CodexTweaksSync {
-  CodexTweaksSync(this.root, {WebDavZipTransfer? transfer})
-    : _transfer = transfer ?? WebDavZipTransfer();
+  CodexTweaksSync(this.root, {this.id = "ct-ken", WebDavZipTransfer? transfer})
+    : _transfer = transfer ?? WebDavZipTransfer() {
+    if (!validId(id)) throw ArgumentError.value(id);
+  }
+  final String id;
+  static bool validId(String id) =>
+      id.length <= 80 &&
+      RegExp(r'^ct-ken(?:-[a-z0-9][a-z0-9_-]*)?$').hasMatch(id);
+  Directory get packages => Directory(p.join(root.path, 'Tweaks', 'packages'));
+
+  Future<List<CodexTweaksSync>> discover({WebDavConfig? remoteConfig}) async {
+    final ids = <String>{'ct-ken'};
+    if (remoteConfig == null) {
+      if (await packages.exists()) {
+        await for (final item in packages.list(followLinks: false)) {
+          final name = p.basename(item.path);
+          if (item is Directory && validId(name)) ids.add(name);
+        }
+      }
+    } else {
+      final client = _transfer.clientFor(remoteConfig);
+      if (!remoteConfig.enabled || client == null) {
+        throw StateError('WebDAV disabled');
+      }
+      final files = await _transfer.listRemoteDir(
+        client: client,
+        dir: WebDavZipPaths.remoteRoot(remoteConfig),
+        forceRefresh: true,
+      );
+      const prefix = 'codex-tweaks-';
+      for (final name in files.keys) {
+        if (!name.startsWith(prefix) || !name.endsWith('.zip')) continue;
+        final key = name.substring(prefix.length, name.length - 4);
+        if (validId(key)) ids.add(key);
+      }
+    }
+    return [
+      for (final key in ids.toList()..sort())
+        key == id ? this : CodexTweaksSync(root, id: key, transfer: _transfer),
+    ];
+  }
+
   final Directory root;
   final WebDavZipTransfer _transfer;
 
@@ -139,11 +189,10 @@ class CodexTweaksSync {
     return Directory(p.join(path, 'Codex Tweaks'));
   }
 
-  Directory get target =>
-      Directory(p.join(root.path, 'Tweaks', 'packages', 'ct-ken'));
-  Future<CodexPackage?> local() => CodexPackage.read(target);
+  Directory get target => Directory(p.join(packages.path, id));
+  Future<CodexPackage?> local() => CodexPackage.read(target, expectedId: id);
   String _path(WebDavConfig config) =>
-      WebDavZipPaths.resourceZip(config, 'codex-tweaks-ct-ken');
+      WebDavZipPaths.resourceZip(config, 'codex-tweaks-$id');
 
   Future<CodexPackage?> remote(WebDavConfig config) async {
     final client = _transfer.clientFor(config);
@@ -152,7 +201,7 @@ class CodexTweaksSync {
       client: client,
       remotePath: _path(config),
     );
-    return bytes == null ? null : CodexPackage.unpack(bytes);
+    return bytes == null ? null : CodexPackage.unpack(bytes, expectedId: id);
   }
 
   Future<void> upload(
@@ -179,7 +228,7 @@ class CodexTweaksSync {
   Future<String?> apply(CodexPackage source, String? expectedLocal) async {
     final work = Directory(p.join(root.path, 'HubBackups'));
     await work.create(recursive: true);
-    final ticket = await work.createTemp('ct-ken-');
+    final ticket = await work.createTemp('$id-');
     final stage = Directory(p.join(ticket.path, 'incoming'));
     final backup = p.join(ticket.path, 'previous');
     var moved = false;
@@ -190,7 +239,8 @@ class CodexTweaksSync {
           p.joinAll([stage.path, ...e.key.split('/')]),
         ).writeAsBytes(e.value, flush: true);
       }
-      if ((await CodexPackage.read(stage))?.fingerprint != source.fingerprint) {
+      if ((await CodexPackage.read(stage, expectedId: id))?.fingerprint !=
+          source.fingerprint) {
         throw const FormatException('Staging mismatch');
       }
       await target.parent.create(recursive: true);
