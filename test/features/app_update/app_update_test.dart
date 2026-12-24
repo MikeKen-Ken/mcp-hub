@@ -169,7 +169,10 @@ void main() {
       final client = GithubReleaseClient(
         httpGet: (uri) async {
           if (uri.host == 'github.com') {
-            return const ReleaseHttpResult(statusCode: 503, body: 'unavailable');
+            return const ReleaseHttpResult(
+              statusCode: 503,
+              body: 'unavailable',
+            );
           }
           if (uri.host == 'api.github.com') {
             return const ReleaseHttpResult(
@@ -235,6 +238,92 @@ void main() {
     });
   });
 
+  test('Windows checksum must match the requested asset name', () async {
+    const asset = GithubReleaseAsset(
+      name: 'hub.zip',
+      browserDownloadUrl: 'https://example.invalid/hub.zip',
+      size: 0,
+      updatedAt: null,
+    );
+    var name = 'hub.zip';
+    final digest = 'a' * 64;
+    final client = GithubReleaseClient(
+      httpGet: (uri) async {
+        expect(uri.path, '/hub.zip.sha256');
+        return ReleaseHttpResult(statusCode: 200, body: '$digest  $name\n');
+      },
+    );
+    addTearDown(client.close);
+    expect(await client.windowsChecksum(asset), digest);
+    name = 'other.zip';
+    await expectLater(client.windowsChecksum(asset), throwsFormatException);
+  });
+
+  test(
+    'Windows interrupted install rolls back, then repairs only changed files',
+    () async {
+      if (!Platform.isWindows) return;
+      final root = await Directory.systemTemp.createTemp('agy-tmp-hub-repair-');
+      addTearDown(() => root.delete(recursive: true));
+      final src = Directory(p.join(root.path, 'source'));
+      final dest = Directory(p.join(root.path, 'target'));
+      File file(Directory dir, String rel) => File(p.join(dir.path, rel));
+      for (final dir in [src, dest]) {
+        await Directory(p.join(dir.path, 'data')).create(recursive: true);
+        for (final rel in ['mcp_hub.exe', 'data/app.so', 'settings.json']) {
+          await file(dir, rel).writeAsString(dir == src ? 'NEW' : 'OLD');
+        }
+      }
+      final exe = file(dest, 'mcp_hub.exe');
+      final code = file(dest, 'data/app.so');
+      final receipt = file(dest, '.hub-installed-at');
+      final script = file(root, 'update.ps1');
+      Future<ProcessResult> run(bool locked) async {
+        await script.writeAsString(windowsUpdaterScript);
+        return Process.run(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-Command',
+            if (locked)
+              r"$lock=[IO.File]::Open($env:TEST_EXE,'Open','Read','Read');",
+            r'& $env:TEST_SCRIPT -InstallDir $env:TEST_DEST -SourceDir $env:TEST_SRC -ExePath $env:TEST_EXE -TargetPid 2147483647 -PublishedAt 2026-12-24T00:00:00Z -SkipLaunch; exit $LASTEXITCODE',
+          ],
+          environment: {
+            'TEMP': root.path,
+            'TEST_SCRIPT': script.path,
+            'TEST_EXE': exe.path,
+            'TEST_DEST': dest.path,
+            'TEST_SRC': src.path,
+          },
+        );
+      }
+
+      expect(await AppUpdateInstaller.matchesPayload(src, dest), isFalse);
+      final failed = await run(true);
+      expect(failed.exitCode, isNot(0));
+      expect(await code.readAsString(), 'OLD');
+      expect(await exe.readAsString(), 'OLD');
+      expect(await receipt.exists(), isFalse);
+      expect(
+        await file(root, 'mcp_hub_updater_2147483647.log').readAsString(),
+        contains('Update failed'),
+      );
+      await exe.writeAsString('NEW');
+      expect(await AppUpdateInstaller.matchesPayload(src, dest), isFalse);
+      final fixed = await run(true);
+      expect(fixed.exitCode, 0, reason: fixed.stderr.toString());
+      expect(await receipt.exists(), isTrue);
+      expect(await code.readAsString(), 'NEW');
+      expect(await file(dest, 'settings.json').readAsString(), 'OLD');
+      await Directory(p.join(src.path, 'data')).create(recursive: true);
+      await file(src, 'data/app.so').writeAsString('NEW');
+      expect(await AppUpdateInstaller.matchesPayload(src, dest), isTrue);
+    },
+  );
+
   group('windowsUpdaterScript', () {
     test('脚本主体保持 ASCII，避免 PS 5.1 解析中文失败', () {
       final nonAscii = windowsUpdaterScript.runes
@@ -271,25 +360,22 @@ void main() {
       await scriptFile.writeAsString(windowsUpdaterScript, flush: true);
 
       try {
-        final result = await Process.run(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            scriptFile.path,
-            '-InstallDir',
-            installDir.path,
-            '-SourceDir',
-            sourceDir.path,
-            '-ExePath',
-            oldExe.path,
-            '-TargetPid',
-            '1',
-            '-SkipLaunch',
-          ],
-        );
+        final result = await Process.run('powershell.exe', [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          scriptFile.path,
+          '-InstallDir',
+          installDir.path,
+          '-SourceDir',
+          sourceDir.path,
+          '-ExePath',
+          oldExe.path,
+          '-TargetPid',
+          '1',
+          '-SkipLaunch',
+        ]);
         expect(
           result.exitCode,
           0,

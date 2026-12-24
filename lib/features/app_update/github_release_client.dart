@@ -70,7 +70,12 @@ class GithubReleaseClient {
       errors.add('API：$e');
     }
 
-    throw StateError(tr('读取 Release 失败：${errors.join('；')}', 'Failed to read Release: ${errors.join('; ')}'));
+    throw StateError(
+      tr(
+        '读取 Release 失败：${errors.join('；')}',
+        'Failed to read Release: ${errors.join('; ')}',
+      ),
+    );
   }
 
   Future<List<GithubReleaseInfo>> _fetchViaAtom() async {
@@ -78,7 +83,9 @@ class GithubReleaseClient {
     _ensureOk(result, label: 'Atom');
     final releases = parseReleasesAtom(result.body, owner: owner, repo: repo);
     if (releases.isEmpty) {
-      throw StateError(tr('Atom 中没有可用 Release', 'Atom contains no available Release'));
+      throw StateError(
+        tr('Atom 中没有可用 Release', 'Atom contains no available Release'),
+      );
     }
     return releases;
   }
@@ -108,6 +115,18 @@ class GithubReleaseClient {
         .toList();
   }
 
+  Future<String> windowsChecksum(GithubReleaseAsset asset) async {
+    final result = await _get(Uri.parse('${asset.browserDownloadUrl}.sha256'));
+    _ensureOk(result, label: 'SHA-256');
+    final parts = result.body.trim().split(RegExp(r'\s+'));
+    if (parts.length != 2 ||
+        parts.last != asset.name ||
+        !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(parts.first)) {
+      throw const FormatException('Invalid release checksum');
+    }
+    return parts.first.toLowerCase();
+  }
+
   /// 下载到 [destination]，[onProgress] 为 0.0–1.0（未知总长时可能为 null）。
   Future<void> downloadAsset(
     GithubReleaseAsset asset,
@@ -120,7 +139,12 @@ class GithubReleaseClient {
     request.followRedirects = true;
     final response = await request.close();
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw StateError(tr('下载失败（HTTP ${response.statusCode}）', 'Download failed (HTTP ${response.statusCode})'));
+      throw StateError(
+        tr(
+          '下载失败（HTTP ${response.statusCode}）',
+          'Download failed (HTTP ${response.statusCode})',
+        ),
+      );
     }
     final total = response.contentLength;
     var received = 0;

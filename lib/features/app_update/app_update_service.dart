@@ -41,7 +41,10 @@ class AppUpdateService {
       return AppUpdateCheckResult(
         currentVersion: currentVersion,
         currentBuild: currentBuild,
-        message: tr('当前平台不支持应用内更新', 'In-app updates are not supported on this platform'),
+        message: tr(
+          '当前平台不支持应用内更新',
+          'In-app updates are not supported on this platform',
+        ),
       );
     }
 
@@ -89,8 +92,14 @@ class AppUpdateService {
       updateAvailable: updateAvailable,
       message: updateAvailable
           ? (newer
-                ? tr('发现新版本 ${release.versionLabel}', 'New version ${release.versionLabel} found')
-                : tr('当前版本有更新构建可用', 'A refreshed build of the same version is available'))
+                ? tr(
+                    '发现新版本 ${release.versionLabel}',
+                    'New version ${release.versionLabel} found',
+                  )
+                : tr(
+                    '当前版本有更新构建可用',
+                    'A refreshed build of the same version is available',
+                  ))
           : tr('当前已是最新版本', 'You are up to date'),
     );
   }
@@ -108,8 +117,14 @@ class AppUpdateService {
     }
     final updatedAt = asset.updatedAt;
     if (updatedAt == null) return false;
-    final prefs = await _prefsLoader();
-    final raw = prefs.getString(AppUpdateConstants.prefsLastAssetUpdatedAt);
+    final receipt = File(
+      p.join(p.dirname(Platform.resolvedExecutable), '.hub-installed-at'),
+    );
+    final raw = Platform.isWindows
+        ? (await receipt.exists() ? await receipt.readAsString() : null)
+        : (await _prefsLoader()).getString(
+            AppUpdateConstants.prefsLastAssetUpdatedAt,
+          );
     if (raw == null || raw.isEmpty) {
       // 首次：同版本不提示，避免刚装完就再下一次
       return false;
@@ -135,6 +150,73 @@ class AppUpdateService {
     return prefs.getString(AppUpdateConstants.prefsSkippedVersion);
   }
 
+  /// Compare against a checksum-verified official ZIP, not the local version label.
+  Future<bool> repairWindows(
+    AppUpdateCheckResult check, {
+    void Function(double?)? onProgress,
+  }) async {
+    final release = check.release;
+    final asset = check.asset;
+    final current = await _packageInfoLoader();
+    if (!Platform.isWindows ||
+        release == null ||
+        asset == null ||
+        VersionCompare.compare(release.versionLabel, current.version) != 0) {
+      throw StateError(tr('请先更新至最新版本。', 'Update to the latest version first.'));
+    }
+    return _windowsInstall(asset, release.versionLabel, true, onProgress);
+  }
+
+  Future<bool> _windowsInstall(
+    GithubReleaseAsset asset,
+    String version,
+    bool repair,
+    void Function(double?)? progress,
+  ) async {
+    final expected = await _client.windowsChecksum(asset);
+    final temp = await (await getTemporaryDirectory()).createTemp(
+      'mcp_hub_zip_',
+    );
+    final file = File(p.join(temp.path, 'download.zip'));
+    late Directory source;
+    try {
+      await _client.downloadAsset(asset, file, onProgress: progress);
+      if (await AppUpdateInstaller.digest(file) != expected) {
+        throw StateError(
+          tr('安装包 SHA-256 校验失败，已停止。', 'Installer SHA-256 mismatch.'),
+        );
+      }
+      source = await _installer.extractZip(file);
+    } finally {
+      await temp.delete(recursive: true);
+    }
+    for (final rel in [
+      'mcp_hub.exe',
+      'data/app.so',
+      'flutter_windows.dll',
+      'CodexTray-$version/CodexTweaks.Windows.exe',
+      'CodexTray-$version/codex-tweaks-backend.exe',
+    ]) {
+      final required = File(p.join(source.path, rel));
+      if (!await required.exists() || await required.length() == 0) {
+        throw const FormatException('Incomplete Windows payload');
+      }
+    }
+    if (repair &&
+        await AppUpdateInstaller.matchesPayload(
+          source,
+          File(Platform.resolvedExecutable).parent,
+        )) {
+      await source.delete(recursive: true);
+      return false;
+    }
+    await _installer.applyWindowsZipUpdate(
+      source,
+      publishedAt: asset.updatedAt,
+    );
+    return true;
+  }
+
   /// 下载并安装；Windows 成功时进程会退出。
   Future<void> downloadAndInstall(
     AppUpdateCheckResult check, {
@@ -146,6 +228,10 @@ class AppUpdateService {
       throw StateError(tr('当前没有可安装的更新', 'No update is available to install'));
     }
 
+    if (!kIsWeb && Platform.isWindows) {
+      await _windowsInstall(asset, release.versionLabel, false, onProgress);
+      return;
+    }
     final tempDir = await getTemporaryDirectory();
     final downloadPath = p.join(tempDir.path, 'mcp_hub_download_${asset.name}');
     final file = File(downloadPath);
@@ -161,16 +247,11 @@ class AppUpdateService {
       return;
     }
 
-    if (!kIsWeb && Platform.isWindows) {
-      final extracted = await _installer.extractZip(file);
-      await markAssetInstalled(asset);
-      // 不会返回：进程退出
-      await _installer.applyWindowsZipUpdate(extracted);
-      return;
-    }
-
     throw UnsupportedError(
-      tr('当前平台不支持自动安装更新', 'Automatic installation is not supported on this platform'),
+      tr(
+        '当前平台不支持自动安装更新',
+        'Automatic installation is not supported on this platform',
+      ),
     );
   }
 

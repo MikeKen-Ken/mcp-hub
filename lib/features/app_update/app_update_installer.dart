@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive_io.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -26,16 +27,7 @@ class AppUpdateInstaller {
   /// 将 [zipFile] 解压到临时目录并返回有效载荷根目录。
   Future<Directory> extractZip(File zipFile) async {
     final tempRoot = await getTemporaryDirectory();
-    final out = Directory(
-      p.join(
-        tempRoot.path,
-        'mcp_hub_update_${DateTime.now().millisecondsSinceEpoch}',
-      ),
-    );
-    if (await out.exists()) {
-      await out.delete(recursive: true);
-    }
-    await out.create(recursive: true);
+    final out = await tempRoot.createTemp('mcp_hub_update_');
     await extractFileToDisk(zipFile.path, out.path);
     return resolveWindowsPayloadRoot(out);
   }
@@ -69,6 +61,27 @@ class AppUpdateInstaller {
     return extracted;
   }
 
+  static Future<String> digest(File file) async =>
+      (await sha256.bind(file.openRead()).first).toString();
+
+  static Future<bool> matchesPayload(
+    Directory source,
+    Directory installed,
+  ) async {
+    await for (final item in source.list(recursive: true, followLinks: false)) {
+      if (item is! File) continue;
+      final name = p.relative(item.path, from: source.path);
+      if (name.toLowerCase() == 'settings.json') continue;
+      final dest = File(p.join(installed.path, name));
+      if (!await dest.exists() ||
+          await item.length() != await dest.length() ||
+          await digest(item) != await digest(dest)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   Future<bool> canRequestPackageInstalls() async {
     if (!Platform.isAndroid) return true;
     final result = await _androidChannel.invokeMethod<bool>(
@@ -85,7 +98,10 @@ class AppUpdateInstaller {
   Future<void> installAndroidApk(File apkFile) async {
     if (!Platform.isAndroid) {
       throw UnsupportedError(
-        tr('仅 Android 支持安装 APK', 'APK installation is supported only on Android'),
+        tr(
+          '仅 Android 支持安装 APK',
+          'APK installation is supported only on Android',
+        ),
       );
     }
     final allowed = await canRequestPackageInstalls();
@@ -104,10 +120,16 @@ class AppUpdateInstaller {
   }
 
   /// 启动 PowerShell updater，等待本进程退出后覆盖安装目录并重启。
-  Future<void> applyWindowsZipUpdate(Directory extractedDir) async {
+  Future<void> applyWindowsZipUpdate(
+    Directory extractedDir, {
+    DateTime? publishedAt,
+  }) async {
     if (!Platform.isWindows) {
       throw UnsupportedError(
-        tr('仅 Windows 支持 ZIP 自更新', 'ZIP self-update is supported only on Windows'),
+        tr(
+          '仅 Windows 支持 ZIP 自更新',
+          'ZIP self-update is supported only on Windows',
+        ),
       );
     }
     final exePath = Platform.resolvedExecutable;
@@ -146,6 +168,10 @@ class AppUpdateInstaller {
         exePath,
         '-TargetPid',
         '$pid',
+        if (publishedAt != null) ...[
+          '-PublishedAt',
+          publishedAt.toUtc().toIso8601String(),
+        ],
       ],
       mode: ProcessStartMode.detached,
       runInShell: false,
@@ -171,6 +197,7 @@ param(
   [Parameter(Mandatory = $true)][string]$SourceDir,
   [Parameter(Mandatory = $true)][string]$ExePath,
   [Parameter(Mandatory = $true)][int]$TargetPid,
+  [string]$PublishedAt,
   [switch]$SkipLaunch
 )
 $ErrorActionPreference = 'Stop'
@@ -190,19 +217,15 @@ function Get-RelativePathFrom([string]$Root, [string]$FullPath) {
   }
   return [Uri]::UnescapeDataString($rootUri.MakeRelativeUri($fileUri).ToString()).Replace('/', '\')
 }
-function Copy-FileWithRetry([string]$From, [string]$To) {
-  $attempt = 0
-  while ($true) {
-    try {
-      Copy-Item -LiteralPath $From -Destination $To -Force
-      return
-    } catch {
-      $attempt++
-      if ($attempt -ge 10) { throw }
-      Start-Sleep -Milliseconds 500
-    }
-  }
+function Get-HubDigest([string]$Path) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $file = [IO.File]::OpenRead($Path)
+  try { return [BitConverter]::ToString($sha.ComputeHash($file)) }
+  finally { $file.Dispose(); $sha.Dispose() }
 }
+$journal = New-Object System.Collections.ArrayList
+$committed = $false
+$work = $null
 try {
   Write-Log "Waiting for process exit PID=$TargetPid"
   $deadline = (Get-Date).AddSeconds(90)
@@ -211,7 +234,7 @@ try {
     if (-not $proc) { break }
     Start-Sleep -Milliseconds 400
   }
-  Start-Sleep -Seconds 2
+  if (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue) { throw "Hub is still running" }
   if (-not (Test-Path -LiteralPath $SourceDir)) {
     throw "Source dir missing: $SourceDir"
   }
@@ -221,27 +244,45 @@ try {
   Write-Log "InstallDir=$InstallDir"
   Write-Log "SourceDir=$SourceDir"
   Write-Log "ExePath=$ExePath"
-  Write-Log "Copy start"
-  $copied = 0
-  Get-ChildItem -LiteralPath $SourceDir -Recurse -File | ForEach-Object {
+  foreach ($required in 'mcp_hub.exe','data\app.so') {
+    if (!(Test-Path -LiteralPath (Join-Path $SourceDir $required) -PathType Leaf)) {
+      throw "Missing payload: $required"
+    }
+  }
+  $work = Join-Path $InstallDir ('.hub-update-' + [Guid]::NewGuid().ToString('N'))
+  [IO.Directory]::CreateDirectory($work) | Out-Null
+  $plan = New-Object System.Collections.ArrayList
+  # Stage every changed file on the installation volume before committing any.
+  Get-ChildItem -LiteralPath $SourceDir -Recurse -File -Force | ForEach-Object {
     $rel = Get-RelativePathFrom $SourceDir $_.FullName
-    if ([string]::IsNullOrWhiteSpace($rel)) { return }
     if ($rel -ieq 'settings.json') { return }
     $dest = Join-Path $InstallDir $rel
-    $destParent = Split-Path -Parent $dest
-    if (-not (Test-Path -LiteralPath $destParent)) {
-      New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+    $hash = Get-HubDigest $_.FullName
+    $exists = [IO.File]::Exists($dest)
+    if ($exists -and (Get-HubDigest $dest) -eq $hash) { return }
+    $stage = Join-Path $work ($plan.Count.ToString() + '.new')
+    [IO.File]::Copy($_.FullName, $stage)
+    if ((Get-HubDigest $stage) -ne $hash) { throw "Staging failed: $rel" }
+    [void]$plan.Add([pscustomobject]@{
+      Dest=$dest; Stage=$stage; Backup=($stage + '.old'); Hash=$hash;
+      Exists=$exists; Last=[int]($dest -ieq $ExePath)
+    })
+  }
+  foreach ($item in ($plan | Sort-Object Last)) {
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($item.Dest)) | Out-Null
+    if ($item.Exists) {
+      [IO.File]::Replace($item.Stage,$item.Dest,$item.Backup)
+    } else {
+      [IO.File]::Move($item.Stage,$item.Dest)
     }
-    Copy-FileWithRetry $_.FullName $dest
-    $copied++
+    [void]$journal.Add($item)
+    if ((Get-HubDigest $item.Dest) -ne $item.Hash) { throw "Verify failed: $($item.Dest)" }
   }
-  if ($copied -le 0) {
-    throw "No files copied from source dir"
+  if ($PublishedAt) {
+    [IO.File]::WriteAllText((Join-Path $InstallDir '.hub-installed-at'),$PublishedAt)
   }
-  if (-not (Test-Path -LiteralPath $ExePath)) {
-    throw "Exe missing after copy: $ExePath"
-  }
-  Write-Log "Copied $copied files"
+  $committed = $true
+  Write-Log "Verified $($journal.Count) replacements"
   if (-not $SkipLaunch) {
     Write-Log "Launch $ExePath cwd=$InstallDir"
     Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir
@@ -251,9 +292,32 @@ try {
   Write-Log "Cleanup"
   Remove-Item -LiteralPath $SourceDir -Recurse -Force -ErrorAction SilentlyContinue
 } catch {
-  Write-Log ("Update failed: " + $_.Exception.Message)
+  $failure = $_.Exception.Message
+  if (!$committed) {
+    for ($i=$journal.Count-1; $i -ge 0; $i--) {
+      $item = $journal[$i]
+      try {
+        if ($item.Exists) {
+          [IO.File]::Replace($item.Backup,$item.Dest,$item.Stage)
+        } else {
+          [IO.File]::Move($item.Dest,$item.Stage)
+        }
+      } catch {
+        $failure += " Rollback failed: $($item.Dest). Backup: $work"
+        $preserve = $true
+      }
+    }
+  }
+  Write-Log ("Update failed: " + $failure)
+  if (!$SkipLaunch) {
+    $shell = New-Object -ComObject WScript.Shell
+    [void]$shell.Popup("Update failed. Close running copies and retry. See $log",0,"MCP Hub",16)
+  }
   exit 1
 } finally {
+  if ($work -and !$preserve) {
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+  }
   Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }
 ''';

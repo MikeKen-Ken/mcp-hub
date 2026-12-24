@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -72,22 +73,43 @@ class _AppUpdateScreenState extends State<AppUpdateScreen> {
     }
   }
 
-  Future<void> _install() async {
+  Future<void> _install({bool repair = false}) async {
     final check = _check;
-    if (check == null || !check.updateAvailable) return;
+    if (check == null || (!repair && !check.updateAvailable)) return;
     setState(() {
       _busy = true;
       _error = null;
       _progress = 0;
     });
     try {
-      await _service.downloadAndInstall(
-        check,
-        onProgress: (p) {
-          if (!mounted) return;
-          setState(() => _progress = p);
-        },
-      );
+      void progress(double? p) {
+        if (mounted) setState(() => _progress = p);
+      }
+
+      if (repair) {
+        final changed = await _service.repairWindows(
+          check,
+          onProgress: progress,
+        );
+        if (!mounted) return;
+        if (!changed) {
+          setState(() {
+            _busy = false;
+            _progress = null;
+          });
+          showHubNotice(
+            context,
+            message: tr(
+              '安装文件与正式包一致，无需修复。',
+              'Files match the official release.',
+            ),
+            ok: true,
+          );
+          return;
+        }
+      } else {
+        await _service.downloadAndInstall(check, onProgress: progress);
+      }
       if (!mounted) return;
       setState(() => _busy = false);
       showHubNotice(
@@ -123,13 +145,30 @@ class _AppUpdateScreenState extends State<AppUpdateScreen> {
           SettingsSection(
             icon: Icons.system_update_alt_outlined,
             title: tr('软件更新', 'Software Updates'),
-            subtitle: tr('从 GitHub Releases 获取安装包', 'Get installers from GitHub Releases'),
+            subtitle: tr(
+              '从 GitHub Releases 获取安装包',
+              'Get installers from GitHub Releases',
+            ),
             children: [
               ListTile(
                 leading: const Icon(Icons.info_outline),
                 title: Text(tr('当前版本', 'Current version')),
                 subtitle: Text(versionLabel),
               ),
+              if (Platform.isWindows &&
+                  check?.asset != null &&
+                  check!.release?.versionLabel == check.currentVersion)
+                ListTile(
+                  leading: const Icon(Icons.build_outlined),
+                  title: Text(tr('检测并修复', 'Check and repair')),
+                  subtitle: Text(
+                    tr(
+                      '下载同版本正式包核对文件。发现差异时会自动修复并重启，保留用户配置。',
+                      'Download the matching release. Repair differences and restart automatically, keeping your settings.',
+                    ),
+                  ),
+                  onTap: _busy ? null : () => _install(repair: true),
+                ),
               if (check?.release != null)
                 ListTile(
                   leading: const Icon(Icons.new_releases_outlined),
@@ -250,7 +289,9 @@ Future<void> maybePromptAppUpdate(BuildContext context) async {
             'New version ${result.release!.versionLabel} found',
           ),
         ),
-        content: Text(result.message ?? tr('是否打开更新页面？', 'Open the update page?')),
+        content: Text(
+          result.message ?? tr('是否打开更新页面？', 'Open the update page?'),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, 'skip'),

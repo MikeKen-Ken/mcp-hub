@@ -5,7 +5,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $publish = Join-Path $Source 'artifacts/windows/win-x64/publish'
-$target = Join-Path $Release 'CodexTray'
+# Older updaters copy in place. Never overwrite the running legacy tray.
+$version = (Get-Item (Join-Path $Release 'mcp_hub.exe')).VersionInfo.ProductVersion.Split('+')[0]
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Hub version' }
+if (Test-Path (Join-Path $Release 'CodexTray')) { throw 'Legacy tray in build' }
+$target = Join-Path $Release "CodexTray-$version"
 if (!(Test-Path -LiteralPath (Join-Path $Release 'mcp_hub.exe') -PathType Leaf)) {
     throw 'Missing Hub executable'
 }

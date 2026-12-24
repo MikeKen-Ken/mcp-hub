@@ -1,3 +1,4 @@
+import 'package:package_info_plus/package_info_plus.dart';
 import 'dart:io';
 import 'dart:convert';
 import 'package:path/path.dart' as p;
@@ -114,7 +115,7 @@ Get-AppxPackage -Name OpenAI.Codex | ForEach-Object {
     if (root == null) return 'unsupported';
     final bundled = p.join(
       p.dirname(Platform.resolvedExecutable),
-      'CodexTray',
+      'CodexTray-${(await PackageInfo.fromPlatform()).version.split("+").first}',
       'CodexTweaks.Windows.exe',
     );
     final exe = p.join(
@@ -147,8 +148,20 @@ if($t){
   if($env:HUB_ENABLE_TRAY -ne 'disable' -and $t.State -ne 'Disabled' -and $t.Actions.Arguments -eq '--tray'){'tray'}else{'existing'}
 }elseif(Test-Path -LiteralPath $link){
   $w=New-Object -ComObject WScript.Shell
-  if(!(Test-HubShortcut ($w.CreateShortcut($link)))){'existing'}
-  elseif($env:HUB_ENABLE_TRAY -eq 'disable'){Remove-Item -LiteralPath $link; 'removed'}
+ $s=$w.CreateShortcut($link)
+ $parent=Split-Path -Parent $env:HUB_LOCAL_TRAY
+ $root=Split-Path -Parent $parent
+ $old=$s.TargetPath
+ $owned=$s.Description -eq $marker -and $s.Arguments -eq '--tray' -and
+   $old.StartsWith(($root+'\'),[StringComparison]::OrdinalIgnoreCase) -and
+   $old.Substring($root.Length+1) -match '^CodexTray(-\d+\.\d+\.\d+)?\\CodexTweaks\.Windows\.exe$'
+ if($owned -and $env:HUB_ENABLE_TRAY -eq 'yes' -and (Test-Path -LiteralPath $env:HUB_LOCAL_TRAY)){
+   $s.TargetPath=$env:HUB_LOCAL_TRAY
+   $s.WorkingDirectory=$parent
+   $s.Save()
+ }
+ if(!$owned -and !(Test-HubShortcut $s)){'existing'}
+ elseif($env:HUB_ENABLE_TRAY -eq 'disable'){Remove-Item -LiteralPath $link; 'removed'}
   else{'tray'}
 }
 elseif($env:HUB_ENABLE_TRAY -ne 'yes'){'off'}

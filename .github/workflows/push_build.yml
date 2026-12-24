@@ -189,9 +189,9 @@ jobs:
       - name: Zip Windows build for release
         run: |
           cd windows-release
-          test -s CodexTray/CodexTweaks.Windows.exe
-          test -s CodexTray/codex-tweaks-backend.exe
-          test -s CodexTray/LICENSE.txt
+          test -s CodexTray-${{ needs.version.outputs.version }}/CodexTweaks.Windows.exe
+          test -s CodexTray-${{ needs.version.outputs.version }}/codex-tweaks-backend.exe
+          test -s CodexTray-${{ needs.version.outputs.version }}/LICENSE.txt
           zip -r ../McpHub-${{ needs.version.outputs.version }}-windows-x86-64.zip .
 
       # 正式发布（非 draft），便于客户端软件内更新通过公开 API 发现
