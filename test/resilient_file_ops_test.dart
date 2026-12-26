@@ -1,11 +1,12 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/common/resilient_file_ops.dart';
+import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_hooks_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_skill_converter.dart';
-import 'package:mcp_hub/features/skill_sync/convert/cursor_to_deepseek_converter.dart';
-import 'package:mcp_hub/features/skill_sync/convert/cursor_to_doubao_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_opencode_converter.dart';
+import 'package:mcp_hub/features/skill_sync/cursor_hooks_bundle.dart';
 import 'package:mcp_hub/features/skill_sync/skill_folder_copy.dart';
 import 'package:path/path.dart' as p;
 
@@ -91,7 +92,7 @@ void main() {
     expect(await File(p.join(dst.path, 'notes.md')).readAsString(), 'notes');
   });
 
-  test('Codex / OpenCode / DeepSeek / Doubao 二次转换相同内容时不重写生成文件', () async {
+  test('Codex / OpenCode Skill 与 Codex hooks.json 二次转换相同内容时不重写生成文件', () async {
     final srcRoot = Directory(p.join(temp.path, 'agy_skills'))..createSync();
     final skillDir = Directory(p.join(srcRoot.path, 'demo-skill'))..createSync();
     await File(p.join(skillDir.path, 'SKILL.md')).writeAsString(
@@ -99,10 +100,14 @@ void main() {
     );
     await File(p.join(skillDir.path, 'helper.txt')).writeAsString('hi');
 
+    final agyCfg = Directory(p.join(temp.path, 'agy_cfg'))..createSync();
+    await File(p.join(agyCfg.path, 'hooks.json')).writeAsString(
+      '{"safety-guard":{"enabled":true,"PreToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"node ./hooks/guard.mjs","timeout":5}]}]}}',
+    );
+
     final codexOut = p.join(temp.path, 'codex_skills');
+    final codexCfg = p.join(temp.path, 'codex_cfg');
     final openCodeOut = p.join(temp.path, 'opencode_skills');
-    final deepSeekOut = p.join(temp.path, 'deepseek_skills');
-    final doubaoOut = p.join(temp.path, 'doubao_skills');
 
     await const CursorToCodexSkillConverter().convertAll(
       cursorSkillsDir: srcRoot.path,
@@ -112,22 +117,17 @@ void main() {
       sourceDir: srcRoot.path,
       targetDir: openCodeOut,
     );
-    await const CursorToDeepSeekConverter().convertSkills(
-      sourceDir: srcRoot.path,
-      targetDir: deepSeekOut,
-    );
-    await const CursorToDoubaoConverter().convertSkills(
-      sourceDir: srcRoot.path,
-      targetDir: doubaoOut,
+    await const CursorToCodexHooksConverter().convertAll(
+      cursor: CursorHooksLayout(configDirectory: agyCfg.path),
+      codex: CursorHooksLayout(configDirectory: codexCfg),
     );
 
     final fixed = DateTime.utc(2025, 3, 4, 5, 6, 7);
     final trackedFiles = [
       File(p.join(codexOut, 'demo-skill', 'agents', 'openai.yaml')),
       File(p.join(openCodeOut, 'demo-skill', 'SKILL.md')),
-      File(p.join(deepSeekOut, 'demo-skill', 'SKILL.md')),
-      File(p.join(doubaoOut, 'demo-skill', 'SKILL.md')),
       File(p.join(openCodeOut, 'demo-skill', 'helper.txt')),
+      File(p.join(codexCfg, 'hooks.json')),
     ];
     for (final f in trackedFiles) {
       expect(await f.exists(), isTrue, reason: 'missing ${f.path}');
@@ -142,13 +142,9 @@ void main() {
       sourceDir: srcRoot.path,
       targetDir: openCodeOut,
     );
-    await const CursorToDeepSeekConverter().convertSkills(
-      sourceDir: srcRoot.path,
-      targetDir: deepSeekOut,
-    );
-    await const CursorToDoubaoConverter().convertSkills(
-      sourceDir: srcRoot.path,
-      targetDir: doubaoOut,
+    await const CursorToCodexHooksConverter().convertAll(
+      cursor: CursorHooksLayout(configDirectory: agyCfg.path),
+      codex: CursorHooksLayout(configDirectory: codexCfg),
     );
 
     for (final f in trackedFiles) {
@@ -158,5 +154,66 @@ void main() {
         reason: 'unexpected rewrite on ${f.path}',
       );
     }
+  });
+
+  test('writeStringAtomic 与 writeBytesAtomic 保留 .bak 且不残留 .tmp', () async {
+    final file = File(p.join(temp.path, 'atomic', 'catalog.json'));
+    await ResilientFileOps.writeStringAtomic(file, '{"v":1}', keepBackup: true);
+    expect(await file.readAsString(), '{"v":1}');
+
+    await ResilientFileOps.writeStringAtomic(file, '{"v":2}', keepBackup: true);
+    expect(await file.readAsString(), '{"v":2}');
+    expect(await File('${file.path}.bak').readAsString(), '{"v":1}');
+
+    final leftovers = file.parent
+        .listSync()
+        .where((e) => e.path.endsWith('.tmp') || e.path.endsWith('.old'))
+        .toList();
+    expect(leftovers, isEmpty);
+  });
+
+  test('assertNoSymlinkBetween 放行合法子路径并拒绝越界路径', () async {
+    final root = Directory(p.join(temp.path, 'safe_root'))..createSync();
+    final nested = File(p.join(root.path, 'sub', 'ok.txt'))
+      ..createSync(recursive: true);
+
+    await ResilientFileOps.assertNoSymlinkBetween(
+      rootDir: root.path,
+      targetPath: nested.path,
+    );
+
+    final outside = p.join(temp.path, 'other', 'evil.txt');
+    await expectLater(
+      ResilientFileOps.assertNoSymlinkBetween(
+        rootDir: root.path,
+        targetPath: outside,
+      ),
+      throwsFormatException,
+    );
+  });
+
+  test('P1-01 filesEqual 与 filesEqualSync 在超过 64 KB 时分块比对准确', () async {
+    final baseBytes = Uint8List.fromList(
+      List<int>.generate(160 * 1024, (i) => i & 0xff),
+    );
+    final fileA = File(p.join(temp.path, 'big_a.bin'))
+      ..writeAsBytesSync(baseBytes);
+    final fileSame = File(p.join(temp.path, 'big_same.bin'))
+      ..writeAsBytesSync(baseBytes);
+
+    final diffHead = Uint8List.fromList(baseBytes)..[0] ^= 0xff;
+    final fileHead = File(p.join(temp.path, 'big_head.bin'))
+      ..writeAsBytesSync(diffHead);
+
+    final diffTail = Uint8List.fromList(baseBytes)..[baseBytes.length - 1] ^= 0xff;
+    final fileTail = File(p.join(temp.path, 'big_tail.bin'))
+      ..writeAsBytesSync(diffTail);
+
+    expect(await ResilientFileOps.filesEqual(fileA, fileSame), isTrue);
+    expect(ResilientFileOps.filesEqualSync(fileA, fileSame), isTrue);
+    expect(await ResilientFileOps.filesEqual(fileA, fileHead), isFalse);
+    expect(ResilientFileOps.filesEqualSync(fileA, fileHead), isFalse);
+    expect(await ResilientFileOps.filesEqual(fileA, fileTail), isFalse);
+    expect(ResilientFileOps.filesEqualSync(fileA, fileTail), isFalse);
   });
 }

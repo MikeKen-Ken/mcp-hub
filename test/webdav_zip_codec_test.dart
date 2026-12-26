@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:archive/archive.dart';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/webdav/catalog_sync_document.dart';
 import 'package:mcp_hub/webdav/catalog_zip_codec.dart';
@@ -135,5 +137,100 @@ void main() {
       File(p.join(dest.path, ZipPackageMeta.entryName)).existsSync(),
       isFalse,
     );
+  });
+
+  test('ZipDirectoryCodec 拒绝绝对路径、盘符、目录穿越和 symlink 条目并放行合法双点文件名', () async {
+    final archive = Archive()
+      ..addFile(ArchiveFile('/evil_abs.txt', 4, 'evil'.codeUnits))
+      ..addFile(ArchiveFile('C:/evil_drive.txt', 4, 'evil'.codeUnits))
+      ..addFile(ArchiveFile('../evil_up.txt', 4, 'evil'.codeUnits))
+      ..addFile(ArchiveFile('sub/../../evil_nested.txt', 4, 'evil'.codeUnits))
+      ..addFile(ArchiveFile('notes..md', 2, 'ok'.codeUnits))
+      ..addFile(ArchiveFile('safe/a.txt', 1, 'a'.codeUnits));
+    final symlink = ArchiveFile('link.txt', 4, '/etc'.codeUnits)
+      ..mode = 0xa1ff
+      ..symbolicLink = '/etc';
+    archive.addFile(symlink);
+
+    final zipBytes = ZipEncoder().encodeBytes(archive);
+    final dest = Directory(p.join(temp.path, 'zip_safe_out'));
+    final count = await const ZipDirectoryCodec().extractBytes(
+      zipBytes: zipBytes,
+      targetDir: dest.path,
+      wipeTarget: true,
+    );
+
+    expect(count, 2);
+    expect(File(p.join(dest.path, 'notes..md')).readAsStringSync(), 'ok');
+    expect(File(p.join(dest.path, 'safe', 'a.txt')).readAsStringSync(), 'a');
+    expect(File(p.join(dest.path, 'link.txt')).existsSync(), isFalse);
+    expect(File(p.join(dest.path, 'evil_abs.txt')).existsSync(), isFalse);
+    expect(File(p.join(dest.path, 'evil_drive.txt')).existsSync(), isFalse);
+    expect(File(p.join(temp.path, 'evil_up.txt')).existsSync(), isFalse);
+  });
+
+  test('P1-04 extractBytesWithMeta dirHash matches computeEntriesHash with .syncignore', () async {
+    final source = Directory(p.join(temp.path, 'hash_src'))..createSync();
+    File(p.join(source.path, '.syncignore')).writeAsStringSync('ignored.txt\n');
+    File(p.join(source.path, 'keep.txt')).writeAsStringSync('hello');
+    File(p.join(source.path, 'ignored.txt')).writeAsStringSync('skip-me');
+    File(p.join(source.path, 'sub', 'a.md'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('# sub');
+
+    const codec = ZipDirectoryCodec();
+    final packed = await codec.packDirectoryToBytes(
+      sourceDir: source.path,
+      skipDotEntries: true,
+      useSyncPackFilter: false,
+    );
+    final dest = Directory(p.join(temp.path, 'hash_out'));
+    final extracted = await codec.extractBytesWithMeta(
+      zipBytes: packed.bytes,
+      targetDir: dest.path,
+      wipeTarget: true,
+      skipDotEntries: true,
+      computeDirHash: true,
+      useSyncPackFilterForHash: true,
+    );
+    final entries = await codec.collectDirectoryEntries(
+      sourceDir: dest.path,
+      skipDotEntries: true,
+      useSyncPackFilter: true,
+    );
+    final expectedHash = await codec.computeEntriesHash(entries);
+    expect(extracted.dirHash, expectedHash);
+  });
+
+  test('P1-04 extractBytesWithMeta dirHash matches computeEntriesHash for plugin pack with skipDotEntries=false', () async {
+    final source = Directory(p.join(temp.path, 'plugin_hash_src'))..createSync();
+    File(p.join(source.path, '.syncignore')).writeAsStringSync('local.tmp\n');
+    File(p.join(source.path, 'plugin.json')).writeAsStringSync('{"name":"demo"}');
+    File(p.join(source.path, 'local.tmp')).writeAsStringSync('skip');
+    File(p.join(source.path, '.data', 'state.json'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{"state":1}');
+
+    const codec = ZipDirectoryCodec();
+    final packed = await codec.packDirectoryToBytes(
+      sourceDir: source.path,
+      skipDotEntries: false,
+      useSyncPackFilter: false,
+    );
+    final dest = Directory(p.join(temp.path, 'plugin_hash_out'));
+    final extracted = await codec.extractBytesWithMeta(
+      zipBytes: packed.bytes,
+      targetDir: dest.path,
+      wipeTarget: true,
+      skipDotEntries: false,
+      computeDirHash: true,
+      useSyncPackFilterForHash: true,
+    );
+    final entries = await codec.collectDirectoryEntries(
+      sourceDir: dest.path,
+      skipDotEntries: false,
+      useSyncPackFilter: true,
+    );
+    expect(extracted.dirHash, await codec.computeEntriesHash(entries));
   });
 }

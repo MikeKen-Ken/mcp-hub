@@ -22,7 +22,6 @@ Future<void> _withSkills(Future<void> Function() body) async {
     await McpPaths.withProfile(home, () async {
       final source = Directory(McpPaths.antigravitySkillsPath);
       expect(p.isWithin(home.absolute.path, source.path), isTrue);
-      expect(p.isWithin(home.absolute.path, McpPaths.doubaoSkillsPath), isTrue);
       await source.create(recursive: true);
       await body();
     });

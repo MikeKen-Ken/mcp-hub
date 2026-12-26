@@ -20,11 +20,13 @@ class SkillFolderTransferResult {
     required this.fileCount,
     this.uploadedAt,
     this.skipped = false,
+    this.dirHash,
   });
 
   final int fileCount;
   final DateTime? uploadedAt;
   final bool skipped;
+  final String? dirHash;
 }
 
 class SkillFolderPushResult {
@@ -136,11 +138,14 @@ class SkillWebDavFolderSync {
       wipeTarget: true,
     );
     if (extracted != null) {
-      final newEntries = await _zipCodec.collectDirectoryEntries(
-        sourceDir: localDir,
-        useSyncPackFilter: true,
-      );
-      final newCacheHash = await _zipCodec.computeEntriesHash(newEntries);
+      final newCacheHash =
+          extracted.dirHash ??
+          await _zipCodec.computeEntriesHash(
+            await _zipCodec.collectDirectoryEntries(
+              sourceDir: localDir,
+              useSyncPackFilter: true,
+            ),
+          );
       await _syncStateStore.save(
         resourceWireName,
         PackageSyncState(
@@ -389,10 +394,13 @@ class SkillWebDavFolderSync {
       zipBytes: bytes,
       targetDir: localDir,
       wipeTarget: wipeTarget,
+      computeDirHash: wipeTarget,
+      useSyncPackFilterForHash: wipeTarget,
     );
     return SkillFolderTransferResult(
       fileCount: extracted.fileCount,
       uploadedAt: extracted.meta?.uploadedAt ?? remoteModified,
+      dirHash: extracted.dirHash,
     );
   }
 

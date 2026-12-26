@@ -5,11 +5,11 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:path/path.dart' as p;
 
-/// Cursor / Codex config paths and Hub data directories.
+/// Client config paths and Hub data directories.
 abstract final class McpPaths {
   static final _profileKey = Object();
 
-  /// Scope all conversion paths to one test, including Windows local app data.
+  /// Scope all conversion paths to one test, isolating from host env overrides.
   @visibleForTesting
   static T withProfile<T>(Directory home, T Function() run) =>
       runZoned(run, zoneValues: {_profileKey: home.absolute.path});
@@ -23,15 +23,24 @@ abstract final class McpPaths {
     return Directory.current.path;
   }
 
+  static String? _envOverride(String name) {
+    if (Zone.current[_profileKey] != null) return null;
+    final value = Platform.environment[name]?.trim();
+    if (value == null || value.isEmpty) return null;
+    return value;
+  }
+
   static String get cursorMcpJsonPath =>
       p.join(_userProfile, '.cursor', 'mcp.json');
 
   static String get cursorConfigDirectory => p.dirname(cursorMcpJsonPath);
 
-  static String get codexConfigTomlPath =>
-      p.join(_userProfile, '.codex', 'config.toml');
+  /// Codex 全局配置目录（未在测试隔离下时尊重 `$CODEX_HOME`，默认 `~/.codex`）。
+  static String get codexConfigDirectory =>
+      _envOverride('CODEX_HOME') ?? p.join(_userProfile, '.codex');
 
-  static String get codexConfigDirectory => p.dirname(codexConfigTomlPath);
+  static String get codexConfigTomlPath =>
+      p.join(codexConfigDirectory, 'config.toml');
 
   /// Runtime checkouts live outside the packaged app install dir.
   static String get hubDataRoot => p.join(_userProfile, '.mcp-hub');
@@ -77,7 +86,7 @@ abstract final class McpPaths {
       p.join(_userProfile, '.cursor', 'skills');
 
   /// Codex Skill 目录。
-  static String get codexSkillsPath => p.join(_userProfile, '.codex', 'skills');
+  static String get codexSkillsPath => p.join(codexConfigDirectory, 'skills');
 
   static String get cursorCommandsPath =>
       p.join(_userProfile, '.cursor', 'commands');
@@ -91,29 +100,58 @@ abstract final class McpPaths {
 
   static String get cursorRulesPath => p.join(_userProfile, '.cursor', 'rules');
 
-  static String get codexRulesPath => p.join(_userProfile, '.codex', 'rules');
+  static String get codexRulesPath => p.join(codexConfigDirectory, 'rules');
 
-  /// Codex global agent instructions (written by Cursor `~/.cursor/rules` conversion).
+  /// Codex global agent instructions (written by Antigravity `GEMINI.md` conversion).
   static String get codexAgentsMdPath =>
-      p.join(_userProfile, '.codex', 'AGENTS.md');
+      p.join(codexConfigDirectory, 'AGENTS.md');
 
   static String get codexHooksJsonPath =>
-      p.join(_userProfile, '.codex', 'hooks.json');
+      p.join(codexConfigDirectory, 'hooks.json');
 
-  static String get codexHooksPath => p.join(_userProfile, '.codex', 'hooks');
+  static String get codexHooksPath => p.join(codexConfigDirectory, 'hooks');
 
-  /// OpenCode 全局配置目录（Windows：`%USERPROFILE%\\.config\\opencode`）。
-  static String get openCodeConfigDirectory =>
-      p.join(_userProfile, '.config', 'opencode');
+  /// OpenCode 全局配置目录（尊重 `$XDG_CONFIG_HOME`，默认 `~/.config/opencode`）。
+  static String get openCodeConfigDirectory {
+    final xdg = _envOverride('XDG_CONFIG_HOME');
+    if (xdg != null) return p.join(xdg, 'opencode');
+    return p.join(_userProfile, '.config', 'opencode');
+  }
+
+  static String? _cachedOpenCodeDir;
+  static String? _cachedOpenCodeConfigPath;
+  static int _cachedOpenCodeAtMs = 0;
+  static const int _openCodeCacheTtlMs = 2000;
+
+  @visibleForTesting
+  static void resetOpenCodePathCache() {
+    _cachedOpenCodeDir = null;
+    _cachedOpenCodeConfigPath = null;
+    _cachedOpenCodeAtMs = 0;
+  }
 
   /// OpenCode MCP 配置（优先 `opencode.json`，若不存在而 `opencode.jsonc` 存在则选后者）。
+  /// 结果按配置目录缓存 2s，避免 UI `build()` 重复执行同步 `existsSync()`。
   static String get openCodeMcpConfigPath {
-    final jsonPath = p.join(openCodeConfigDirectory, 'opencode.json');
-    final jsoncPath = p.join(openCodeConfigDirectory, 'opencode.jsonc');
-    if (!File(jsonPath).existsSync() && File(jsoncPath).existsSync()) {
-      return jsoncPath;
+    final dir = openCodeConfigDirectory;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final elapsed = nowMs - _cachedOpenCodeAtMs;
+    if (_cachedOpenCodeDir == dir &&
+        _cachedOpenCodeConfigPath != null &&
+        elapsed >= 0 &&
+        elapsed < _openCodeCacheTtlMs) {
+      return _cachedOpenCodeConfigPath!;
     }
-    return jsonPath;
+    final jsonPath = p.join(dir, 'opencode.json');
+    final jsoncPath = p.join(dir, 'opencode.jsonc');
+    final resolved =
+        (!File(jsonPath).existsSync() && File(jsoncPath).existsSync())
+            ? jsoncPath
+            : jsonPath;
+    _cachedOpenCodeDir = dir;
+    _cachedOpenCodeConfigPath = resolved;
+    _cachedOpenCodeAtMs = nowMs;
+    return resolved;
   }
 
   static String get openCodeSkillsPath =>
@@ -124,51 +162,6 @@ abstract final class McpPaths {
 
   static String get openCodeCommandsPath =>
       p.join(openCodeConfigDirectory, 'commands');
-
-  /// WorkBuddy 国内版配置目录（`~/.workbuddy`）。
-  static String get workBuddyConfigDirectory =>
-      p.join(_userProfile, '.workbuddy');
-
-  /// WorkBuddy 国内版用户级 MCP 配置（`~/.workbuddy/mcp.json`）。
-  static String get workBuddyMcpConfigPath =>
-      p.join(workBuddyConfigDirectory, 'mcp.json');
-
-  /// WorkBuddy AI 国际版配置目录（`~/.workbuddy-ai`，路径待本机核实）。
-  static String get workBuddyAiConfigDirectory =>
-      p.join(_userProfile, '.workbuddy-ai');
-
-  /// WorkBuddy AI 国际版用户级 MCP 配置（`~/.workbuddy-ai/mcp.json`）。
-  static String get workBuddyAiMcpConfigPath =>
-      p.join(workBuddyAiConfigDirectory, 'mcp.json');
-
-  /// WorkBuddy 用户级 Skill 目录（`~/.workbuddy/skills`）。
-  static String get workBuddySkillsPath =>
-      p.join(workBuddyConfigDirectory, 'skills');
-
-  /// WorkBuddy 用户级 Rule 目录（`~/.workbuddy/rules`，递归加载 `.md` / `.mdc`）。
-  static String get workBuddyRulesPath =>
-      p.join(workBuddyConfigDirectory, 'rules');
-
-  static String get workBuddyAiSkillsPath =>
-      p.join(workBuddyAiConfigDirectory, 'skills');
-
-  static String get workBuddyAiRulesPath =>
-      p.join(workBuddyAiConfigDirectory, 'rules');
-
-  /// DeepSeek Harness 配置根（`$DSH_HOME`，默认 `~/.dsh`）。
-  static String get deepSeekConfigDirectory => p.join(_userProfile, '.dsh');
-
-  /// 用户级 Cordis patch。Hub 只改写其中的 `mcp-hub` 标记段。
-  static String get deepSeekMcpConfigPath =>
-      p.join(deepSeekConfigDirectory, 'cordis.patch.yml');
-
-  /// 用户级 Skill 根（rank 400，`~/.dsh/skills`）。
-  static String get deepSeekSkillsPath =>
-      p.join(deepSeekConfigDirectory, 'skills');
-
-  /// 用户级全局说明。Harness 把它放进每个 Session 的基线。
-  static String get deepSeekAgentsMdPath =>
-      p.join(deepSeekConfigDirectory, 'AGENTS.md');
 
   /// Google Antigravity 用户目录（`~/.gemini`，IDE / CLI 共用）。
   static String get antigravityHomeDirectory => p.join(_userProfile, '.gemini');
@@ -215,25 +208,6 @@ abstract final class McpPaths {
   /// Antigravity 插件 WebDAV 本地缓存目录。
   static String get antigravityPluginsCachePath =>
       p.join(agentResourcesCacheRoot, 'antigravity-plugins');
-
-  /// 豆包电脑版数据目录（Windows：`%LOCALAPPDATA%\Doubao\User Data\Default`）。
-  static String get _doubaoUserDataDirectory {
-    final localAppData = Zone.current[_profileKey] == null
-        ? Platform.environment['LOCALAPPDATA']
-        : null;
-    final base = (localAppData != null && localAppData.isNotEmpty)
-        ? localAppData
-        : p.join(_userProfile, 'AppData', 'Local');
-    return p.join(base, 'Doubao', 'User Data', 'Default');
-  }
-
-  /// 豆包工作任务的本地工作区（`.doubao/agent_mode/workspace`）。
-  static String get doubaoWorkspacePath =>
-      p.join(_doubaoUserDataDirectory, '.doubao', 'agent_mode', 'workspace');
-
-  /// 豆包本地技能目录（`.user_skills`）。豆包没有用户可写的本地 MCP 文件。
-  static String get doubaoSkillsPath =>
-      p.join(doubaoWorkspacePath, '.user_skills');
 
   static bool get isDesktopSupported =>
       Platform.isWindows || Platform.isLinux || Platform.isMacOS;

@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -19,6 +21,26 @@ class McpHubApp extends StatefulWidget {
 class _McpHubAppState extends State<McpHubApp> {
   final _navigatorKey = GlobalKey<NavigatorState>();
   final _routeObserver = _HubNavigatorObserver();
+  AppLifecycleListener? _lifecycleListener;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycleListener = AppLifecycleListener(
+      onExitRequested: () async {
+        if (mounted) {
+          await context.read<HubController>().shutdown();
+        }
+        return AppExitResponse.exit;
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _lifecycleListener?.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -40,7 +62,7 @@ class _McpHubAppState extends State<McpHubApp> {
             onInvoke: (_) {
               final navigator = _navigatorKey.currentState;
               if (_routeObserver.canPop && navigator != null) {
-                navigator.pop();
+                navigator.maybePop();
               }
               return null;
             },
@@ -85,8 +107,7 @@ class _HubNavigatorObserver extends NavigatorObserver {
 
 Future<void> bootstrap() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await AppLocale.load();
-  await AppThemeMode.load();
+  await Future.wait([AppLocale.load(), AppThemeMode.load()]);
   final hub = HubController();
   runApp(ChangeNotifierProvider.value(value: hub, child: const McpHubApp()));
   await hub.load();

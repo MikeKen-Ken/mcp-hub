@@ -61,10 +61,34 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
 
   @override
   Widget build(BuildContext context) {
-    final hub = context.watch<HubController>();
+    final filteredIdsKey = context.select<HubController, String>((hub) {
+      final ids = _filteredServers(hub).map((s) => s.id).join('\x00');
+      return ids;
+    });
+    final totalServers = context.select<HubController, int>(
+      (hub) => hub.servers.length,
+    );
+    final hasUpdatable = context.select<HubController, bool>(
+      (hub) => hub.hasUpdatableServers,
+    );
+    final alignKey = context.select<HubController, String>(
+      (hub) => [
+        for (final platform in AgentPlatforms.mcpConfigurable)
+          () {
+            final r = hub.clientAlignReport(platform.id);
+            return r == null
+                ? '${platform.id.name}:?'
+                : '${platform.id.name}:${r.isAligned}:${r.shortLabel}:${r.prefixedReason}';
+          }(),
+      ].join('|'),
+    );
+    assert(alignKey.isNotEmpty || AgentPlatforms.mcpConfigurable.isEmpty);
+    final hub = context.read<HubController>();
     final supported = hub.isDesktopSupported;
     final platforms = AgentPlatforms.mcpConfigurable;
-    final filtered = _filteredServers(hub);
+    final filteredIds = filteredIdsKey.isEmpty
+        ? const <String>[]
+        : filteredIdsKey.split('\x00');
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 
@@ -83,9 +107,14 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 1120),
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(28, 22, 28, 32),
-          children: [
+        child: CustomScrollView(
+          slivers: [
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(28, 22, 28, 0),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -119,7 +148,7 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
                       icon: const Icon(Icons.refresh, size: 19),
                     ),
                     OutlinedButton.icon(
-                      onPressed: hub.hasUpdatableServers
+                      onPressed: hasUpdatable
                           ? () async {
                               await hub.updateAllServers();
                               if (!context.mounted) return;
@@ -239,7 +268,17 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
                             report: hub.clientAlignReport(platform.id),
                             onTap: !supported
                                 ? null
-                                : () => hub.configureClient(platform.id),
+                                : () async {
+                                    final result = await hub.configureClient(
+                                      platform.id,
+                                    );
+                                    if (!context.mounted) return;
+                                    showHubNotice(
+                                      context,
+                                      message: result.message,
+                                      ok: result.ok,
+                                    );
+                                  },
                           ),
                       ],
                     ),
@@ -269,8 +308,8 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
             const SizedBox(height: 20),
             SectionHeader(
               tr(
-                '本地 MCP 列表（共 ${hub.servers.length} 个）',
-                'Local MCP List (${hub.servers.length})',
+                '本地 MCP 列表（共 $totalServers 个）',
+                'Local MCP List ($totalServers)',
               ),
             ),
             const SizedBox(height: 10),
@@ -343,36 +382,51 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
               },
             ),
             const SizedBox(height: 12),
-            if (filtered.isEmpty)
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 28,
-                    horizontal: 16,
-                  ),
-                  child: Center(
-                    child: Text(
-                      hub.servers.isEmpty
-                          ? tr(
-                              '暂无 MCP 服务，点击右上角「添加 MCP」开始。',
-                              'No MCP servers yet. Click Add MCP to get started.',
-                            )
-                          : tr('没有符合当前筛选条件的 MCP 服务', 'No matching MCP servers'),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
+                  ],
+                ),
+              ),
+            ),
+            if (filteredIds.isEmpty)
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(28, 0, 28, 32),
+                sliver: SliverToBoxAdapter(
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 28,
+                        horizontal: 16,
+                      ),
+                      child: Center(
+                        child: Text(
+                          totalServers == 0
+                              ? tr(
+                                  '暂无 MCP 服务，点击右上角「添加 MCP」开始。',
+                                  'No MCP servers yet. Click Add MCP to get started.',
+                                )
+                              : tr('没有符合当前筛选条件的 MCP 服务', 'No matching MCP servers'),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
                       ),
                     ),
                   ),
                 ),
               )
             else
-              for (var i = 0; i < filtered.length; i++) ...[
-                if (i > 0) const SizedBox(height: 10),
-                ServerTile(
-                  key: ValueKey(filtered[i].id),
-                  serverId: filtered[i].id,
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(28, 0, 28, 32),
+                sliver: SliverList.builder(
+                  itemCount: filteredIds.length,
+                  itemBuilder: (context, index) => Padding(
+                    padding: EdgeInsets.only(top: index == 0 ? 0 : 10),
+                    child: ServerTile(
+                      key: ValueKey(filteredIds[index]),
+                      serverId: filteredIds[index],
+                    ),
+                  ),
                 ),
-              ],
+              ),
           ],
         ),
       ),
@@ -380,7 +434,7 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
   }
 }
 
-class _ClientChip extends StatelessWidget {
+class _ClientChip extends StatefulWidget {
   const _ClientChip({
     required this.label,
     required this.report,
@@ -389,13 +443,33 @@ class _ClientChip extends StatelessWidget {
 
   final String label;
   final dynamic report;
-  final VoidCallback? onTap;
+  final Future<void> Function()? onTap;
+
+  @override
+  State<_ClientChip> createState() => _ClientChipState();
+}
+
+class _ClientChipState extends State<_ClientChip> {
+  bool _busy = false;
+
+  Future<void> _handleTap() async {
+    final onTap = widget.onTap;
+    if (_busy || onTap == null) return;
+    setState(() => _busy = true);
+    try {
+      await onTap();
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final aligned = report?.isAligned == true;
-    final checking = report == null;
+    final aligned = widget.report?.isAligned == true;
+    final checking = widget.report == null;
     final dotColor = checking
         ? scheme.onSurfaceVariant
         : aligned
@@ -403,24 +477,34 @@ class _ClientChip extends StatelessWidget {
         : AppTheme.warning(context);
     final statusText = checking
         ? tr('检测中…', 'Checking…')
-        : report.shortLabel as String;
+        : widget.report.shortLabel as String;
 
     return OutlinedButton(
       style: OutlinedButton.styleFrom(
         minimumSize: const Size(0, 32),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       ),
-      onPressed: onTap,
+      onPressed: widget.onTap == null || _busy ? null : _handleTap,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(shape: BoxShape.circle, color: dotColor),
-          ),
+          if (_busy)
+            const SizedBox(
+              width: 10,
+              height: 10,
+              child: CircularProgressIndicator(strokeWidth: 1.5),
+            )
+          else
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: dotColor,
+              ),
+            ),
           const SizedBox(width: 7),
-          Text('$label · $statusText'),
+          Text('${widget.label} · $statusText'),
         ],
       ),
     );

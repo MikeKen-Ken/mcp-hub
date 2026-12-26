@@ -98,6 +98,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   String? lastError;
   bool _disposed = false;
   Timer? _exitWatchTimer;
+  bool _exitPollInFlight = false;
 
   bool get hasPendingColdApply => pendingColdItems.isNotEmpty;
 
@@ -132,7 +133,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     await refreshLocalPlugins();
   }
 
-  Future<void> refreshLocalPlugins() async {
+  Future<void> refreshLocalPlugins({bool notify = true}) async {
     final pDir = _pluginsDirProvider();
     final cDir = _cacheDirProvider();
     plugins = pDir == null
@@ -151,7 +152,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         await Directory(
           p.join(cDir, AntigravityConfigSync.bundleDirName),
         ).exists();
-    _notify();
+    if (notify) _notify();
   }
 
   Future<void> setPluginSelected(String dirName, bool selected) async {
@@ -204,6 +205,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         final pluginEntries = await _zipCodec.collectDirectoryEntries(
           sourceDir: p.join(pDir, dirName),
           skipDotEntries: false,
+          useSyncPackFilter: true,
           shouldSkip: AntigravityPluginPackFilter.shouldSkipRelativePath,
         );
         for (final entry in pluginEntries) {
@@ -331,6 +333,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             final cacheEntries = await _zipCodec.collectDirectoryEntries(
               sourceDir: cDir,
               skipDotEntries: false,
+              useSyncPackFilter: true,
             );
             final currentCacheHash = await _zipCodec.computeEntriesHash(
               cacheEntries,
@@ -371,12 +374,18 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             targetDir: cDir,
             wipeTarget: true,
             skipDotEntries: false,
+            computeDirHash: true,
+            useSyncPackFilterForHash: true,
           );
-          final cacheEntries = await _zipCodec.collectDirectoryEntries(
-            sourceDir: cDir,
-            skipDotEntries: false,
-          );
-          final cacheHash = await _zipCodec.computeEntriesHash(cacheEntries);
+          final cacheHash =
+              extracted.dirHash ??
+              await _zipCodec.computeEntriesHash(
+                await _zipCodec.collectDirectoryEntries(
+                  sourceDir: cDir,
+                  skipDotEntries: false,
+                  useSyncPackFilter: true,
+                ),
+              );
           await _syncStateStore.save(
             PackageVersionStore.antigravityPluginsKey,
             PackageSyncState(
@@ -540,6 +549,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           final cacheEntries = await _zipCodec.collectDirectoryEntries(
             sourceDir: cDir,
             skipDotEntries: false,
+            useSyncPackFilter: true,
           );
           final cacheHash = await _zipCodec.computeEntriesHash(cacheEntries);
           await _syncStateStore.save(
@@ -639,62 +649,39 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       var unchangedPlugins = 0;
       for (final item in cached) {
         final targetPluginDir = p.join(pDir, item.dirName);
-        final diff = await AntigravityDiffSync.computeDirectoryDiff(
-          sourceDir: item.path,
-          targetDir: targetPluginDir,
-          isExcluded: _isPluginPackExcluded,
-        );
+        final computed =
+            await AntigravityDiffSync.computePluginDirectoryDiffAndCold(
+              sourceDir: item.path,
+              targetDir: targetPluginDir,
+              useSyncIgnore: true,
+            );
+        final diff = computed.diff;
         final needsDeps =
             autoInstallDeps && await _needsNpmInstall(item.path, targetPluginDir);
         if (!diff.hasChanges && !needsDeps) {
           unchangedPlugins += 1;
           continue;
         }
-        final isCold = await AntigravityDiffSync.isColdPlugin(
-          sourcePluginDir: item.path,
-          targetPluginDir: targetPluginDir,
-          diff: diff,
-        );
         pluginPlans.add((
           info: item,
           targetDir: targetPluginDir,
           diff: diff,
           needsDeps: needsDeps,
-          isCold: isCold,
+          isCold: computed.isCold,
         ));
       }
 
       final cachedDirNames = {for (final item in cached) item.dirName};
       final localByDir = {
         for (final item in await AntigravityPluginInfo.scanDirectory(pDir))
-          item.dirName: item,
+          item.dirName: item.title,
       };
-      final extraPluginsToDelete = <({
-        String dirName,
-        String title,
-        String path,
-        bool isCold,
-      })>[];
-      await for (final entity in Directory(pDir).list(followLinks: false)) {
-        if (entity is! Directory) continue;
-        final dirName = p.basename(entity.path);
-        if (dirName.startsWith('.') || cachedDirNames.contains(dirName)) {
-          continue;
-        }
-        final title = localByDir[dirName]?.title ?? dirName;
-        final isCold = await AntigravityDiffSync.isColdPluginDirectory(
-          entity.path,
-        );
-        extraPluginsToDelete.add((
-          dirName: dirName,
-          title: title,
-          path: entity.path,
-          isCold: isCold,
-        ));
-      }
-      extraPluginsToDelete.sort(
-        (a, b) => a.dirName.toLowerCase().compareTo(b.dirName.toLowerCase()),
-      );
+      final extraPluginsToDelete =
+          await AntigravityDiffSync.scanExtraPluginsAndCold(
+            pluginsDir: pDir,
+            cachedDirNames: cachedDirNames,
+            titlesByDir: localByDir,
+          );
 
       final configLayout = _configLayoutProvider();
       final configDiff = (cachedHasConfig && configLayout != null)
@@ -822,7 +809,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
           failureReasons.addAll(report.failures);
         }
 
-        if (entry.needsDeps) {
+        if (!itemFailed && entry.needsDeps) {
           final depRes = await _depsInstaller.ensureDependenciesInstalled(
             entry.targetDir,
           );
@@ -1059,16 +1046,6 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     );
   }
 
-  static bool _isPluginPackExcluded(
-    List<String> relParts, {
-    required bool isDirectory,
-  }) {
-    if (relParts.isEmpty) return false;
-    return AntigravityPluginPackFilter.shouldSkipRelativePath(
-      p.posix.joinAll(relParts),
-    );
-  }
-
   Future<bool> _needsNpmInstall(String sourceDir, String targetDir) async {
     final srcPkg = File(p.join(sourceDir, 'package.json'));
     final dstPkg = File(p.join(targetDir, 'package.json'));
@@ -1080,18 +1057,36 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   void _startExitWatcherIfEnabled() {
     if (!_enableAutoApplyOnExit || _disposed) return;
     if (_exitWatchTimer != null && _exitWatchTimer!.isActive) return;
-    _exitWatchTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
-      if (_disposed || !hasPendingColdApply || status == SkillSyncStatus.syncing) {
-        if (!hasPendingColdApply) _stopExitWatcher();
-        return;
-      }
+    _exitWatchTimer = Timer(const Duration(seconds: 3), () {
+      unawaited(_pollAntigravityExit());
+    });
+  }
+
+  Future<void> _pollAntigravityExit() async {
+    if (_disposed || _exitPollInFlight || !hasPendingColdApply) {
+      if (!hasPendingColdApply) _stopExitWatcher();
+      return;
+    }
+    if (status == SkillSyncStatus.syncing) {
+      _startExitWatcherIfEnabled();
+      return;
+    }
+    _exitPollInFlight = true;
+    var exited = false;
+    try {
       final runtime = await _processDetector.detect();
       isAntigravityRunning = runtime.isRunning;
       if (!runtime.isRunning) {
+        exited = true;
         _stopExitWatcher();
         await applyFromCache(deferColdWhenRunning: false);
       }
-    });
+    } finally {
+      _exitPollInFlight = false;
+      if (!exited && !_disposed && hasPendingColdApply) {
+        _startExitWatcherIfEnabled();
+      }
+    }
   }
 
   void _stopExitWatcher() {

@@ -4,7 +4,7 @@ import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
 import '../diff_models.dart';
 
-class DiffFileListPane extends StatelessWidget {
+class DiffFileListPane extends StatefulWidget {
   const DiffFileListPane({
     super.key,
     required this.summary,
@@ -26,27 +26,109 @@ class DiffFileListPane extends StatelessWidget {
   final ValueChanged<FileDiffItem> onSelect;
   final TextEditingController? searchController;
 
-  List<FileDiffItem> get _filteredItems {
-    final q = searchQuery.trim().toLowerCase();
-    return summary.items.where((item) {
-      if (statusFilter != null && item.status != statusFilter) return false;
-      if (q.isEmpty) return true;
-      return item.displayPath.toLowerCase().contains(q) ||
-          item.section.label.toLowerCase().contains(q);
-    }).toList();
+  @override
+  State<DiffFileListPane> createState() => _DiffFileListPaneState();
+}
+
+sealed class _DiffListEntry {
+  const _DiffListEntry();
+}
+
+class _DiffSectionHeaderEntry extends _DiffListEntry {
+  const _DiffSectionHeaderEntry({
+    required this.section,
+    required this.count,
+    required this.expanded,
+  });
+
+  final DiffSection section;
+  final int count;
+  final bool expanded;
+}
+
+class _DiffFileRowEntry extends _DiffListEntry {
+  const _DiffFileRowEntry(this.item);
+
+  final FileDiffItem item;
+}
+
+class _DiffFileListPaneState extends State<DiffFileListPane> {
+  final Set<DiffSection> _collapsed = {};
+  List<_DiffListEntry> _entries = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _rebuildEntries();
+  }
+
+  @override
+  void didUpdateWidget(covariant DiffFileListPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.summary != widget.summary ||
+        oldWidget.searchQuery != widget.searchQuery ||
+        oldWidget.statusFilter != widget.statusFilter) {
+      _rebuildEntries();
+    }
+  }
+
+  void _rebuildEntries() {
+    final q = widget.searchQuery.trim().toLowerCase();
+    final grouped = <DiffSection, List<FileDiffItem>>{};
+    for (final item in widget.summary.items) {
+      if (widget.statusFilter != null && item.status != widget.statusFilter) {
+        continue;
+      }
+      if (q.isNotEmpty &&
+          !item.displayPath.toLowerCase().contains(q) &&
+          !item.section.label.toLowerCase().contains(q)) {
+        continue;
+      }
+      grouped.putIfAbsent(item.section, () => []).add(item);
+    }
+    final sections = grouped.keys.toList()
+      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    final flat = <_DiffListEntry>[];
+    for (final section in sections) {
+      final items = grouped[section]!;
+      final expanded = !_collapsed.contains(section);
+      flat.add(
+        _DiffSectionHeaderEntry(
+          section: section,
+          count: items.length,
+          expanded: expanded,
+        ),
+      );
+      if (expanded) {
+        for (final item in items) {
+          flat.add(_DiffFileRowEntry(item));
+        }
+      }
+    }
+    _entries = flat;
+  }
+
+  void _toggleSection(DiffSection section) {
+    setState(() {
+      if (!_collapsed.add(section)) {
+        _collapsed.remove(section);
+      }
+      _rebuildEntries();
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final filtered = _filteredItems;
-    final grouped = <DiffSection, List<FileDiffItem>>{};
-    for (final item in filtered) {
-      grouped.putIfAbsent(item.section, () => []).add(item);
-    }
-    final sections = grouped.keys.toList()
-      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    final summary = widget.summary;
+    final searchController = widget.searchController;
+    final searchQuery = widget.searchQuery;
+    final statusFilter = widget.statusFilter;
+    final onSearchChanged = widget.onSearchChanged;
+    final onStatusFilterChanged = widget.onStatusFilterChanged;
+    final selectedKey = widget.selectedKey;
+    final onSelect = widget.onSelect;
 
     return Container(
       color: AppTheme.cardBg(context),
@@ -157,7 +239,7 @@ class DiffFileListPane extends StatelessWidget {
           ),
           const Divider(),
           Expanded(
-            child: filtered.isEmpty
+            child: _entries.isEmpty
                 ? Center(
                     child: Padding(
                       padding: const EdgeInsets.all(16),
@@ -169,103 +251,64 @@ class DiffFileListPane extends StatelessWidget {
                   )
                 : ListView.builder(
                     padding: const EdgeInsets.symmetric(vertical: 6),
-                    itemCount: sections.length,
+                    itemCount: _entries.length,
                     itemBuilder: (context, index) {
-                      final section = sections[index];
-                      final items = grouped[section]!;
-                      return _SectionGroup(
-                        section: section,
-                        items: items,
-                        selectedKey: selectedKey,
-                        onSelect: onSelect,
-                      );
+                      final entry = _entries[index];
+                      return switch (entry) {
+                        _DiffSectionHeaderEntry() => InkWell(
+                          onTap: () => _toggleSection(entry.section),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  entry.expanded
+                                      ? Icons.keyboard_arrow_down
+                                      : Icons.keyboard_arrow_right,
+                                  size: 16,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: 4),
+                                Expanded(
+                                  child: Text(
+                                    entry.section.label,
+                                    style: theme.textTheme.labelMedium
+                                        ?.copyWith(
+                                          color: scheme.onSurfaceVariant,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.subtleBg(context),
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    '${entry.count}',
+                                    style: theme.textTheme.labelSmall,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        _DiffFileRowEntry() => _FileRow(
+                          item: entry.item,
+                          selected: entry.item.key == selectedKey,
+                          onTap: () => onSelect(entry.item),
+                        ),
+                      };
                     },
                   ),
           ),
         ],
       ),
-    );
-  }
-}
-
-class _SectionGroup extends StatefulWidget {
-  const _SectionGroup({
-    required this.section,
-    required this.items,
-    required this.selectedKey,
-    required this.onSelect,
-  });
-
-  final DiffSection section;
-  final List<FileDiffItem> items;
-  final String? selectedKey;
-  final ValueChanged<FileDiffItem> onSelect;
-
-  @override
-  State<_SectionGroup> createState() => _SectionGroupState();
-}
-
-class _SectionGroupState extends State<_SectionGroup> {
-  bool _expanded = true;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        InkWell(
-          onTap: () => setState(() => _expanded = !_expanded),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-            child: Row(
-              children: [
-                Icon(
-                  _expanded
-                      ? Icons.keyboard_arrow_down
-                      : Icons.keyboard_arrow_right,
-                  size: 16,
-                  color: scheme.onSurfaceVariant,
-                ),
-                const SizedBox(width: 4),
-                Expanded(
-                  child: Text(
-                    widget.section.label,
-                    style: theme.textTheme.labelMedium?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                      fontWeight: FontWeight.w600,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 1,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppTheme.subtleBg(context),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    '${widget.items.length}',
-                    style: theme.textTheme.labelSmall,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        if (_expanded)
-          for (final item in widget.items)
-            _FileRow(
-              item: item,
-              selected: item.key == widget.selectedKey,
-              onTap: () => widget.onSelect(item),
-            ),
-      ],
     );
   }
 }

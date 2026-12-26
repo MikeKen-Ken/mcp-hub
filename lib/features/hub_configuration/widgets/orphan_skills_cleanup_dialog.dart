@@ -202,10 +202,11 @@ class _OrphanSkillsCleanupDialogState
       );
     }
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
         if (scan.entries.isNotEmpty) ...[
           Text(
             tr(
@@ -325,6 +326,7 @@ class _OrphanSkillsCleanupDialogState
           ),
         ],
       ],
+      ),
     );
   }
 }

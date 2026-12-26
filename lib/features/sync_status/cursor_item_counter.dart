@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:path/path.dart' as p;
 
@@ -27,7 +28,17 @@ class CursorItemCounter {
   final String? hooksJsonPath;
   final String? hooksDir;
 
-  Future<CursorItemCounts> load() async => loadSync();
+  Future<CursorItemCounts> load() {
+    final payload = (
+      mcpJsonPath: mcpJsonPath ?? McpPaths.antigravityMcpConfigPath,
+      skillsDir: skillsDir ?? McpPaths.antigravitySkillsPath,
+      commandsDir: commandsDir,
+      ruleTarget: rulesDir ?? McpPaths.antigravityGeminiMdPath,
+      hooksJsonPath: hooksJsonPath ?? McpPaths.antigravityHooksJsonPath,
+      hooksDir: hooksDir ?? McpPaths.antigravityHooksPath,
+    );
+    return Isolate.run(() => _loadCursorItemCountsIsolate(payload));
+  }
 
   CursorItemCounts loadSync() {
     final ruleTarget = rulesDir ?? McpPaths.antigravityGeminiMdPath;
@@ -118,4 +129,29 @@ class CursorItemCounter {
     count += countNonDotFiles(scriptsDir);
     return count;
   }
+}
+
+CursorItemCounts _loadCursorItemCountsIsolate(
+  ({
+    String? mcpJsonPath,
+    String? skillsDir,
+    String? commandsDir,
+    String? ruleTarget,
+    String? hooksJsonPath,
+    String? hooksDir,
+  })
+  payload,
+) {
+  return CursorItemCounts(
+    mcp: CursorItemCounter.countMcpServers(payload.mcpJsonPath),
+    skills: CursorItemCounter.countSkillPackages(payload.skillsDir),
+    commands: payload.commandsDir != null
+        ? CursorItemCounter.countNonDotFiles(payload.commandsDir)
+        : 0,
+    rules: CursorItemCounter.countRuleItems(payload.ruleTarget),
+    hooks: CursorItemCounter.countHookFiles(
+      jsonPath: payload.hooksJsonPath,
+      scriptsDir: payload.hooksDir,
+    ),
+  );
 }

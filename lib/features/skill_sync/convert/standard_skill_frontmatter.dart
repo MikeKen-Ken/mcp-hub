@@ -8,8 +8,7 @@ import 'skill_md_document.dart';
 /// 按 Agent Skills 规范校正 `SKILL.md` 的 `name` / `description`。
 ///
 /// Antigravity 要求 `name` 为 kebab-case 且与包目录同名（1–64 字符）、
-/// `description` 非空（1–1024 字符）；豆包要求 `SKILL.md` 开头带 YAML 的
-/// 名称与描述。两边都不限制额外字段，因此其余 frontmatter 原样保留。
+/// `description` 非空（1–1024 字符）。其余 frontmatter 原样保留。
 class StandardSkillFrontmatter {
   const StandardSkillFrontmatter();
 
@@ -115,7 +114,7 @@ class StandardSkillFrontmatter {
     return quoteYaml(value);
   }
 
-  /// 与 `DshCordisPatch.quote` 相同的双引号标量，避免冒号、换行破坏 YAML。
+  /// 双引号标量，避免冒号、换行破坏 YAML。
   static String quoteYaml(String value) {
     final escaped = value
         .replaceAll(r'\', r'\\')

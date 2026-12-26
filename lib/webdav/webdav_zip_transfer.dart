@@ -96,6 +96,9 @@ class WebDavZipTransfer {
     );
     client.setReceiveTimeout(120000);
     client.setSendTimeout(120000);
+    _dirCache.clear();
+    _pendingDirReads.clear();
+    _ensuredDirs.clear();
     _cachedClientKey = key;
     _cachedClient = client;
     return client;
@@ -117,9 +120,13 @@ class WebDavZipTransfer {
     try {
       await client.mkdirAll(dir);
       _ensuredDirs.add(cacheKey);
-    } catch (_) {
-      // 目录可能已存在
-      _ensuredDirs.add(cacheKey);
+    } catch (error) {
+      final msg = error.toString().toLowerCase();
+      if (msg.contains('405') ||
+          msg.contains('409') ||
+          msg.contains('exist')) {
+        _ensuredDirs.add(cacheKey);
+      }
     }
   }
 

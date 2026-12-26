@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../common/process_runner.dart';
 import '../models/mcp_server_entry.dart';
 
 enum McpProcessStatus { stopped, starting, running, error }
@@ -23,6 +24,24 @@ class McpProcessManager {
 
   final Map<String, Process> _processes = {};
   final Map<String, McpProcessState> _states = {};
+  final Map<String, int> _opEpoch = {};
+  final Map<String, Future<void>> _terminating = {};
+
+  Future<void> _terminateTracked(String id, Process process) {
+    final prev = _terminating[id];
+    final future = prev == null
+        ? _terminateProcess(process)
+        : prev.catchError((_) {}).then((_) => _terminateProcess(process));
+    _terminating[id] = future;
+    future.whenComplete(() {
+      if (identical(_terminating[id], future)) {
+        _terminating.remove(id);
+      }
+    });
+    return future;
+  }
+
+  int _bumpEpoch(String id) => _opEpoch[id] = (_opEpoch[id] ?? 0) + 1;
 
   void _notifyStateChanged() => onStateChanged?.call();
 
@@ -38,6 +57,9 @@ class McpProcessManager {
     return null;
   }
 
+  Future<void> _terminateProcess(Process process) =>
+      ProcessRunner.terminateProcessTree(process);
+
   Future<McpProcessState> start(McpServerEntry server) async {
     final command = server.command;
     if (command == null || command.trim().isEmpty) {
@@ -50,7 +72,16 @@ class McpProcessManager {
       return state;
     }
 
-    await stop(server.id);
+    final epoch = _bumpEpoch(server.id);
+    final existing = _processes.remove(server.id);
+    if (existing != null) {
+      await _terminateTracked(server.id, existing);
+    } else if (_terminating[server.id] != null) {
+      await _terminating[server.id];
+    }
+    if (_opEpoch[server.id] != epoch) {
+      return stateFor(server.id);
+    }
     _states[server.id] = const McpProcessState(
       status: McpProcessStatus.starting,
     );
@@ -58,16 +89,65 @@ class McpProcessManager {
 
     try {
       final workingDirectory = await resolveWorkingDirectory(server);
-      final process = await Process.start(
+      if (_opEpoch[server.id] != epoch) {
+        return stateFor(server.id);
+      }
+      final env = {...Platform.environment, ...server.env};
+      final validationError = ProcessRunner.validateCommandArgs(
         command,
         server.args,
+      );
+      if (validationError != null) {
+        final state = McpProcessState(
+          status: McpProcessStatus.error,
+          lastError: validationError,
+        );
+        _states[server.id] = state;
+        _notifyStateChanged();
+        return state;
+      }
+
+      var executable = command;
+      var runInShell = false;
+      if (Platform.isWindows) {
+        final resolved = ProcessRunner.resolveWindowsExecutable(
+          command,
+          environment: env,
+        );
+        if (resolved != null) {
+          executable = resolved;
+          runInShell = ProcessRunner.isWindowsBatchFile(resolved);
+        } else if (ProcessRunner.isWindowsBatchFile(command)) {
+          runInShell = true;
+        }
+        if (runInShell &&
+            (ProcessRunner.hasWindowsShellMetacharacters([executable]) ||
+                ProcessRunner.hasWindowsShellMetacharacters(server.args))) {
+          const state = McpProcessState(
+            status: McpProcessStatus.error,
+            lastError:
+                'Blocked unsafe shell metacharacters in batch command or arguments',
+          );
+          _states[server.id] = state;
+          _notifyStateChanged();
+          return state;
+        }
+      }
+
+      final process = await Process.start(
+        executable,
+        server.args,
         workingDirectory: workingDirectory,
-        environment: {...Platform.environment, ...server.env},
-        runInShell: true,
+        environment: env,
+        runInShell: runInShell,
       );
       // 持续排空子进程输出管道，避免日志写满 OS 缓冲区后阻塞子进程。
       unawaited(process.stdout.drain<void>().catchError((_) {}));
       unawaited(process.stderr.drain<void>().catchError((_) {}));
+      if (_opEpoch[server.id] != epoch) {
+        await _terminateTracked(server.id, process);
+        return stateFor(server.id);
+      }
       _processes[server.id] = process;
       final state = McpProcessState(
         status: McpProcessStatus.running,
@@ -89,6 +169,9 @@ class McpProcessManager {
       );
       return state;
     } catch (error) {
+      if (_opEpoch[server.id] != epoch) {
+        return stateFor(server.id);
+      }
       final state = McpProcessState(
         status: McpProcessStatus.error,
         lastError: '$error',
@@ -100,33 +183,33 @@ class McpProcessManager {
   }
 
   Future<void> stop(String id) async {
+    final epoch = _bumpEpoch(id);
     final process = _processes.remove(id);
     if (process != null) {
-      if (Platform.isWindows) {
-        // runInShell 在 Windows 下只返回 cmd.exe 的 PID，用 taskkill /T /F
-        // 清理整棵子进程树，防止 python/node/uv 残留并锁住本地目录。
-        try {
-          await Process.run('taskkill', [
-            '/PID',
-            '${process.pid}',
-            '/T',
-            '/F',
-          ]).timeout(const Duration(seconds: 3));
-        } catch (_) {}
-      }
-      process.kill();
-      try {
-        await process.exitCode.timeout(const Duration(seconds: 3));
-      } catch (_) {}
+      await _terminateTracked(id, process);
+    } else if (_terminating[id] != null) {
+      await _terminating[id];
     }
+    if (_opEpoch[id] != epoch) return;
     _states[id] = const McpProcessState(status: McpProcessStatus.stopped);
     _notifyStateChanged();
   }
 
+  Future<void> removeState(String id) async {
+    await stop(id);
+    _states.remove(id);
+    _opEpoch.remove(id);
+    _notifyStateChanged();
+  }
+
   Future<void> stopAll() async {
-    final ids = _processes.keys.toList();
-    for (final id in ids) {
-      await stop(id);
-    }
+    final ids = {
+      ..._processes.keys,
+      for (final entry in _states.entries)
+        if (entry.value.status == McpProcessStatus.starting ||
+            entry.value.status == McpProcessStatus.running)
+          entry.key,
+    };
+    await Future.wait(ids.map(stop));
   }
 }

@@ -1,10 +1,10 @@
 import 'skill_md_document.dart';
 
-/// 把 Cursor `SKILL.md` 转成 OpenCode 识别的 frontmatter。
+/// 把主源 `SKILL.md` 转成 OpenCode 识别的 frontmatter。
 ///
 /// OpenCode 只认 `name` / `description` / `license` / `compatibility` / `metadata`。
-/// Cursor 的 `disable-model-invocation` 映射为
-/// `metadata.opencode/autoinvoke`（`true` → `"false"`，禁止隐式调用）。
+/// `disable-model-invocation` 映射为 `metadata.opencode/autoinvoke`
+/// （`true` → `"false"`，禁止隐式调用），避免在严格 Zod 校验版本中触发未知顶层字段错误。
 class OpenCodeSkillMd {
   const OpenCodeSkillMd();
 
@@ -12,15 +12,22 @@ class OpenCodeSkillMd {
     'disable-model-invocation',
   };
 
-  String convert(SkillMdDocument document) {
-    if (!_hasOpenCodeFrontmatter(document)) {
+  String convert(SkillMdDocument document, {String? fallbackName}) {
+    final cleanFallback = fallbackName?.trim();
+    final hasFallback = cleanFallback != null && cleanFallback.isNotEmpty;
+    if (!_hasOpenCodeFrontmatter(document) && !hasFallback) {
       final raw = document.raw;
       return raw.endsWith('\n') ? raw : '$raw\n';
     }
 
+    final resolvedName = document.name ?? (hasFallback ? cleanFallback : null);
+    final resolvedDescription =
+        document.description ??
+        (hasFallback ? (document.title ?? cleanFallback) : null);
+
     final buffer = StringBuffer()..writeln('---');
-    _writeScalar(buffer, 'name', document.name);
-    _writeDescription(buffer, document.description);
+    _writeScalar(buffer, 'name', resolvedName);
+    _writeDescription(buffer, resolvedDescription);
     _writeScalar(buffer, 'license', document.frontmatter['license']);
     _writeScalar(
       buffer,
@@ -53,12 +60,18 @@ class OpenCodeSkillMd {
     final rawMeta = document.rawEntries['metadata'];
     if (rawMeta != null && rawMeta.isNotEmpty) {
       final lines = rawMeta.split('\n');
+      final firstLine = lines.first.trim();
+      final isEmptyInlineMap =
+          firstLine == 'metadata: {}' || firstLine == 'metadata:{}';
+      final header = (isEmptyInlineMap || firstLine == 'metadata:')
+          ? 'metadata:'
+          : lines.first;
       final childLines = [
         for (final line in lines.skip(1))
           if (!line.trimLeft().startsWith('opencode/autoinvoke:')) line,
       ];
       if (childLines.isEmpty && disable == null) return;
-      buffer.writeln(lines.first);
+      buffer.writeln(header);
       for (final line in childLines) {
         buffer.writeln(line);
       }

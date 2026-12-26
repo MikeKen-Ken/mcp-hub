@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
 import '../common/app_locale.dart';
+import '../common/process_runner.dart';
 import 'mcp_paths.dart';
 import 'mcp_repo_post_pull.dart';
 
@@ -20,6 +22,11 @@ class McpRepoCloneResult {
 
 /// Clone MCP source repos into `~/.mcp-hub/servers/<id>`.
 class McpRepoService {
+  static Map<String, String> get _gitEnv => {
+    ...Platform.environment,
+    'GIT_TERMINAL_PROMPT': '0',
+    'GCM_INTERACTIVE': 'never',
+  };
   Future<McpRepoCloneResult> clone({
     required String id,
     required String repoUrl,
@@ -37,7 +44,7 @@ class McpRepoService {
 
     final target = p.join(root, id);
     final dir = Directory(target);
-    if (await dir.exists()) {
+    if (await Directory(p.join(target, '.git')).exists()) {
       return McpRepoCloneResult(
         ok: true,
         message: tr('目录已存在，跳过克隆', 'Directory already exists; clone skipped'),
@@ -46,13 +53,31 @@ class McpRepoService {
     }
 
     await Directory(root).create(recursive: true);
-    final result = await Process.run('git', [
-      'clone',
-      repoUrl,
-      target,
-    ], runInShell: true);
+    final stagingPath =
+        '$target.cloning_${DateTime.now().microsecondsSinceEpoch}';
+    final stagingDir = Directory(stagingPath);
+    final ({int exitCode, String stdout, String stderr}) result;
+    try {
+      result = await _runGit(
+        ['clone', '--', repoUrl, stagingPath],
+        timeout: const Duration(minutes: 3),
+      );
+    } on TimeoutException {
+      await _cleanupDirQuietly(stagingDir);
+      return McpRepoCloneResult(
+        ok: false,
+        message: tr('git clone 超时（3 分钟）', 'git clone timed out (3 min)'),
+      );
+    } on ProcessException catch (error) {
+      await _cleanupDirQuietly(stagingDir);
+      return McpRepoCloneResult(
+        ok: false,
+        message: tr('git clone 启动失败：$error', 'Failed to start git clone: $error'),
+      );
+    }
     if (result.exitCode != 0) {
-      final err = (result.stderr as String).trim();
+      await _cleanupDirQuietly(stagingDir);
+      final err = result.stderr.trim();
       return McpRepoCloneResult(
         ok: false,
         message: err.isEmpty
@@ -61,6 +86,29 @@ class McpRepoService {
                 'git clone failed (code ${result.exitCode})',
               )
             : err,
+      );
+    }
+    try {
+      if (await dir.exists()) {
+        final hasEntries = !await dir.list(followLinks: false).isEmpty;
+        if (hasEntries) {
+          await _cleanupDirQuietly(stagingDir);
+          return McpRepoCloneResult(
+            ok: false,
+            message: tr(
+              '目标目录已存在非空内容且不是 Git 仓库：$target',
+              'Target directory already contains non-Git files: $target',
+            ),
+          );
+        }
+        await deleteDirectoryResilient(dir);
+      }
+      await stagingDir.rename(target);
+    } catch (error) {
+      await _cleanupDirQuietly(stagingDir);
+      return McpRepoCloneResult(
+        ok: false,
+        message: tr('克隆目录落盘失败：$error', 'Failed to finalize clone directory: $error'),
       );
     }
     return McpRepoCloneResult(
@@ -110,15 +158,29 @@ class McpRepoService {
         ),
       );
     }
-    final result = await Process.run(
-      'git',
-      ['pull', '--ff-only'],
-      workingDirectory: localPath,
-      runInShell: true,
-    );
+    final ({int exitCode, String stdout, String stderr}) result;
+    try {
+      result = await _runGit(
+        ['pull', '--ff-only'],
+        workingDirectory: localPath,
+        timeout: const Duration(minutes: 3),
+      );
+    } on TimeoutException {
+      return McpRepoCloneResult(
+        ok: false,
+        localPath: localPath,
+        message: tr('git pull 超时（3 分钟）', 'git pull timed out (3 min)'),
+      );
+    } on ProcessException catch (error) {
+      return McpRepoCloneResult(
+        ok: false,
+        localPath: localPath,
+        message: tr('git pull 启动失败：$error', 'Failed to start git pull: $error'),
+      );
+    }
     if (result.exitCode != 0) {
-      final err = (result.stderr as String).trim();
-      final out = (result.stdout as String).trim();
+      final err = result.stderr.trim();
+      final out = result.stdout.trim();
       final detail = err.isNotEmpty ? err : out;
       return McpRepoCloneResult(
         ok: false,
@@ -131,7 +193,7 @@ class McpRepoService {
             : tr('git pull 失败：$detail', 'git pull failed: $detail'),
       );
     }
-    final out = (result.stdout as String).trim();
+    final out = result.stdout.trim();
     if (out.isEmpty ||
         out.contains('Already up to date') ||
         out.contains('Already up-to-date')) {
@@ -251,12 +313,70 @@ class McpRepoService {
     }
   }
 
+  static Future<({int exitCode, String stdout, String stderr})> _runGit(
+    List<String> args, {
+    String? workingDirectory,
+    required Duration timeout,
+  }) async {
+    try {
+      return await ProcessRunner.runWithTimeout(
+        'git',
+        args,
+        workingDirectory: workingDirectory,
+        environment: _gitEnv,
+        runInShell: false,
+        timeout: timeout,
+      );
+    } on ProcessException {
+      if (!Platform.isWindows) rethrow;
+      final resolved = ProcessRunner.resolveWindowsExecutable(
+        'git',
+        environment: _gitEnv,
+      );
+      if (resolved == null) rethrow;
+      final isBatch = ProcessRunner.isWindowsBatchFile(resolved);
+      if (isBatch &&
+          (ProcessRunner.hasWindowsShellMetacharacters([resolved]) ||
+              ProcessRunner.hasWindowsShellMetacharacters(args))) {
+        throw ProcessException(
+          resolved,
+          args,
+          'Refused to pass shell metacharacters to batch git shim',
+        );
+      }
+      return ProcessRunner.runWithTimeout(
+        resolved,
+        args,
+        workingDirectory: workingDirectory,
+        environment: _gitEnv,
+        runInShell: isBatch,
+        timeout: timeout,
+      );
+    }
+  }
+
+  static Future<void> _cleanupDirQuietly(Directory dir) async {
+    try {
+      if (await dir.exists()) {
+        await deleteDirectoryResilient(dir);
+      }
+    } catch (_) {}
+  }
+
   static Future<void> _clearWindowsReadOnlyAttributes(String dirPath) async {
     try {
-      await Process.run('attrib', ['-R', '-S', '-H', '/S', '/D', p.join(dirPath, '*')]);
+      await ProcessRunner.runWithTimeout(
+        'attrib',
+        ['-R', '-S', '-H', '/S', '/D', p.join(dirPath, '*')],
+        timeout: const Duration(seconds: 15),
+      );
     } catch (_) {}
     try {
-      await Process.run('attrib', ['-R', '-S', '-H', dirPath]);
+      await ProcessRunner.runWithTimeout(
+        'attrib',
+        ['-R', '-S', '-H', dirPath],
+        timeout: const Duration(seconds: 15),
+      );
     } catch (_) {}
   }
 }

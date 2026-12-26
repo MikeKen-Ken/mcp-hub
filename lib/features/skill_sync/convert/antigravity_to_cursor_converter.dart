@@ -7,6 +7,7 @@ import '../../../common/resilient_file_ops.dart';
 import '../cursor_hooks_bundle.dart';
 import '../skill_folder_copy.dart';
 import 'cursor_rule_markdown.dart';
+import 'hook_target_filter.dart';
 import 'managed_skills_manifest.dart';
 
 /// Antigravity → Cursor Skill 转换结果。
@@ -198,6 +199,10 @@ class AntigravityToCursorConverter {
               item.map((k, v) => MapEntry('$k', v)),
             );
             final cmd = itemMap['command']?.toString();
+            if (HookTargetFilter.isAntigravityOnlyCommand(cmd)) {
+              skipped.add('$eventName(antigravity-only)');
+              continue;
+            }
             if (cmd != null && cmd.trim().isNotEmpty) {
               itemMap['command'] = _relocateHookCommandForCursor(cmd.trim());
             }
@@ -207,12 +212,26 @@ class AntigravityToCursorConverter {
         }
       } else {
         for (final namedEntry in decoded.entries) {
+          final hookName = '${namedEntry.key}';
           final hookCfg = namedEntry.value;
           if (hookCfg is! Map) continue;
           if (hookCfg['enabled'] == false) continue;
+          final skipReason = HookTargetFilter.skipReasonForNamedHook(
+            hookName: hookName,
+            hookConfig: hookCfg,
+            target: 'cursor',
+          );
+          if (skipReason != null) {
+            skipped.add(skipReason);
+            continue;
+          }
           for (final evEntry in hookCfg.entries) {
             final evName = '${evEntry.key}';
-            if (evName == 'enabled') continue;
+            if (evName == 'enabled' ||
+                evName == 'antigravityOnly' ||
+                evName == 'targets') {
+              continue;
+            }
             final cursorEvent = _cursorEventMap[evName];
             if (cursorEvent == null) {
               skipped.add(evName);
@@ -230,6 +249,12 @@ class AntigravityToCursorConverter {
                 for (final h in rawHandlers) {
                   if (h is! Map) continue;
                   final hm = Map<String, dynamic>.from(h);
+                  if (HookTargetFilter.isAntigravityOnlyCommand(
+                    hm['command']?.toString(),
+                  )) {
+                    skipped.add('$hookName(antigravity-only)');
+                    continue;
+                  }
                   final out = _toCursorHookEntry(hm, mappedMatcher);
                   if (out != null) {
                     grouped.putIfAbsent(cursorEvent, () => []).add(out);
@@ -237,6 +262,12 @@ class AntigravityToCursorConverter {
                   }
                 }
               } else {
+                if (HookTargetFilter.isAntigravityOnlyCommand(
+                  itemMap['command']?.toString(),
+                )) {
+                  skipped.add('$hookName(antigravity-only)');
+                  continue;
+                }
                 final out = _toCursorHookEntry(itemMap, mappedMatcher);
                 if (out != null) {
                   grouped.putIfAbsent(cursorEvent, () => []).add(out);
@@ -310,16 +341,26 @@ class AntigravityToCursorConverter {
           if (t == 'write_file' || t == 'edit_file') return 'Write';
           return t;
         })
+        .where((t) => t.isNotEmpty)
+        .toSet()
         .join('|');
   }
 
   static String _relocateHookCommandForCursor(String command) {
     var out = command.replaceAll(r'\', '/');
-    out = out.replaceAll('~/.gemini/config/hooks/', './hooks/');
-    out = out.replaceAll('.gemini/config/hooks/', './hooks/');
-    out = out.replaceAll('~/.codex/hooks/', './hooks/');
-    out = out.replaceAll('.codex/hooks/', './hooks/');
-    out = out.replaceAll('.cursor/hooks/', './hooks/');
+    for (final prefix in const [
+      '%USERPROFILE%/.gemini/config/hooks/',
+      '%USERPROFILE%/.cursor/hooks/',
+      '%USERPROFILE%/.codex/hooks/',
+      '~/.gemini/config/hooks/',
+      '~/.cursor/hooks/',
+      '~/.codex/hooks/',
+      '.gemini/config/hooks/',
+      '.codex/hooks/',
+      '.cursor/hooks/',
+    ]) {
+      out = out.replaceAll(prefix, './hooks/');
+    }
     return out;
   }
 }

@@ -1,12 +1,18 @@
 import 'dart:io';
 
+import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/features/app_update/app_update_installer.dart';
+import 'package:mcp_hub/features/app_update/app_update_service.dart';
 import 'package:mcp_hub/features/app_update/github_release_client.dart';
 import 'package:mcp_hub/features/app_update/github_release_models.dart';
 import 'package:mcp_hub/features/app_update/release_notes_plain_text.dart';
 import 'package:mcp_hub/features/app_update/version_compare.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('VersionCompare', () {
@@ -433,4 +439,387 @@ void main() {
       }
     });
   });
+
+  group('P0-07 AppUpdate regressions', () {
+    test('parseReleasesAtom marks hyphenated versions as prerelease', () {
+      const atom = '''
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <updated>2026-12-01T00:00:00Z</updated>
+    <link rel="alternate" href="https://github.com/o/r/releases/tag/v1.0.0-beta.1"/>
+    <title>1.0.0-beta.1</title>
+  </entry>
+  <entry>
+    <updated>2026-12-02T00:00:00Z</updated>
+    <link rel="alternate" href="https://github.com/o/r/releases/tag/v1.0.0"/>
+    <title>1.0.0</title>
+  </entry>
+</feed>
+''';
+      final list = parseReleasesAtom(atom, owner: 'o', repo: 'r');
+      expect(list[0].prerelease, isTrue);
+      expect(list[1].prerelease, isFalse);
+    });
+
+    test('HEAD 403/405 falls back to Range GET and downloadAsset handles non-2xx', () async {
+      var headStatus = 403;
+      var getHits = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        if (req.uri.path == '/fail.zip') {
+          req.response.statusCode = 404;
+          req.response.write('missing');
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'HEAD') {
+          req.response.statusCode = headStatus;
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'GET' && req.headers.value(HttpHeaders.rangeHeader) == 'bytes=0-0') {
+          getHits += 1;
+          req.response.statusCode = 206;
+          req.response.add([0]);
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final client = GithubReleaseClient();
+      addTearDown(client.close);
+
+      // Test HEAD 403 -> Range GET 206
+      final uri = Uri.parse('http://127.0.0.1:${server.port}/pkg.zip');
+      expect(await client.headExistsForTest(uri), isTrue);
+      expect(getHits, 1);
+
+      // Test HEAD 405 -> Range GET 206
+      headStatus = 405;
+      expect(await client.headExistsForTest(uri), isTrue);
+      expect(getHits, 2);
+
+      // Test non-2xx download throws cleanly
+      final temp = await Directory.systemTemp.createTemp('upd_dl_fail_');
+      addTearDown(() => temp.delete(recursive: true));
+      final out = File(p.join(temp.path, 'fail.zip'));
+      await expectLater(
+        client.downloadAsset(
+          GithubReleaseAsset(
+            name: 'fail.zip',
+            browserDownloadUrl: 'http://127.0.0.1:${server.port}/fail.zip',
+            size: 0,
+            updatedAt: null,
+          ),
+          out,
+        ),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('AppUpdateService checkForUpdate sets isSameVersionRefresh and repairWindows cleans temp dir', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      final temp = await Directory.systemTemp.createTemp('app_upd_svc_');
+      addTearDown(() => temp.delete(recursive: true));
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async {
+            if (call.method == 'getTemporaryDirectory') return temp.path;
+            return null;
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null),
+      );
+
+      final installDir = Directory(p.join(temp.path, 'install'))..createSync();
+      final exeFile = File(p.join(installDir.path, 'mcp_hub.exe'))
+        ..writeAsStringSync('exe');
+      final dataSo = File(p.join(installDir.path, 'data', 'app.so'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('so');
+      final flutterDll = File(p.join(installDir.path, 'flutter_windows.dll'))
+        ..writeAsStringSync('dll');
+      final trayExe = File(
+        p.join(installDir.path, 'CodexTray-1.0.0', 'CodexTweaks.Windows.exe'),
+      )..createSync(recursive: true)
+        ..writeAsStringSync('tray');
+      final trayBackend = File(
+        p.join(installDir.path, 'CodexTray-1.0.0', 'codex-tweaks-backend.exe'),
+      )..writeAsStringSync('backend');
+      await File(p.join(installDir.path, '.hub-installed-at'))
+          .writeAsString('2026-12-01T00:00:00Z');
+
+      // Build matching payload zip
+      final archive = Archive()
+        ..addFile(ArchiveFile.bytes('mcp_hub.exe', exeFile.readAsBytesSync()))
+        ..addFile(ArchiveFile.bytes('data/app.so', dataSo.readAsBytesSync()))
+        ..addFile(ArchiveFile.bytes('flutter_windows.dll', flutterDll.readAsBytesSync()))
+        ..addFile(ArchiveFile.bytes('CodexTray-1.0.0/CodexTweaks.Windows.exe', trayExe.readAsBytesSync()))
+        ..addFile(ArchiveFile.bytes('CodexTray-1.0.0/codex-tweaks-backend.exe', trayBackend.readAsBytesSync()));
+      final zipBytes = ZipEncoder().encodeBytes(archive);
+      final zipDigest = sha256.convert(zipBytes).toString();
+
+      final badArchive = Archive()
+        ..addFile(ArchiveFile.bytes('mcp_hub.exe', exeFile.readAsBytesSync()));
+      final badBytes = ZipEncoder().encodeBytes(badArchive);
+      final badDigest = sha256.convert(badBytes).toString();
+
+      var serveBad = false;
+      final client = _FakeUpdateClient(
+        release: GithubReleaseInfo(
+          tagName: 'v1.0.0',
+          name: '1.0.0',
+          body: '',
+          htmlUrl: 'https://example.invalid/release',
+          draft: false,
+          prerelease: false,
+          publishedAt: DateTime.utc(2026, 12, 2),
+          assets: const [],
+        ),
+        payloadProvider: () => serveBad ? badBytes : zipBytes,
+        checksumProvider: () => serveBad ? badDigest : zipDigest,
+      );
+
+      final service = AppUpdateService(
+        client: client,
+        packageInfoLoader: () async => PackageInfo(
+          appName: 'MCP Hub',
+          packageName: 'mcp_hub',
+          version: '1.0.0',
+          buildNumber: '1',
+        ),
+        executablePathProvider: () => exeFile.path,
+        isWindowsOverride: true,
+      );
+      addTearDown(service.dispose);
+
+      final check = await service.checkForUpdate();
+      expect(check.updateAvailable, isTrue);
+      expect(check.isSameVersionRefresh, isTrue);
+
+      // Matching repair returns false and cleans temp extract dirs
+      expect(await service.repairWindows(check), isFalse);
+      expect(
+        temp
+            .listSync()
+            .where((e) => p.basename(e.path).startsWith('mcp_hub_update_')),
+        isEmpty,
+      );
+
+      // Incomplete payload throws FormatException and still cleans temp extract dirs
+      serveBad = true;
+      await expectLater(
+        service.repairWindows(check),
+        throwsFormatException,
+      );
+      expect(
+        temp
+            .listSync()
+            .where((e) => p.basename(e.path).startsWith('mcp_hub_update_')),
+        isEmpty,
+      );
+    });
+
+    test('windowsUpdaterScript prunes old CodexTray dir and refreshes Hub shortcut', () async {
+      if (!Platform.isWindows) return;
+      final root = await Directory.systemTemp.createTemp('agy-tmp-tray-upd-');
+      addTearDown(() => root.delete(recursive: true));
+
+      final installDir = Directory(p.join(root.path, 'install'))..createSync();
+      final sourceDir = Directory(p.join(root.path, 'source'))..createSync();
+      final startupDir = Directory(p.join(root.path, 'startup'))..createSync();
+      final oldTrayDir = Directory(p.join(installDir.path, 'CodexTray-0.1.74'))
+        ..createSync(recursive: true);
+      final oldTrayExe = File(p.join(oldTrayDir.path, 'CodexTweaks.Windows.exe'))
+        ..writeAsStringSync('old-tray');
+      final newTrayExe = File(
+        p.join(sourceDir.path, 'CodexTray-0.1.76', 'CodexTweaks.Windows.exe'),
+      )..createSync(recursive: true)
+        ..writeAsStringSync('new-tray');
+      expect(await newTrayExe.exists(), isTrue);
+
+      final installExe = File(p.join(installDir.path, 'mcp_hub.exe'))
+        ..writeAsStringSync('OLD');
+      File(p.join(sourceDir.path, 'mcp_hub.exe')).writeAsStringSync('NEW');
+      File(p.join(sourceDir.path, 'data', 'app.so'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('so');
+
+      final linkPath = p.join(startupDir.path, 'Codex Tweaks (Hub).lnk');
+      final createLink = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        r"$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:LNK); $s.TargetPath=$env:TGT; $s.WorkingDirectory=(Split-Path -Parent $env:TGT); $s.Arguments='--tray'; $s.Description='MCP Hub managed Codex tray'; $s.Save()",
+      ], environment: {'LNK': linkPath, 'TGT': oldTrayExe.path});
+      expect(createLink.exitCode, 0, reason: '${createLink.stderr}');
+
+      final script = File(p.join(root.path, 'update.ps1'))
+        ..writeAsStringSync(windowsUpdaterScript, flush: true);
+      final runRes = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        script.path,
+        '-InstallDir',
+        installDir.path,
+        '-SourceDir',
+        sourceDir.path,
+        '-ExePath',
+        installExe.path,
+        '-TargetPid',
+        '2147483647',
+        '-StartupDir',
+        startupDir.path,
+        '-SkipLaunch',
+      ], environment: {'TEMP': root.path});
+      expect(runRes.exitCode, 0, reason: '${runRes.stdout}\n${runRes.stderr}');
+      expect(oldTrayDir.existsSync(), isFalse);
+      expect(
+        File(
+          p.join(installDir.path, 'CodexTray-0.1.76', 'CodexTweaks.Windows.exe'),
+        ).readAsStringSync(),
+        'new-tray',
+      );
+
+      final readTarget = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        r"$ws=New-Object -ComObject WScript.Shell; $ws.CreateShortcut($env:LNK).TargetPath",
+      ], environment: {'LNK': linkPath});
+      final expectedNewTray = File(
+        p.join(installDir.path, 'CodexTray-0.1.76', 'CodexTweaks.Windows.exe'),
+      );
+      expect(
+        p.normalize(
+          File(readTarget.stdout.toString().trim()).resolveSymbolicLinksSync(),
+        ).toLowerCase(),
+        p.normalize(expectedNewTray.resolveSymbolicLinksSync()).toLowerCase(),
+      );
+    });
+
+    test('windowsUpdaterScript picks CodexTray-0.10.0 over CodexTray-0.9.0 using semver sort', () async {
+      if (!Platform.isWindows) return;
+      final root = await Directory.systemTemp.createTemp('agy-tmp-tray-semver-');
+      addTearDown(() => root.delete(recursive: true));
+      final installDir = Directory(p.join(root.path, 'install'))..createSync();
+      final sourceDir = Directory(p.join(root.path, 'source'))..createSync();
+      final startupDir = Directory(p.join(root.path, 'startup'))..createSync();
+      final installExe = File(p.join(installDir.path, 'mcp_hub.exe'))
+        ..writeAsStringSync('OLD');
+      File(p.join(sourceDir.path, 'mcp_hub.exe')).writeAsStringSync('NEW');
+      File(p.join(sourceDir.path, 'data', 'app.so'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('so');
+      final tray9 = File(
+        p.join(sourceDir.path, 'CodexTray-0.9.0', 'CodexTweaks.Windows.exe'),
+      )..createSync(recursive: true)
+        ..writeAsStringSync('9');
+      final tray10 = File(
+        p.join(sourceDir.path, 'CodexTray-0.10.0', 'CodexTweaks.Windows.exe'),
+      )..createSync(recursive: true)
+        ..writeAsStringSync('10');
+      expect(tray9.existsSync() && tray10.existsSync(), isTrue);
+
+      final linkPath = p.join(startupDir.path, 'Codex Tweaks (Hub).lnk');
+      final oldTrayExe = File(
+        p.join(installDir.path, 'CodexTray-0.8.0', 'CodexTweaks.Windows.exe'),
+      )..createSync(recursive: true)
+        ..writeAsStringSync('8');
+      await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        r"$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:LNK); $s.TargetPath=$env:TGT; $s.WorkingDirectory=(Split-Path -Parent $env:TGT); $s.Arguments='--tray'; $s.Description='MCP Hub managed Codex tray'; $s.Save()",
+      ], environment: {'LNK': linkPath, 'TGT': oldTrayExe.path});
+
+      final script = File(p.join(root.path, 'update.ps1'))
+        ..writeAsStringSync(windowsUpdaterScript, flush: true);
+      final runRes = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        script.path,
+        '-InstallDir',
+        installDir.path,
+        '-SourceDir',
+        sourceDir.path,
+        '-ExePath',
+        installExe.path,
+        '-TargetPid',
+        '2147483647',
+        '-StartupDir',
+        startupDir.path,
+        '-SkipLaunch',
+      ], environment: {'TEMP': root.path});
+      expect(runRes.exitCode, 0, reason: '${runRes.stdout}\n${runRes.stderr}');
+      final readTarget = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        r"$ws=New-Object -ComObject WScript.Shell; $ws.CreateShortcut($env:LNK).TargetPath",
+      ], environment: {'LNK': linkPath});
+      final expected = File(
+        p.join(installDir.path, 'CodexTray-0.10.0', 'CodexTweaks.Windows.exe'),
+      );
+      expect(
+        p.normalize(
+          File(readTarget.stdout.toString().trim()).resolveSymbolicLinksSync(),
+        ).toLowerCase(),
+        p.normalize(expected.resolveSymbolicLinksSync()).toLowerCase(),
+      );
+    });
+  });
+}
+
+class _FakeUpdateClient extends GithubReleaseClient {
+  _FakeUpdateClient({
+    required this.release,
+    required this.payloadProvider,
+    required this.checksumProvider,
+  });
+
+  final GithubReleaseInfo release;
+  final List<int> Function() payloadProvider;
+  final String Function() checksumProvider;
+
+  @override
+  Future<List<GithubReleaseInfo>> fetchReleases() async => [release];
+
+  @override
+  Future<GithubReleaseAsset?> resolvePlatformAsset(
+    GithubReleaseInfo release, {
+    required bool android,
+    required bool windows,
+  }) async {
+    return GithubReleaseAsset(
+      name: 'McpHub-${release.versionLabel}-windows-x86-64.zip',
+      browserDownloadUrl: 'https://example.invalid/app.zip',
+      size: 0,
+      updatedAt: release.publishedAt,
+    );
+  }
+
+  @override
+  Future<String> windowsChecksum(GithubReleaseAsset asset) async =>
+      checksumProvider();
+
+  @override
+  Future<void> downloadAsset(
+    GithubReleaseAsset asset,
+    File destination, {
+    void Function(double? progress)? onProgress,
+  }) async {
+    await destination.writeAsBytes(payloadProvider(), flush: true);
+    onProgress?.call(1.0);
+  }
 }

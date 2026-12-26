@@ -4,8 +4,6 @@
 /// 否则 Codex 会把无 `command`/`url` 的孤儿表判为 invalid transport。
 /// 审批类嵌套表在仍托管该服务器时保留，并把表头 id 改成 Hub 规范名。
 abstract final class CodexMcpTomlRewriter {
-  static final _tableHeader = RegExp(r'^\[([^\]]+)\]\s*$', multiLine: true);
-
   /// 去掉 [id]（大小写不敏感）下所有 `mcp_servers` 表。
   /// [keepNested] 为 true 时返回非 `.env` 嵌套表，表头改为 [canonicalId]。
   static ({String text, String nested}) stripServerTables(
@@ -14,8 +12,8 @@ abstract final class CodexMcpTomlRewriter {
     required bool keepNested,
     required String canonicalId,
   }) {
-    final matches = _tableHeader.allMatches(source).toList();
-    if (matches.isEmpty) {
+    final headers = _findTableHeaders(source);
+    if (headers.isEmpty) {
       return (text: source, nested: '');
     }
 
@@ -23,15 +21,19 @@ abstract final class CodexMcpTomlRewriter {
     final nested = StringBuffer();
     var wrotePreamble = false;
 
-    for (var i = 0; i < matches.length; i++) {
-      final match = matches[i];
+    for (var i = 0; i < headers.length; i++) {
+      final header = headers[i];
       if (!wrotePreamble) {
-        kept.write(source.substring(0, match.start));
+        kept.write(source.substring(0, header.start));
         wrotePreamble = true;
       }
-      final end = i + 1 < matches.length ? matches[i + 1].start : source.length;
-      final chunk = source.substring(match.start, end);
-      final parsed = _parseMcpServersTable(match.group(1)!);
+      final end = i + 1 < headers.length ? headers[i + 1].start : source.length;
+      final chunk = source.substring(header.start, end);
+      if (header.isArrayTable) {
+        kept.write(chunk);
+        continue;
+      }
+      final parsed = _parseMcpServersTable(header.tableName);
       if (parsed == null || !_sameServerId(parsed.serverId, id)) {
         kept.write(chunk);
         continue;
@@ -48,6 +50,138 @@ abstract final class CodexMcpTomlRewriter {
       text: _collapseBlankLines(kept.toString()),
       nested: nested.toString().trimRight(),
     );
+  }
+
+  /// Line-based TOML table scanner that respects multiline strings, quoted keys
+  /// containing `]`, balanced `[`/`]` vs `[[`/`]]`, and trailing `[ \t]*(?:#.*)?`.
+  static List<({int start, bool isArrayTable, String tableName})>
+  _findTableHeaders(String source) {
+    final headers = <({int start, bool isArrayTable, String tableName})>[];
+    var inMultiDouble = false;
+    var inMultiSingle = false;
+    var lineStart = 0;
+
+    while (lineStart < source.length) {
+      final nl = source.indexOf('\n', lineStart);
+      final lineEnd = nl < 0 ? source.length : nl;
+      var line = source.substring(lineStart, lineEnd);
+      if (line.endsWith('\r')) {
+        line = line.substring(0, line.length - 1);
+      }
+
+      if (!inMultiDouble && !inMultiSingle && line.startsWith('[')) {
+        final parsed = _parseHeaderLine(line);
+        if (parsed != null) {
+          headers.add((
+            start: lineStart,
+            isArrayTable: parsed.isArrayTable,
+            tableName: parsed.tableName,
+          ));
+          lineStart = nl < 0 ? source.length : nl + 1;
+          continue;
+        }
+      }
+
+      // Advance multiline string state outside header lines.
+      var inDouble = false;
+      var inSingle = false;
+      var escaped = false;
+      for (var i = 0; i < line.length; i++) {
+        final ch = line[i];
+        if (inMultiDouble) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch == r'\') {
+            escaped = true;
+          } else if (line.startsWith('"""', i)) {
+            inMultiDouble = false;
+            i += 2;
+          }
+          continue;
+        }
+        if (inMultiSingle) {
+          if (line.startsWith("'''", i)) {
+            inMultiSingle = false;
+            i += 2;
+          }
+          continue;
+        }
+        if (inDouble) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch == r'\') {
+            escaped = true;
+          } else if (ch == '"') {
+            inDouble = false;
+          }
+          continue;
+        }
+        if (inSingle) {
+          if (ch == "'") inSingle = false;
+          continue;
+        }
+        if (ch == '#') break;
+        if (line.startsWith('"""', i)) {
+          inMultiDouble = true;
+          i += 2;
+        } else if (line.startsWith("'''", i)) {
+          inMultiSingle = true;
+          i += 2;
+        } else if (ch == '"') {
+          inDouble = true;
+        } else if (ch == "'") {
+          inSingle = true;
+        }
+      }
+
+      lineStart = nl < 0 ? source.length : nl + 1;
+    }
+    return headers;
+  }
+
+  static ({bool isArrayTable, String tableName})? _parseHeaderLine(
+    String line,
+  ) {
+    final isArray = line.startsWith('[[');
+    final openLen = isArray ? 2 : 1;
+    var inDouble = false;
+    var inSingle = false;
+    var escaped = false;
+
+    for (var i = openLen; i < line.length; i++) {
+      final ch = line[i];
+      if (inDouble) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch == r'\') {
+          escaped = true;
+        } else if (ch == '"') {
+          inDouble = false;
+        }
+        continue;
+      }
+      if (inSingle) {
+        if (ch == "'") inSingle = false;
+        continue;
+      }
+      if (ch == '"') {
+        inDouble = true;
+      } else if (ch == "'") {
+        inSingle = true;
+      } else if (ch == ']') {
+        if (isArray) {
+          if (i + 1 >= line.length || line[i + 1] != ']') return null;
+        } else if (i + 1 < line.length && line[i + 1] == ']') {
+          return null;
+        }
+        final tail = line.substring(i + openLen);
+        if (!RegExp(r'^[ \t]*(?:#.*)?$').hasMatch(tail)) return null;
+        final tableName = line.substring(openLen, i).trim();
+        if (tableName.isEmpty) return null;
+        return (isArrayTable: isArray, tableName: tableName);
+      }
+    }
+    return null;
   }
 
   static String _parseTomlKeyToken(String token) {

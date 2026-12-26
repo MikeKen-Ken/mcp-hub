@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 
 import '../../app_brand.dart';
 import '../../common/app_locale.dart';
+import '../../common/resilient_file_ops.dart';
 import '../../features/antigravity_plugins/antigravity_plugins.dart';
 import '../../features/skill_sync/agent_resource_kind.dart';
 import '../../features/skill_sync/cursor_hooks_bundle.dart';
@@ -107,6 +108,7 @@ class ConfigBackupService {
     required String zipPath,
     required List<McpServerEntry> servers,
     String? contentFingerprint,
+    List<ZipSourceEntry>? precollectedEntries,
   }) async {
     if (!McpPaths.isDesktopSupported) {
       return ConfigBackupResult(
@@ -118,104 +120,37 @@ class ConfigBackupService {
       );
     }
 
-    final staging = await _createStagingDir('export');
     try {
-      var fileCount = 0;
-
-      final catalogPayload = {
-        'version': 1,
-        'servers': servers.map((s) => s.toJson()).toList(),
-      };
-      final catalogFile = File(
-        p.join(staging.path, ConfigBackupPaths.catalogFile),
-      );
-      await catalogFile.writeAsString(
-        const JsonEncoder.withIndent('  ').convert(catalogPayload),
-      );
-      fileCount += 1;
-
-      // 与 WebDAV 约定一致：资源权威源为 Antigravity；其余客户端由转换生成（另存 Codex AGENTS.md）。
-      for (final source in _resourceSourcesProvider()) {
-        final type = FileSystemEntity.typeSync(
-          source.sourcePath,
-          followLinks: false,
-        );
-        if (type == FileSystemEntityType.notFound) continue;
-        if (type == FileSystemEntityType.file) {
-          final destDir = Directory(p.join(staging.path, source.zipPath));
-          await destDir.create(recursive: true);
-          await File(source.sourcePath).copy(
-            p.join(destDir.path, p.basename(source.sourcePath)),
-          );
-          fileCount += 1;
-          continue;
-        }
-
-        final copied = await _folderCopy.copyContents(
-          sourceDir: source.sourcePath,
-          targetDir: p.join(staging.path, source.zipPath),
-        );
-        fileCount += copied.copiedFiles;
-      }
-
-      fileCount += await _exportCursorHooks(
-        p.join(
-          staging.path,
-          ConfigBackupPaths.resourceZipDir(
-            AgentResourceKind.hook,
-            SkillTarget.antigravity,
-          ),
-        ),
-      );
-
-      final agentsMd = _codexAgentsMdPathProvider();
-      if (agentsMd != null) {
-        final src = File(agentsMd);
-        if (await src.exists()) {
-          final dest = File(
-            p.join(staging.path, ConfigBackupPaths.codexAgentsMdZipPath),
-          );
-          await dest.parent.create(recursive: true);
-          await src.copy(dest.path);
-          fileCount += 1;
-        }
-      }
-
-      fileCount += await _exportAntigravityPlugins(
-        p.join(staging.path, ConfigBackupPaths.antigravityPluginsZipDir),
-      );
-
+      final entries =
+          precollectedEntries ?? await _collectBackupEntries(servers: servers);
       final manifest = ConfigBackupManifest(
         formatVersion: ConfigBackupManifest.currentFormatVersion,
         exportedAt: DateTime.now().toUtc(),
         appName: AppBrand.displayName,
-        fileCount: fileCount,
+        fileCount: entries.length,
         contentFingerprint: contentFingerprint,
         notes:
             'Includes the MCP catalog, local Antigravity Skill/Rule/Hook resources, Antigravity plugins, and Codex AGENTS.md; '
             'excludes the WebDAV password and server repository clones.',
       );
-      await File(
-        p.join(staging.path, ConfigBackupManifest.fileName),
-      ).writeAsString(
+      final manifestBytes = utf8.encode(
         const JsonEncoder.withIndent('  ').convert(manifest.toJson()),
       );
-
-      final out = File(zipPath);
-      await out.parent.create(recursive: true);
-      if (await out.exists()) {
-        await out.delete();
-      }
-      await _zipDirectoryFlat(staging, zipPath);
+      const codec = ZipDirectoryCodec();
+      final packed = await codec.packEntriesToBytes(
+        entries: entries,
+        extraEntries: {ConfigBackupManifest.fileName: manifestBytes},
+      );
+      await ResilientFileOps.writeBytesAtomic(File(zipPath), packed.bytes);
 
       return ConfigBackupResult(
         ok: true,
         path: zipPath,
-        fileCount: fileCount,
+        fileCount: entries.length,
         serverCount: servers.length,
         message: tr(
-          '备份已导出：${servers.length} 个 MCP，$fileCount 个文件 → $zipPath',
-          'Backup exported: ${servers.length} MCPs, $fileCount files → $zipPath',
+          '备份已导出：${servers.length} 个 MCP，${entries.length} 个文件 → $zipPath',
+          'Backup exported: ${servers.length} MCPs, ${entries.length} files → $zipPath',
         ),
       );
     } catch (error) {
@@ -224,9 +159,19 @@ class ConfigBackupService {
         ok: false,
         message: tr('导出失败：$error', 'Export failed: $error'),
       );
-    } finally {
-      await _safeDeleteDir(staging);
     }
+  }
+
+  /// 一次采集导出条目并计算 SHA-256 指纹，供自动备份复用条目避免重复扫盘。
+  Future<({List<ZipSourceEntry> entries, String fingerprint})>
+  collectEntriesAndFingerprint({
+    required List<McpServerEntry> servers,
+  }) async {
+    final entries = await _collectBackupEntries(servers: servers);
+    final fingerprint = await const ZipDirectoryCodec().computeEntriesHash(
+      entries,
+    );
+    return (entries: entries, fingerprint: fingerprint);
   }
 
   /// 计算所有实际导出来源的内容指纹（在后台 Isolate 完成文件内容读取与 SHA-256），
@@ -234,6 +179,10 @@ class ConfigBackupService {
   ///
   /// 自动备份只在该指纹变化时创建 zip；手动导出不依赖此方法。
   Future<String> contentFingerprint({
+    required List<McpServerEntry> servers,
+  }) async => (await collectEntriesAndFingerprint(servers: servers)).fingerprint;
+
+  Future<List<ZipSourceEntry>> _collectBackupEntries({
     required List<McpServerEntry> servers,
   }) async {
     final entries = <ZipSourceEntry>[
@@ -295,7 +244,7 @@ class ConfigBackupService {
       );
     }
 
-    return codec.computeEntriesHash(entries);
+    return entries;
   }
 
   /// 从已有备份 zip 流式读取 `manifest.json` 中记录的内容指纹（未记录或无效包返回 `null`）。
@@ -344,7 +293,12 @@ class ConfigBackupService {
 
     final staging = await _createStagingDir('import');
     try {
-      await extractFileToDisk(zipPath, staging.path);
+      await const ZipDirectoryCodec().extractTo(
+        zipPath: zipPath,
+        targetDir: staging.path,
+        wipeTarget: false,
+        skipDotEntries: false,
+      );
 
       final root = await _resolveBackupRoot(staging);
       final manifestFile = File(
@@ -412,8 +366,7 @@ class ConfigBackupService {
             final srcGemini = File(p.join(zipAbs, 'GEMINI.md'));
             if (await srcGemini.exists()) {
               final dest = File(deploy);
-              await dest.parent.create(recursive: true);
-              await srcGemini.copy(dest.path);
+              await ResilientFileOps.copyFileIfChanged(srcGemini, dest);
               restoredFiles += 1;
             }
           } else if (deploy != null) {
@@ -441,6 +394,21 @@ class ConfigBackupService {
           );
           final zipAbs = p.join(root.path, zipRel);
           if (!await Directory(zipAbs).exists()) continue;
+          if (resource == AgentResourceKind.rule &&
+              legacyTarget == SkillTarget.codex) {
+            final srcAgents = File(p.join(zipAbs, 'AGENTS.md'));
+            final agentsLocal =
+                _codexAgentsMdPathProvider() ??
+                ConfigBackupPaths.localDeployPath(resource, legacyTarget);
+            if (await srcAgents.exists() && agentsLocal != null) {
+              await ResilientFileOps.copyFileIfChanged(
+                srcAgents,
+                File(agentsLocal),
+              );
+              restoredFiles += 1;
+            }
+            continue;
+          }
           final deploy = ConfigBackupPaths.localDeployPath(
             resource,
             legacyTarget,
@@ -457,11 +425,10 @@ class ConfigBackupService {
       final agentsZip = File(
         p.join(root.path, ConfigBackupPaths.codexAgentsMdZipPath),
       );
-      final agentsLocal = McpPaths.codexAgentsMdPath;
+      final agentsLocal = _codexAgentsMdPathProvider();
       if (await agentsZip.exists() && agentsLocal != null) {
         final dest = File(agentsLocal);
-        await dest.parent.create(recursive: true);
-        await agentsZip.copy(dest.path);
+        await ResilientFileOps.copyFileIfChanged(agentsZip, dest);
         restoredFiles += 1;
       }
 
@@ -477,8 +444,8 @@ class ConfigBackupService {
           serverCount: serverCount,
           message: servers == null
               ? tr(
-                  '已恢复 Agent 配置：$restoredFiles 个文件（备份中未包含 MCP 清单）',
-                  'Agent configuration restored: $restoredFiles files (backup contained no MCP catalog)',
+                  '已恢复文件夹资源：$restoredFiles 个文件（备份中未包含 MCP 清单）',
+                  'Folder resources restored: $restoredFiles files (backup contained no MCP catalog)',
                 )
               : tr(
                   '备份已恢复：$serverCount 个 MCP，$restoredFiles 个文件',
@@ -497,16 +464,6 @@ class ConfigBackupService {
     } finally {
       await _safeDeleteDir(staging);
     }
-  }
-
-  Future<int> _exportCursorHooks(String zipAbs) async {
-    final layout = _cursorHooksLayoutProvider();
-    if (layout == null) return 0;
-    final copied = await _hooksBundle.exportFromLayout(
-      layout: layout,
-      bundleDir: zipAbs,
-    );
-    return copied.copiedFiles;
   }
 
   Future<int> _importCursorHooks(Directory root) async {
@@ -581,33 +538,6 @@ class ConfigBackupService {
     }
   }
 
-  Future<int> _exportAntigravityPlugins(String zipAbs) async {
-    var files = 0;
-    final pluginsRoot = _antigravityPluginsPathProvider();
-    if (pluginsRoot != null) {
-      final discovered = await AntigravityPluginInfo.scanDirectory(pluginsRoot);
-      for (final plugin in discovered) {
-        if (plugin.isExternalOrMarketplace) continue;
-        files += await AntigravityPluginPackFilter.copyFilteredDirectory(
-          sourceDir: plugin.path,
-          targetDir: p.join(zipAbs, plugin.dirName),
-        );
-      }
-    }
-    final configLayout = _antigravityConfigLayoutProvider();
-    if (configLayout != null &&
-        await AntigravityConfigSync.hasLocalConfig(configLayout)) {
-      files += await AntigravityConfigSync.collectToBundleDir(
-        layout: configLayout,
-        targetConfigBundleDir: p.join(
-          zipAbs,
-          AntigravityConfigSync.bundleDirName,
-        ),
-      );
-    }
-    return files;
-  }
-
   Future<int> _importAntigravityPlugins(Directory root) async {
     final zipAbs = p.join(root.path, ConfigBackupPaths.antigravityPluginsZipDir);
     if (!await Directory(zipAbs).exists()) return 0;
@@ -674,21 +604,6 @@ class ConfigBackupService {
     }
   }
 
-  /// 将目录内容打成 zip（条目路径相对 [dir]，不含外层目录名）。
-  Future<void> _zipDirectoryFlat(Directory dir, String zipPath) async {
-    final archive = Archive();
-    await for (final entity in dir.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final rel = p.posix.joinAll(
-        p.split(p.relative(entity.path, from: dir.path)),
-      );
-      final data = await entity.readAsBytes();
-      archive.addFile(ArchiveFile(rel, data.length, data));
-    }
-    final encoded = ZipEncoder().encode(archive);
-    await File(zipPath).writeAsBytes(encoded, flush: true);
-  }
-
   /// 兼容「多包一层目录」的备份 zip。
   Future<Directory> _resolveBackupRoot(Directory extracted) async {
     final direct = File(p.join(extracted.path, ConfigBackupManifest.fileName));
@@ -730,10 +645,14 @@ class ConfigBackupService {
 String? _readManifestFingerprintSync(String zipPath) {
   final input = InputFileStream(zipPath);
   try {
-    final archive = ZipDecoder().decodeStream(input);
+    final archive = decodeZipSafe(input);
     ArchiveFile? manifestEntry;
     for (final entry in archive.files) {
-      if (!entry.isFile) continue;
+      if (!entry.isFile ||
+          entry.isSymbolicLink ||
+          (entry.mode & 0xf000) == 0xa000) {
+        continue;
+      }
       final normalized = entry.name.replaceAll('\\', '/');
       if (normalized == ConfigBackupManifest.fileName) {
         manifestEntry = entry;
@@ -747,7 +666,7 @@ String? _readManifestFingerprintSync(String zipPath) {
       }
     }
     if (manifestEntry == null) return null;
-    final bytes = manifestEntry.content as List<int>;
+    final bytes = readZipEntryBounded(manifestEntry, 1024 * 1024);
     final decoded = jsonDecode(utf8.decode(bytes));
     if (decoded is! Map<String, dynamic>) return null;
     return ConfigBackupManifest.fromJson(decoded).contentFingerprint;

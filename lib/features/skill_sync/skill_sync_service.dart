@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 
 import '../../common/agent_platforms.dart';
 import '../../common/app_locale.dart';
@@ -25,12 +26,8 @@ import 'skill_folder_copy.dart';
 import 'skill_sync_result.dart';
 import 'skill_target.dart';
 import 'skill_webdav_folder_sync.dart';
-import 'antigravity_conversion.dart';
 import 'cursor_conversion.dart';
 import 'convert/cursor_rule_markdown.dart';
-import 'deepseek_conversion.dart';
-import 'doubao_conversion.dart';
-import 'workbuddy_conversion.dart';
 
 export 'skill_sync_result.dart';
 
@@ -74,11 +71,6 @@ class SkillSyncService extends ChangeNotifier {
   final SkillFolderCopy _folderCopy;
   final CursorHooksBundle _hooksBundle;
   final ResourceConversion _conversion;
-  final WorkBuddyConversion _workBuddyConversion = const WorkBuddyConversion();
-  final DeepSeekConversion _deepSeekConversion = const DeepSeekConversion();
-  final DoubaoConversion _doubaoConversion = const DoubaoConversion();
-  final AntigravityConversion _antigravityConversion =
-      const AntigravityConversion();
   final CursorConversion _cursorConversion = const CursorConversion();
   final PackageVersionStore _versionStore;
   final LastSyncAttemptStore? _attemptStore;
@@ -109,19 +101,11 @@ class SkillSyncService extends ChangeNotifier {
     SkillTarget.cursor => McpPaths.cursorSkillsCachePath,
     SkillTarget.codex => McpPaths.codexSkillsCachePath,
     SkillTarget.openCode => McpPaths.openCodeSkillsPath,
-    SkillTarget.workBuddy ||
-    SkillTarget.workBuddyAi ||
-    SkillTarget.deepSeekHarness ||
-    SkillTarget.doubao => null,
   };
   String? deployPathFor(SkillTarget target) => switch (target) {
     SkillTarget.cursor => McpPaths.cursorSkillsPath,
     SkillTarget.codex => McpPaths.codexSkillsPath,
     SkillTarget.openCode => McpPaths.openCodeSkillsPath,
-    SkillTarget.workBuddy => McpPaths.workBuddySkillsPath,
-    SkillTarget.workBuddyAi => McpPaths.workBuddyAiSkillsPath,
-    SkillTarget.deepSeekHarness => McpPaths.deepSeekSkillsPath,
-    SkillTarget.doubao => McpPaths.doubaoSkillsPath,
     SkillTarget.antigravity => McpPaths.antigravitySkillsPath,
   };
   String? resourceCachePathFor(
@@ -136,14 +120,10 @@ class SkillSyncService extends ChangeNotifier {
   ) =>
       deployPathResolver?.call(resource, target) ??
       switch ((resource, target)) {
-    (_, SkillTarget.workBuddy || SkillTarget.workBuddyAi) =>
-      AgentPlatforms.localResourcePath(resource, target),
-    (_, SkillTarget.deepSeekHarness) => AgentPlatforms.localResourcePath(
+    (_, SkillTarget.antigravity) => AgentPlatforms.localResourcePath(
       resource,
       target,
     ),
-    (_, SkillTarget.doubao || SkillTarget.antigravity) =>
-      AgentPlatforms.localResourcePath(resource, target),
     (AgentResourceKind.skill, SkillTarget.cursor) => McpPaths.cursorSkillsPath,
     (AgentResourceKind.skill, SkillTarget.codex) => McpPaths.codexSkillsPath,
     (AgentResourceKind.command, SkillTarget.cursor) =>
@@ -151,7 +131,7 @@ class SkillSyncService extends ChangeNotifier {
     (AgentResourceKind.command, SkillTarget.codex) =>
       McpPaths.codexCommandsPath,
     (AgentResourceKind.rule, SkillTarget.cursor) => McpPaths.cursorRulesPath,
-    (AgentResourceKind.rule, SkillTarget.codex) => McpPaths.codexRulesPath,
+    (AgentResourceKind.rule, SkillTarget.codex) => McpPaths.codexAgentsMdPath,
     (AgentResourceKind.skill, SkillTarget.openCode) =>
       McpPaths.openCodeSkillsPath,
     (AgentResourceKind.rule, SkillTarget.openCode) =>
@@ -372,20 +352,18 @@ class SkillSyncService extends ChangeNotifier {
       if (target == SkillTarget.openCode) {
         return _conversion.convertOpenCode(resource);
       }
-      if (WorkBuddyConversion.targets.contains(target)) {
-        return _workBuddyConversion.convert(resource, target);
-      }
-      if (target == SkillTarget.deepSeekHarness) {
-        return _deepSeekConversion.convert(resource);
-      }
-      if (target == SkillTarget.doubao) {
-        return _doubaoConversion.convert(resource);
-      }
       if (target == SkillTarget.cursor) {
         return _cursorConversion.convert(resource);
       }
       if (target == SkillTarget.antigravity) {
-        return _antigravityConversion.convert(resource);
+        return SkillSyncResult(
+          ok: false,
+          target: target,
+          message: tr(
+            'Antigravity 是权威主源，不作为下游转换目标',
+            'Antigravity is the authoritative primary source and is not a conversion target',
+          ),
+        );
       }
       if (!target.hasConfirmedConversionFormat) {
         return _unsupportedTarget(target);
@@ -419,19 +397,6 @@ class SkillSyncService extends ChangeNotifier {
           label: 'OpenCode',
           run: () => _conversion.convertOpenCode(resource),
         ),
-      if (resource.canConvertToDeepSeek)
-        (
-          label: 'DeepSeek Harness',
-          run: () => _deepSeekConversion.convert(resource),
-        ),
-      if (resource.canConvertToWorkBuddy)
-        for (final target in WorkBuddyConversion.targets)
-          (
-            label: target.label,
-            run: () => _workBuddyConversion.convert(resource, target),
-          ),
-      if (resource.canConvertToDoubao)
-        (label: tr('豆包', 'Doubao'), run: () => _doubaoConversion.convert(resource)),
       if (resource.canConvertToCursor)
         (label: 'Cursor', run: () => _cursorConversion.convert(resource)),
     ];
@@ -514,7 +479,7 @@ class SkillSyncService extends ChangeNotifier {
     );
   }
 
-  /// 一键转换全部可转换资源（Antigravity → Cursor / Codex / OpenCode / WorkBuddy / DeepSeek / Doubao）。
+  /// 一键转换全部可转换资源（Antigravity → Cursor / Codex / OpenCode）。
   Future<SkillSyncResult> convertAllFromCursor() async {
     return _run(null, SkillTarget.antigravity, () async {
       if (!McpPaths.isDesktopSupported) {
@@ -529,9 +494,6 @@ class SkillSyncService extends ChangeNotifier {
       for (final resource in AgentResourceKind.values) {
         if (!resource.canConvertToCodex &&
             !resource.canConvertTo(SkillTarget.openCode) &&
-            !resource.canConvertToWorkBuddy &&
-            !resource.canConvertToDeepSeek &&
-            !resource.canConvertToDoubao &&
             !resource.canConvertToCursor) {
           continue;
         }
@@ -751,6 +713,15 @@ class SkillSyncService extends ChangeNotifier {
     );
   }
 
+  Future<bool> _dirHasNonDotEntries(String dirPath) async {
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) return false;
+    await for (final entity in dir.list(followLinks: false)) {
+      if (!p.basename(entity.path).startsWith('.')) return true;
+    }
+    return false;
+  }
+
   /// 把缓存全量镜像到正式目录（本地多余也会删除）。
   Future<SkillSyncResult> _doApplyOne(
     AgentResourceKind resource,
@@ -776,6 +747,21 @@ class SkillSyncService extends ChangeNotifier {
       if (layout == null) {
         throw StateError(
           tr('当前平台不支持 Hook 应用', 'Hook application is not supported on this platform'),
+        );
+      }
+      final cacheHasFiles = await _hooksBundle.countBundleFiles(cachePath) > 0;
+      final deployHasFiles =
+          await File(layout.hooksJsonPath).exists() ||
+          await _dirHasNonDotEntries(layout.hooksDirectoryPath);
+      if (!cacheHasFiles && deployHasFiles) {
+        return SkillSyncResult(
+          ok: true,
+          target: target,
+          deployedFiles: 0,
+          message: tr(
+            '缓存中无 ${target.label} Hook 文件，已跳过应用以免清空正式目录（请先下载或合并）',
+            'No cached ${target.label} Hook files; skipped apply to avoid wiping the official directory (download or merge first)',
+          ),
         );
       }
       final deploy = await _hooksBundle.applyToLayout(
@@ -820,6 +806,19 @@ class SkillSyncService extends ChangeNotifier {
                 '已将缓存 Rule 应用到正式 Antigravity 主源 → $deployPath（请按需点击「转换」分发全平台）',
                 'Applied cached Rule to Antigravity → $deployPath (use “Convert” to distribute)',
               ),
+      );
+    }
+    final cacheHasEntries = await _dirHasNonDotEntries(cachePath);
+    final deployHasEntries = await _dirHasNonDotEntries(deployPath);
+    if (!cacheHasEntries && deployHasEntries) {
+      return SkillSyncResult(
+        ok: true,
+        target: target,
+        deployedFiles: 0,
+        message: tr(
+          '缓存中无 ${target.label} ${resource.label} 文件，已跳过应用以免清空正式目录（请先下载或合并）',
+          'No cached ${target.label} ${resource.label} files; skipped apply to avoid wiping the official directory (download or merge first)',
+        ),
       );
     }
     final deploy = await _folderCopy.mirrorContents(

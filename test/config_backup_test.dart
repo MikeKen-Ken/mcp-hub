@@ -13,6 +13,7 @@ import 'package:mcp_hub/features/skill_sync/agent_resource_kind.dart';
 import 'package:mcp_hub/features/skill_sync/skill_target.dart';
 import 'package:mcp_hub/models/mcp_server_entry.dart';
 import 'package:mcp_hub/models/mcp_transport.dart';
+import 'package:mcp_hub/webdav/zip_directory_codec.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
@@ -414,6 +415,49 @@ void main() {
         isNot(afterBatEdit),
       );
     });
+
+    test('P0-06 旧版 resources/rules/codex/AGENTS.md 恢复到注入路径且不崩溃', () async {
+      final temp = await Directory.systemTemp.createTemp('legacy_codex_rule_');
+      addTearDown(() async {
+        if (await temp.exists()) await temp.delete(recursive: true);
+      });
+      final targetAgents = File(p.join(temp.path, 'codex_home', 'AGENTS.md'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('old-agents');
+      final zipFile = File(p.join(temp.path, 'legacy.zip'));
+      final archive = Archive()
+        ..addFile(
+          ArchiveFile.string(
+            'manifest.json',
+            jsonEncode({
+              'formatVersion': 1,
+              'exportedAt': '2026-08-01T00:00:00Z',
+              'appName': 'Agent Hub',
+            }),
+          ),
+        )
+        ..addFile(
+          ArchiveFile.string(
+            'resources/rules/codex/AGENTS.md',
+            '# Restored Codex AGENTS\n',
+          ),
+        );
+      await zipFile.writeAsBytes(ZipEncoder().encodeBytes(archive));
+
+      final importer = ConfigBackupService(
+        resourceSourcesProvider: () => const [],
+        codexAgentsMdPathProvider: () => targetAgents.path,
+        antigravityPluginsPathProvider: () => null,
+        antigravityConfigLayoutProvider: () => null,
+        cursorHooksLayoutProvider: () => null,
+      );
+      final res = await importer.importFromZip(zipFile.path);
+      expect(res.result.ok, isTrue, reason: res.result.message);
+      expect(
+        await targetAgents.readAsString(),
+        '# Restored Codex AGENTS\n',
+      );
+    });
   });
 
   group('AutoConfigBackupService', () {
@@ -721,6 +765,7 @@ class _FakeConfigBackupService extends ConfigBackupService {
     required String zipPath,
     required List<McpServerEntry> servers,
     String? contentFingerprint,
+    List<ZipSourceEntry>? precollectedEntries,
   }) async {
     exportCalls += 1;
     lastPath = zipPath;

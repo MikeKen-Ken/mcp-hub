@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 enum DiffLineKind { context, added, removed }
 
@@ -341,11 +342,11 @@ abstract final class LineDiffEngine {
     final m = b.length;
     final maxD = math.min(n + m, maxEditDistance);
     final offset = maxD;
-    var v = List<int>.filled(2 * maxD + 1, 0);
-    final trace = <List<int>>[];
+    var v = Int32List(2 * maxD + 1);
+    final trace = <Int32List>[];
 
     for (var d = 0; d <= maxD; d++) {
-      trace.add(List<int>.from(v));
+      trace.add(Int32List.fromList(v));
       for (var k = -d; k <= d; k += 2) {
         final kIdx = k + offset;
         int x;
@@ -371,7 +372,7 @@ abstract final class LineDiffEngine {
   static List<_DiffOp> _backtrackMyers(
     List<String> a,
     List<String> b,
-    List<List<int>> trace,
+    List<Int32List> trace,
     int offset,
   ) {
     var x = a.length;
@@ -614,13 +615,13 @@ abstract final class SecretMasker {
     final buf = StringBuffer();
     var cursor = 0;
     while (cursor < line.length) {
-      final match = _inlineEnvStartPattern.firstMatch(line.substring(cursor));
+      final match = _inlineEnvStartPattern.allMatches(line, cursor).firstOrNull;
       if (match == null) {
         buf.write(line.substring(cursor));
         break;
       }
-      final matchStart = cursor + match.start;
-      final openBraceIndex = cursor + match.end - 1;
+      final matchStart = match.start;
+      final openBraceIndex = match.end - 1;
       buf.write(line.substring(cursor, openBraceIndex + 1));
 
       var depth = 1;

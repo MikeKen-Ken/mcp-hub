@@ -3,39 +3,10 @@ import 'dart:convert';
 import '../models/mcp_server_entry.dart';
 import '../models/mcp_transport.dart';
 import 'codex_mcp_toml_rewriter.dart';
+import 'mcp_json_config_codec.dart';
 
-/// 单个 MCP 在客户端配置中的字段差异。
-class McpClientFieldDiff {
-  const McpClientFieldDiff({
-    required this.serverId,
-    required this.field,
-    this.expected,
-    this.actual,
-  });
-
-  final String serverId;
-  final String field;
-  final String? expected;
-  final String? actual;
-
-  /// 例如 `filesystem.command`
-  String get label => '$serverId.$field';
-}
-
-/// 单个服务器相对客户端配置的诊断结果。
-class McpServerConfigDiagnosis {
-  const McpServerConfigDiagnosis({
-    required this.serverId,
-    required this.missing,
-    this.diffs = const [],
-  });
-
-  final String serverId;
-  final bool missing;
-  final List<McpClientFieldDiff> diffs;
-
-  bool get isAligned => !missing && diffs.isEmpty;
-}
+export 'mcp_json_config_codec.dart'
+    show McpClientFieldDiff, McpServerConfigDiagnosis;
 
 /// Pure upsert helpers for Cursor `mcp.json` and Codex `config.toml`.
 ///
@@ -51,55 +22,24 @@ abstract final class McpClientConfig {
     required List<McpServerEntry> servers,
     Set<String> managedIds = const {},
     Set<String> removeIds = const {},
-  }) {
-    Map<String, dynamic> root;
-    if (existing == null || existing.trim().isEmpty) {
-      root = {};
-    } else {
-      final decoded = jsonDecode(existing);
-      if (decoded is! Map<String, dynamic>) {
-        throw const FormatException('Cursor mcp.json 根节点必须是对象');
-      }
-      root = Map<String, dynamic>.from(decoded);
-    }
+  }) => McpJsonConfigCodec.upsertMcpServersJson(
+    existing,
+    formatErrorMessage: 'Cursor mcp.json 根节点必须是对象',
+    servers: servers,
+    managedIds: managedIds,
+    removeIds: removeIds,
+    includeDisabled: false,
+    entryBuilder: _cursorEntry,
+  );
 
-    final existingServers = root['mcpServers'];
-    final map = existingServers is Map
-        ? Map<String, dynamic>.from(
-            existingServers.map(
-              (key, value) => MapEntry(key.toString(), value),
-            ),
-          )
-        : <String, dynamic>{};
-
-    final targetLowers = {...managedIds, ...removeIds}
-        .map((e) => e.toLowerCase())
-        .toSet();
-    map.removeWhere((k, _) => targetLowers.contains(k.toLowerCase()));
-
-    for (final server in servers) {
-      if (!server.enabled) continue;
-      map[server.id] = _cursorEntry(server);
-    }
-
-    root['mcpServers'] = map;
-    return const JsonEncoder.withIndent('  ').convert(root);
-  }
-
-  static Map<String, dynamic> _cursorEntry(McpServerEntry server) {
-    return switch (server.transport) {
-      McpTransport.http => {
-          'url': server.url ?? '',
-          'type': 'http',
-        },
-      McpTransport.stdio => {
-          'command': server.command ?? '',
-          if (server.args.isNotEmpty) 'args': server.args,
-          if (server.env.isNotEmpty) 'env': server.env,
-          if (server.cwd != null && server.cwd!.isNotEmpty) 'cwd': server.cwd,
-        },
-    };
-  }
+  static Map<String, dynamic> _cursorEntry(McpServerEntry server) =>
+      McpJsonConfigCodec.isHttp(server)
+      ? McpJsonConfigCodec.buildHttpEntry(
+          server,
+          urlField: 'url',
+          typeValue: 'http',
+        )
+      : McpJsonConfigCodec.buildStdioFields(server);
 
   /// Merge all servers into Codex TOML; remove stale managed tables.
   static String upsertCodexToml(
@@ -192,32 +132,52 @@ abstract final class McpClientConfig {
     return buffer.toString().trimRight();
   }
 
-  static String _escapeToml(String value) =>
-      value.replaceAll(r'\', r'\\').replaceAll('"', r'\"');
+  static String _escapeToml(String value) => value
+      .replaceAll(r'\', r'\\')
+      .replaceAll('"', r'\"')
+      .replaceAll('\r', r'\r')
+      .replaceAll('\n', r'\n')
+      .replaceAll('\t', r'\t');
 
-  static String _unescapeToml(String value) =>
-      value.replaceAll(r'\"', '"').replaceAll(r'\\', r'\');
+  static String _unescapeToml(String value) => value.replaceAllMapped(
+    RegExp(r'\\([\\"nrt])'),
+    (m) => switch (m.group(1)) {
+      r'\' => r'\',
+      '"' => '"',
+      'n' => '\n',
+      'r' => '\r',
+      't' => '\t',
+      _ => m.group(0)!,
+    },
+  );
 
   /// 诊断 Cursor 配置中单个服务器是否与 Hub 期望一致。
   static McpServerConfigDiagnosis diagnoseCursorServer(
     String? existing, {
     required McpServerEntry server,
+    Map<dynamic, dynamic>? decodedRoot,
   }) {
-    if (existing == null || existing.trim().isEmpty) {
-      return McpServerConfigDiagnosis(serverId: server.id, missing: true);
+    if (decodedRoot == null && (existing == null || existing.trim().isEmpty)) {
+      return McpServerConfigDiagnosis(
+        serverId: server.id,
+        missing: server.enabled,
+      );
     }
     try {
-      final decoded = jsonDecode(existing);
-      if (decoded is! Map) {
-        return McpServerConfigDiagnosis(serverId: server.id, missing: true);
+      final lookup = McpJsonConfigCodec.lookupServerEntry(
+        existing,
+        serverId: server.id,
+        decodedRoot: decodedRoot,
+      );
+      if (!lookup.hasRoot) {
+        return McpServerConfigDiagnosis(
+          serverId: server.id,
+          missing: server.enabled,
+        );
       }
-      final servers = decoded['mcpServers'];
-      if (servers is! Map) {
-        return McpServerConfigDiagnosis(serverId: server.id, missing: true);
-      }
-      final entry = servers[server.id];
+      final map = lookup.entry;
       if (!server.enabled) {
-        if (entry == null) {
+        if (!lookup.entryPresent) {
           return McpServerConfigDiagnosis(serverId: server.id, missing: false);
         }
         return McpServerConfigDiagnosis(
@@ -233,10 +193,9 @@ abstract final class McpClientConfig {
           ],
         );
       }
-      if (entry is! Map) {
+      if (map == null) {
         return McpServerConfigDiagnosis(serverId: server.id, missing: true);
       }
-      final map = entry.map((k, v) => MapEntry(k.toString(), v));
       return McpServerConfigDiagnosis(
         serverId: server.id,
         missing: false,
@@ -280,55 +239,7 @@ abstract final class McpClientConfig {
           );
         }
       case McpTransport.stdio:
-        final expectedCommand = server.command ?? '';
-        final actualCommand = entry['command']?.toString();
-        if (actualCommand != expectedCommand) {
-          diffs.add(
-            McpClientFieldDiff(
-              serverId: server.id,
-              field: 'command',
-              expected: expectedCommand,
-              actual: actualCommand,
-            ),
-          );
-        }
-        final actualArgs = _asStringList(entry['args']);
-        if (!_listEquals(actualArgs, server.args)) {
-          diffs.add(
-            McpClientFieldDiff(
-              serverId: server.id,
-              field: 'args',
-              expected: _formatList(server.args),
-              actual: actualArgs == null ? null : _formatList(actualArgs),
-            ),
-          );
-        }
-        final actualEnv = _asStringMap(entry['env']);
-        if (!_mapEquals(actualEnv, server.env)) {
-          diffs.add(
-            McpClientFieldDiff(
-              serverId: server.id,
-              field: 'env',
-              expected: _formatMap(server.env),
-              actual: actualEnv == null ? null : _formatMap(actualEnv),
-            ),
-          );
-        }
-        final expectedCwd =
-            (server.cwd != null && server.cwd!.isNotEmpty) ? server.cwd : null;
-        final actualCwdRaw = entry['cwd']?.toString();
-        final actualCwd =
-            (actualCwdRaw != null && actualCwdRaw.isNotEmpty) ? actualCwdRaw : null;
-        if (actualCwd != expectedCwd) {
-          diffs.add(
-            McpClientFieldDiff(
-              serverId: server.id,
-              field: 'cwd',
-              expected: expectedCwd,
-              actual: actualCwd,
-            ),
-          );
-        }
+        diffs.addAll(McpJsonConfigCodec.stdioFieldDiffs(server, entry));
     }
     return diffs;
   }
@@ -617,7 +528,7 @@ abstract final class McpClientConfig {
     return const JsonEncoder.withIndent('  ').convert(root);
   }
 
-  /// 把旧版扁平 `mcp.<name>` 迁移到 `mcp.servers.<name>`，并把 `enabled` 规范为 `disabled`。
+  /// 把旧版扁平 `mcp.<name>` 迁移到 `mcp.servers.<name>`，按大小写不敏感去重并把 `enabled` 规范为 `disabled`。
   static void _migrateLegacyOpenCodeFlatServers(
     Map<String, dynamic> mcpMap,
     Map<String, dynamic> serversMap,
@@ -630,10 +541,11 @@ abstract final class McpClientConfig {
         flatKeys.add(key);
       }
     }
+    final existingLowers = serversMap.keys.map((k) => k.toLowerCase()).toSet();
     for (final key in flatKeys) {
       final rawValue = mcpMap.remove(key);
       if (rawValue is! Map) continue;
-      if (serversMap.containsKey(key)) continue;
+      if (!existingLowers.add(key.toLowerCase())) continue;
       final normalized = Map<String, dynamic>.from(
         rawValue.map((k, v) => MapEntry(k.toString(), v)),
       );
@@ -645,27 +557,26 @@ abstract final class McpClientConfig {
     }
   }
 
-  /// 读取端兼容聚合：合并 `mcp.servers.<name>` 与旧版扁平 `mcp.<name>`（优先 `mcp.servers`）。
+  /// 读取端兼容聚合：合并 `mcp.servers.<name>` 与旧版扁平 `mcp.<name>`（优先 `mcp.servers`，大小写不敏感去重）。
   static Map<String, dynamic> _collectOpenCodeServersMap(
     Map<String, dynamic> mcpMap,
   ) {
     final result = <String, dynamic>{};
+    final seenLowers = <String>{};
     final nested = mcpMap['servers'];
     if (nested is Map) {
       for (final entry in nested.entries) {
         final key = entry.key.toString();
-        if (key.isEmpty) continue;
+        if (key.isEmpty || !seenLowers.add(key.toLowerCase())) continue;
         result[key] = entry.value;
       }
     }
     for (final entry in mcpMap.entries) {
       final key = entry.key;
-      if (key == 'servers' || key == 'timeout' || result.containsKey(key)) {
-        continue;
-      }
-      if (_isOpenCodeServerEntry(entry.value)) {
-        result[key] = entry.value;
-      }
+      if (key == 'servers' || key == 'timeout') continue;
+      if (!_isOpenCodeServerEntry(entry.value)) continue;
+      if (!seenLowers.add(key.toLowerCase())) continue;
+      result[key] = entry.value;
     }
     return result;
   }
@@ -739,12 +650,13 @@ abstract final class McpClientConfig {
     String? existing, {
     required McpServerEntry server,
     Map<String, String> environment = const {},
+    Map<dynamic, dynamic>? decodedRoot,
   }) {
-    if (existing == null || existing.trim().isEmpty) {
+    if (decodedRoot == null && (existing == null || existing.trim().isEmpty)) {
       return McpServerConfigDiagnosis(serverId: server.id, missing: true);
     }
     try {
-      final decoded = decodeJsonc(existing);
+      final decoded = decodedRoot ?? decodeJsonc(existing!);
       if (decoded is! Map) {
         return McpServerConfigDiagnosis(serverId: server.id, missing: true);
       }
@@ -780,6 +692,19 @@ abstract final class McpClientConfig {
       );
     } on FormatException {
       rethrow;
+    } on StateError catch (error) {
+      return McpServerConfigDiagnosis(
+        serverId: server.id,
+        missing: false,
+        diffs: [
+          McpClientFieldDiff(
+            serverId: server.id,
+            field: 'environment',
+            expected: 'resolved env variable',
+            actual: error.message,
+          ),
+        ],
+      );
     } catch (_) {
       return McpServerConfigDiagnosis(serverId: server.id, missing: true);
     }
@@ -931,83 +856,50 @@ abstract final class McpClientConfig {
     required List<McpServerEntry> servers,
     Set<String> managedIds = const {},
     Set<String> removeIds = const {},
-  }) {
-    Map<String, dynamic> root;
-    if (existing == null || existing.trim().isEmpty) {
-      root = {};
-    } else {
-      final decoded = jsonDecode(existing);
-      if (decoded is! Map<String, dynamic>) {
-        throw const FormatException('Antigravity mcp_config.json 根节点必须是对象');
-      }
-      root = Map<String, dynamic>.from(decoded);
-    }
+  }) => McpJsonConfigCodec.upsertMcpServersJson(
+    existing,
+    formatErrorMessage: 'Antigravity mcp_config.json 根节点必须是对象',
+    servers: servers,
+    managedIds: managedIds,
+    removeIds: removeIds,
+    includeDisabled: true,
+    entryBuilder: _antigravityEntry,
+  );
 
-    final serversNode = root['mcpServers'];
-    final map = serversNode is Map
-        ? Map<String, dynamic>.from(
-            serversNode.map((k, v) => MapEntry(k.toString(), v)),
-          )
-        : <String, dynamic>{};
-
-    final targetLowers = {...managedIds, ...removeIds}
-        .map((e) => e.toLowerCase())
-        .toSet();
-    map.removeWhere((k, _) => targetLowers.contains(k.toLowerCase()));
-
-    for (final server in servers) {
-      final entry = _antigravityEntry(server);
-      // 旧版误写 `url` 时，写入新条目会整体替换为 `serverUrl`。
-      entry.remove('url');
-      map[server.id] = entry;
-    }
-
-    root['mcpServers'] = map;
-    return const JsonEncoder.withIndent('  ').convert(root);
-  }
-
-  static Map<String, dynamic> _antigravityEntry(McpServerEntry server) {
-    return switch (server.transport) {
-      McpTransport.http => {
-          'serverUrl': server.url ?? '',
-          if (!server.enabled) 'disabled': true,
-        },
-      McpTransport.stdio => {
-          'command': server.command ?? '',
-          if (server.args.isNotEmpty) 'args': server.args,
-          if (server.env.isNotEmpty) 'env': server.env,
-          if (server.cwd != null && server.cwd!.isNotEmpty) 'cwd': server.cwd,
-          if (!server.enabled) 'disabled': true,
-        },
-    };
-  }
+  static Map<String, dynamic> _antigravityEntry(McpServerEntry server) =>
+      McpJsonConfigCodec.isHttp(server)
+      ? McpJsonConfigCodec.buildHttpEntry(
+          server,
+          urlField: 'serverUrl',
+          includeDisabledFlag: true,
+        )
+      : McpJsonConfigCodec.buildStdioFields(
+          server,
+          includeDisabledFlag: true,
+        );
 
   /// 诊断 Antigravity 配置中单个服务器是否与 Hub 期望一致。
   static McpServerConfigDiagnosis diagnoseAntigravityServer(
     String? existing, {
     required McpServerEntry server,
+    Map<dynamic, dynamic>? decodedRoot,
   }) {
-    if (existing == null || existing.trim().isEmpty) {
+    if (decodedRoot == null && (existing == null || existing.trim().isEmpty)) {
       return McpServerConfigDiagnosis(serverId: server.id, missing: true);
     }
     try {
-      final decoded = jsonDecode(existing);
-      if (decoded is! Map) {
+      final lookup = McpJsonConfigCodec.lookupServerEntry(
+        existing,
+        serverId: server.id,
+        decodedRoot: decodedRoot,
+      );
+      if (!lookup.hasRoot || lookup.entry == null) {
         return McpServerConfigDiagnosis(serverId: server.id, missing: true);
       }
-      final servers = decoded['mcpServers'];
-      if (servers is! Map) {
-        return McpServerConfigDiagnosis(serverId: server.id, missing: true);
-      }
-      final entry = servers[server.id];
-      if (entry is! Map) {
-        return McpServerConfigDiagnosis(serverId: server.id, missing: true);
-      }
-      final map = entry.map((k, v) => MapEntry(k.toString(), v));
       return McpServerConfigDiagnosis(
         serverId: server.id,
         missing: false,
-        diffs: _antigravityFieldDiffs(server, map),
+        diffs: _antigravityFieldDiffs(server, lookup.entry!),
       );
     } on FormatException {
       rethrow;
@@ -1057,56 +949,7 @@ abstract final class McpClientConfig {
           );
         }
       case McpTransport.stdio:
-        final expectedCommand = server.command ?? '';
-        final actualCommand = entry['command']?.toString();
-        if (actualCommand != expectedCommand) {
-          diffs.add(
-            McpClientFieldDiff(
-              serverId: server.id,
-              field: 'command',
-              expected: expectedCommand,
-              actual: actualCommand,
-            ),
-          );
-        }
-        final actualArgs = _asStringList(entry['args']);
-        if (!_listEquals(actualArgs, server.args)) {
-          diffs.add(
-            McpClientFieldDiff(
-              serverId: server.id,
-              field: 'args',
-              expected: _formatList(server.args),
-              actual: actualArgs == null ? null : _formatList(actualArgs),
-            ),
-          );
-        }
-        final actualEnv = _asStringMap(entry['env']);
-        if (!_mapEquals(actualEnv, server.env)) {
-          diffs.add(
-            McpClientFieldDiff(
-              serverId: server.id,
-              field: 'env',
-              expected: _formatMap(server.env),
-              actual: actualEnv == null ? null : _formatMap(actualEnv),
-            ),
-          );
-        }
-        final expectedCwd = (server.cwd != null && server.cwd!.isNotEmpty)
-            ? server.cwd
-            : null;
-        final actualCwdRaw = entry['cwd']?.toString();
-        final actualCwd =
-            (actualCwdRaw != null && actualCwdRaw.isNotEmpty) ? actualCwdRaw : null;
-        if (actualCwd != expectedCwd) {
-          diffs.add(
-            McpClientFieldDiff(
-              serverId: server.id,
-              field: 'cwd',
-              expected: expectedCwd,
-              actual: actualCwd,
-            ),
-          );
-        }
+        diffs.addAll(McpJsonConfigCodec.stdioFieldDiffs(server, entry));
     }
     return diffs;
   }

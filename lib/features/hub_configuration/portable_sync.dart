@@ -44,13 +44,28 @@ class PortableSync {
     Future<Uint8List?> get(String name) =>
         transfer.downloadBytes(client: client, remotePath: '$root/$name');
     Future<void> put(String name, Uint8List bytes) async {
+      final remotePath = '$root/$name';
       await transfer.uploadBytes(
         client: client,
-        remotePath: '$root/$name',
+        remotePath: remotePath,
         bytes: bytes,
       );
-      if (!listEquals(bytes, await get(name))) {
-        throw const FormatException('Readback mismatch');
+      final stat = await transfer.readRemoteStat(
+        client: client,
+        remotePath: remotePath,
+        forceRefresh: true,
+      );
+      final remoteSize = stat?.size;
+      if (remoteSize != null && (remoteSize > 0 || bytes.isEmpty)) {
+        if (remoteSize != bytes.length) {
+          throw const FormatException('Readback mismatch');
+        }
+        return;
+      }
+      if (bytes.length <= 2 * 1024 * 1024) {
+        if (!listEquals(bytes, await get(name))) {
+          throw const FormatException('Readback mismatch');
+        }
       }
     }
 
@@ -107,7 +122,7 @@ class PortableSync {
         final local = await clients.collect();
         if (local.isEmpty) return null;
         final previous = await get(path);
-        final packed = clients.pack(local, previous);
+        final packed = await clients.packAsync(local, previous);
         if (!listEquals(previous, packed)) await put(path, packed);
         return local.length;
       }

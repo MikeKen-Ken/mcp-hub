@@ -107,6 +107,8 @@ void main() {
     expect(find.text('Rule'), findsOneWidget);
     expect(find.text('Hook'), findsOneWidget);
     expect(find.text('管理 MCP 服务'), findsOneWidget);
+    // 4 张资源卡中 Command 为只读占位，不应有 4 个「应用到 Antigravity」按钮
+    expect(find.text('应用到 Antigravity'), findsNWidgets(3));
 
     // 3. 验证三步流主要确认弹窗
     await tester.tap(find.text('应用文件夹资源'));
@@ -156,6 +158,23 @@ void main() {
     await tester.tap(find.text('同步中心').first);
     await tester.pumpAndSettle();
     await tester.binding.setSurfaceSize(const Size(640, 800));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // 7b. 窄窗矮高下检查「操作日志」与「设置与备份」无 RenderFlex 溢出
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('操作日志').first);
+    await tester.pumpAndSettle();
+    await tester.binding.setSurfaceSize(const Size(640, 420));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置与备份').first);
+    await tester.pumpAndSettle();
+    await tester.binding.setSurfaceSize(const Size(640, 420));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
 

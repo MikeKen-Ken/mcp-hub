@@ -275,8 +275,7 @@ Future<void> maybePromptAppUpdate(BuildContext context) async {
     final skipped = await service.skippedVersion();
     if (skipped != null &&
         skipped == result.release!.versionLabel &&
-        // 同版本刷新包仍提示
-        result.message?.contains('同版本') != true) {
+        !result.isSameVersionRefresh) {
       return;
     }
     if (!context.mounted) return;

@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/features/sync_status/cursor_item_counter.dart';
@@ -92,5 +93,49 @@ void main() {
     await tester.pump();
     expect(calls, 1);
     expect(find.byKey(const Key('child')), findsOneWidget);
+  });
+
+  test('load() runs asynchronously in background isolate and matches loadSync()', () async {
+    final skills = Directory(p.join(temp.path, 'iso_skills'))..createSync();
+    Directory(p.join(skills.path, 'alpha')).createSync();
+    File(p.join(skills.path, 'alpha', 'SKILL.md')).writeAsStringSync('# alpha');
+    final counter = CursorItemCounter(
+      mcpJsonPath: p.join(temp.path, 'missing.json'),
+      skillsDir: skills.path,
+      rulesDir: p.join(temp.path, 'missing_rules'),
+      hooksJsonPath: p.join(temp.path, 'missing_hooks.json'),
+      hooksDir: p.join(temp.path, 'missing_hooks'),
+    );
+    final counts = await counter.load();
+    expect(counts.skills, 1);
+    expect(counts.mcp, 0);
+  });
+
+  testWidgets('refresh scope ignores mouse hover and applies resume cooldown', (tester) async {
+    var calls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CursorCountRefreshScope(
+          cooldown: const Duration(seconds: 30),
+          refresh: () async {
+            calls += 1;
+          },
+          child: const SizedBox(width: 200, height: 200, key: Key('zone')),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(calls, 1);
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+    await gesture.moveTo(const Offset(50, 50));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(calls, 1);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(calls, 1);
   });
 }

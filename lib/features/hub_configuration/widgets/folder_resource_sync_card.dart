@@ -144,148 +144,186 @@ class FolderResourceSyncCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                FilledButton.icon(
-                  onPressed: !supported || busy
-                      ? null
-                      : () async {
-                          final confirmed = await confirmFolderResourceApply(
-                            context,
-                            scope: resource.label,
-                            onInspectChanges: onInspectChanges == null
-                                ? null
-                                : () => onInspectChanges!(
-                                      DiffCompareMode.pendingApply,
-                                    ),
-                          );
-                          if (!confirmed || !context.mounted) return;
-                          await _run(
-                            context,
-                            () => hub.applyResourceFromCache(resource),
-                          );
-                        },
-                  icon: const Icon(Icons.install_desktop_outlined, size: 16),
-                  label: Text(tr('应用到 Antigravity', 'Apply to Antigravity')),
+            if (!_isResourceSupported)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
                 ),
-                if (_canConvert)
-                  FilledButton.tonalIcon(
-                    onPressed: !supported || busy
-                        ? null
-                        : () => _run(
-                            context,
-                            () => hub.convertResourceToAllTargets(resource),
-                          ),
-                    icon: const Icon(Icons.transform_outlined, size: 16),
-                    label: Text(tr('转换', 'Convert')),
-                  ),
-                if (resource == AgentResourceKind.skill)
-                  OutlinedButton.icon(
-                    onPressed: !supported || busy
-                        ? null
-                        : () => showOrphanSkillsCleanupDialog(context),
-                    icon: const Icon(Icons.cleaning_services_outlined, size: 16),
-                    label: Text(tr('清理多余项', 'Clean extras')),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: AppTheme.subtleBg(context),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: AppTheme.hairline(context)),
-              ),
-              child: Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
+                decoration: BoxDecoration(
+                  color: AppTheme.subtleBg(context),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppTheme.hairline(context)),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.info_outline,
+                      size: 16,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _convertHint ??
+                            tr(
+                              '当前版本暂不支持该资源同步或转换',
+                              'Sync and conversion are not supported for this resource yet.',
+                            ),
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else ...[
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
-                  Text(
-                    tr('云端：', 'Cloud:'),
-                    style: theme.textTheme.labelSmall,
-                  ),
-                  OutlinedButton.icon(
-                    style: cloudStyle,
-                    onPressed: !supported || !webDavReady || busy
+                  FilledButton.icon(
+                    onPressed: !supported || busy
                         ? null
                         : () async {
-                            final confirmed = await confirmRemoteDownload(
-                              context,
-                              title: tr(
-                                '确认下载远端 ${resource.label}？',
-                                'Download remote ${resource.label}?',
-                              ),
-                              body: tr(
-                                '这会下载远端 ${resource.label} 压缩包并覆盖本地缓存。\n\n'
-                                    'Antigravity 正式目录暂不会改动。',
-                                'This will download the remote ${resource.label} archive and replace the local cache.\n\n'
-                                    'The official Antigravity directory will not be changed.',
-                              ),
-                              packages: [
-                                RemotePackageDateQuery(
-                                  label: resource.label,
-                                  load: () => hub.peekRemoteResourceUploadedAt(
-                                    resource,
-                                  ),
-                                ),
-                              ],
-                            );
-                            if (!confirmed || !context.mounted) return;
-                            await _run(
-                              context,
-                              () => hub.syncResourceToAllTargets(resource),
-                            );
-                          },
-                    icon: const Icon(Icons.cloud_download_outlined, size: 15),
-                    label: Text(tr('下载', 'Download')),
-                  ),
-                  OutlinedButton.icon(
-                    style: cloudStyle,
-                    onPressed: !supported || !webDavReady || busy
-                        ? null
-                        : () => _run(
-                            context,
-                            () => hub.mergeResourceToAllTargets(resource),
-                          ),
-                    icon: const Icon(Icons.merge_outlined, size: 15),
-                    label: Text(tr('合并', 'Merge')),
-                  ),
-                  OutlinedButton.icon(
-                    style: cloudStyle,
-                    onPressed: !supported || !webDavReady || busy
-                        ? null
-                        : () async {
-                            final confirmed = await confirmRemoteOverwrite(
+                            final confirmed = await confirmFolderResourceApply(
                               context,
                               scope: resource.label,
                               onInspectChanges: onInspectChanges == null
                                   ? null
                                   : () => onInspectChanges!(
-                                        DiffCompareMode.uncommitted,
+                                        DiffCompareMode.pendingApply,
                                       ),
                             );
                             if (!confirmed || !context.mounted) return;
                             await _run(
                               context,
-                              () => hub.pushResourceToAllTargets(resource),
+                              () => hub.applyResourceFromCache(resource),
                             );
                           },
-                    icon: const Icon(Icons.cloud_upload_outlined, size: 15),
-                    label: Text(tr('上传', 'Upload')),
+                    icon: const Icon(Icons.install_desktop_outlined, size: 16),
+                    label: Text(tr('应用到 Antigravity', 'Apply to Antigravity')),
                   ),
+                  if (_canConvert)
+                    FilledButton.tonalIcon(
+                      onPressed: !supported || busy
+                          ? null
+                          : () => _run(
+                              context,
+                              () => hub.convertResourceToAllTargets(resource),
+                            ),
+                      icon: const Icon(Icons.transform_outlined, size: 16),
+                      label: Text(tr('转换', 'Convert')),
+                    ),
+                  if (resource == AgentResourceKind.skill)
+                    OutlinedButton.icon(
+                      onPressed: !supported || busy
+                          ? null
+                          : () => showOrphanSkillsCleanupDialog(context),
+                      icon: const Icon(
+                        Icons.cleaning_services_outlined,
+                        size: 16,
+                      ),
+                      label: Text(tr('清理多余项', 'Clean extras')),
+                    ),
                 ],
               ),
-            ),
-            OpStatusBar(
-              progress: busy && hub.skillSync.lastResource == resource
-                  ? hub.skillSync.progress
-                  : null,
-              errorMessage: busy ? null : hub.skillSync.failureFor(resource),
-            ),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: AppTheme.subtleBg(context),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppTheme.hairline(context)),
+                ),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      tr('云端：', 'Cloud:'),
+                      style: theme.textTheme.labelSmall,
+                    ),
+                    OutlinedButton.icon(
+                      style: cloudStyle,
+                      onPressed: !supported || !webDavReady || busy
+                          ? null
+                          : () async {
+                              final confirmed = await confirmRemoteDownload(
+                                context,
+                                title: tr(
+                                  '确认下载远端 ${resource.label}？',
+                                  'Download remote ${resource.label}?',
+                                ),
+                                body: tr(
+                                  '这会下载远端 ${resource.label} 压缩包并覆盖本地缓存。\n\n'
+                                      'Antigravity 正式目录暂不会改动。',
+                                  'This will download the remote ${resource.label} archive and replace the local cache.\n\n'
+                                      'The official Antigravity directory will not be changed.',
+                                ),
+                                packages: [
+                                  RemotePackageDateQuery(
+                                    label: resource.label,
+                                    load: () =>
+                                        hub.peekRemoteResourceUploadedAt(
+                                          resource,
+                                        ),
+                                  ),
+                                ],
+                              );
+                              if (!confirmed || !context.mounted) return;
+                              await _run(
+                                context,
+                                () => hub.syncResourceToAllTargets(resource),
+                              );
+                            },
+                      icon: const Icon(Icons.cloud_download_outlined, size: 15),
+                      label: Text(tr('下载', 'Download')),
+                    ),
+                    OutlinedButton.icon(
+                      style: cloudStyle,
+                      onPressed: !supported || !webDavReady || busy
+                          ? null
+                          : () => _run(
+                              context,
+                              () => hub.mergeResourceToAllTargets(resource),
+                            ),
+                      icon: const Icon(Icons.merge_outlined, size: 15),
+                      label: Text(tr('合并', 'Merge')),
+                    ),
+                    OutlinedButton.icon(
+                      style: cloudStyle,
+                      onPressed: !supported || !webDavReady || busy
+                          ? null
+                          : () async {
+                              final confirmed = await confirmRemoteOverwrite(
+                                context,
+                                scope: resource.label,
+                                onInspectChanges: onInspectChanges == null
+                                    ? null
+                                    : () => onInspectChanges!(
+                                          DiffCompareMode.uncommitted,
+                                        ),
+                              );
+                              if (!confirmed || !context.mounted) return;
+                              await _run(
+                                context,
+                                () => hub.pushResourceToAllTargets(resource),
+                              );
+                            },
+                      icon: const Icon(Icons.cloud_upload_outlined, size: 15),
+                      label: Text(tr('上传', 'Upload')),
+                    ),
+                  ],
+                ),
+              ),
+              OpStatusBar(
+                progress: busy && hub.skillSync.lastResource == resource
+                    ? hub.skillSync.progress
+                    : null,
+                errorMessage: busy ? null : hub.skillSync.failureFor(resource),
+              ),
+            ],
             const SizedBox(height: 8),
             const Divider(),
             ExpansionTile(
@@ -343,51 +381,46 @@ class FolderResourceSyncCard extends StatelessWidget {
   }
 
   String? get _targetSummary => switch (resource) {
-    AgentResourceKind.skill => tr('7 目标', '7 targets'),
-    AgentResourceKind.rule => tr('6 目标', '6 targets'),
-    AgentResourceKind.command => 'OpenCode',
-    AgentResourceKind.hook => 'Codex',
+    AgentResourceKind.skill => tr('3 目标', '3 targets'),
+    AgentResourceKind.rule => tr('3 目标', '3 targets'),
+    AgentResourceKind.command => null,
+    AgentResourceKind.hook => tr('2 目标', '2 targets'),
   };
+
+  bool get _isResourceSupported =>
+      resource.webDavTargets.isNotEmpty ||
+      resource.supportsLocalPath(SkillTarget.antigravity) ||
+      _canConvert;
 
   String? get _convertHint => switch (resource) {
     AgentResourceKind.skill => tr(
       '一键转换：以本机 Antigravity（~/.gemini/config/skills）为源镜像并转换为目标格式'
-          '（Cursor：镜像到 ~/.cursor/skills；Codex：生成 openai.yaml；OpenCode：改写 frontmatter；'
-          'WorkBuddy / DeepSeek / 豆包：复制到各自目录并保留目标端非托管 Skill）',
-      'One-click conversion: mirror from Antigravity (~/.gemini/config/skills) and convert for Cursor, Codex, OpenCode, '
-          'WorkBuddy / WorkBuddy AI, DeepSeek Harness, and Doubao.',
+          '（Cursor：镜像到 ~/.cursor/skills；Codex：生成 openai.yaml；OpenCode：改写 frontmatter）',
+      'One-click conversion: mirror from Antigravity (~/.gemini/config/skills) and convert for Cursor, Codex, and OpenCode.',
     ),
     AgentResourceKind.rule => tr(
       '一键转换：以本机 ~/.gemini/GEMINI.md 为主源分发生成各端全局规则'
-          '（Cursor gemini-sync.mdc、Codex / OpenCode AGENTS.md、WorkBuddy cursor-sync/、DeepSeek ~/.dsh/AGENTS.md）',
-      'One-click conversion: distribute ~/.gemini/GEMINI.md to Cursor / Codex / OpenCode / '
-          'WorkBuddy / DeepSeek Harness.',
+          '（Cursor gemini-sync.mdc、Codex / OpenCode AGENTS.md）',
+      'One-click conversion: distribute ~/.gemini/GEMINI.md to Cursor, Codex, and OpenCode.',
     ),
     AgentResourceKind.command => tr(
       'Command 暂不支持从 Antigravity 同步或转换',
       'Command sync/conversion from Antigravity is not supported yet.',
     ),
     AgentResourceKind.hook => tr(
-      '一键转换：从 Antigravity ~/.gemini/config/hooks.json 与 hooks/ 生成 Codex hooks.json 与 hooks/',
-      'One-click conversion: generate Codex hooks.json and hooks/ from Antigravity ~/.gemini/config.',
+      '一键转换：从 Antigravity ~/.gemini/config/hooks.json 与 hooks/ 生成 Cursor 与 Codex hooks.json 和 hooks/（自动跳过 Antigravity 专用 Hook）',
+      'One-click conversion: generate Cursor and Codex hooks.json and hooks/ from Antigravity ~/.gemini/config (skipping Antigravity-only hooks).',
     ),
   };
 
   bool get _canConvert =>
       resource.canConvertTo(SkillTarget.cursor) ||
       resource.canConvertTo(SkillTarget.codex) ||
-      resource.canConvertTo(SkillTarget.openCode) ||
-      resource.canConvertToWorkBuddy ||
-      resource.canConvertToDeepSeek ||
-      resource.canConvertToDoubao;
+      resource.canConvertTo(SkillTarget.openCode);
 
   String? _pathLabelFor(HubController hub, SkillTarget target) {
     if (resource == AgentResourceKind.rule && target == SkillTarget.codex) {
       return McpPaths.codexAgentsMdPath;
-    }
-    if (resource == AgentResourceKind.rule &&
-        target == SkillTarget.deepSeekHarness) {
-      return McpPaths.deepSeekAgentsMdPath;
     }
     if (resource == AgentResourceKind.rule &&
         target == SkillTarget.antigravity) {
@@ -409,10 +442,6 @@ class FolderResourceSyncCard extends StatelessWidget {
   String? _directoryFor(HubController hub, SkillTarget target) {
     if (resource == AgentResourceKind.rule && target == SkillTarget.codex) {
       return McpPaths.codexConfigDirectory;
-    }
-    if (resource == AgentResourceKind.rule &&
-        target == SkillTarget.deepSeekHarness) {
-      return McpPaths.deepSeekConfigDirectory;
     }
     if (resource == AgentResourceKind.rule &&
         target == SkillTarget.antigravity) {

@@ -101,10 +101,32 @@ class CursorHooksBundle {
       await bundle.create(recursive: true);
     }
 
+    final destJson = File(layout.hooksJsonPath);
+    final cacheHasFiles = await countBundleFiles(bundle.path) > 0;
+    final deployHasFiles =
+        await destJson.exists() ||
+        await _dirHasNonDotEntries(layout.hooksDirectoryPath);
+    if (!cacheHasFiles && deployHasFiles) {
+      if (await destJson.exists()) {
+        final local = await destJson.readAsBytes();
+        if (!identical(PortableJson.hooks(local), local)) {
+          throw const FormatException(
+            'Missing hooks.json would remove local settings',
+          );
+        }
+      }
+      return SkillFolderCopyResult(
+        copiedFiles: 0,
+        copiedDirs: 0,
+        sourcePath: bundle.path,
+        targetPath: layout.configDirectory,
+        deletedEntries: 0,
+      );
+    }
+
     var files = 0;
     var deleted = 0;
     final srcJson = File(p.join(bundle.path, jsonFileName));
-    final destJson = File(layout.hooksJsonPath);
     if (await srcJson.exists()) {
       final bytes = PortableJson.hooks(
         await srcJson.readAsBytes(),
@@ -142,6 +164,15 @@ class CursorHooksBundle {
       targetPath: layout.configDirectory,
       deletedEntries: deleted,
     );
+  }
+
+  Future<bool> _dirHasNonDotEntries(String dirPath) async {
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) return false;
+    await for (final entity in dir.list(followLinks: false)) {
+      if (!p.basename(entity.path).startsWith('.')) return true;
+    }
+    return false;
   }
 
   Future<int> countBundleFiles(String bundleDir) async {

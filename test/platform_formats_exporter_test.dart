@@ -77,6 +77,16 @@ void main() {
             reason: 'Missing adapter file $rel declared for ${entry.key}',
           );
         }
+        final platformDef = AgentPlatforms.all.firstWhere(
+          (p) => p.wireName == entry.key,
+        );
+        if (platformDef.supportsMcpConfigure) {
+          expect(
+            files,
+            contains('lib/services/mcp_client_config.dart'),
+            reason: 'MCP configurable platform ${entry.key} must list mcp_client_config.dart',
+          );
+        }
       }
     });
 

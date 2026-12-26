@@ -2,8 +2,10 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/common/agent_platforms.dart';
+import 'package:mcp_hub/features/skill_sync/convert/hook_target_filter.dart';
 import 'package:mcp_hub/models/mcp_server_entry.dart';
 import 'package:mcp_hub/models/mcp_transport.dart';
+import 'package:mcp_hub/services/codex_mcp_toml_rewriter.dart';
 import 'package:mcp_hub/services/mcp_client_config.dart';
 import 'package:mcp_hub/services/mcp_client_config_reader.dart';
 import 'package:mcp_hub/services/mcp_client_configurator.dart';
@@ -467,6 +469,41 @@ FOO = "bar"
       expect((servers['kanbanMCP'] as Map)['type'], 'remote');
     });
 
+    test('deduplicates unmanaged case-variant legacy flat keys during migration', () {
+      const existing = '''
+{
+  "mcp": {
+    "unityMCP": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8080/mcp"
+    },
+    "unitymcp": {
+      "type": "remote",
+      "url": "http://127.0.0.1:9090/mcp"
+    },
+    "kanbanmcp": {
+      "type": "remote",
+      "url": "http://127.0.0.1:18765/mcp"
+    }
+  }
+}
+''';
+      final text = McpClientConfig.upsertOpenCodeJson(
+        existing,
+        servers: [httpServer],
+        managedIds: {'kanbanMCP'},
+      );
+      final json = jsonDecode(text) as Map<String, dynamic>;
+      final mcp = json['mcp'] as Map<String, dynamic>;
+      final servers = mcp['servers'] as Map<String, dynamic>;
+      expect(mcp.containsKey('unityMCP'), isFalse);
+      expect(mcp.containsKey('unitymcp'), isFalse);
+      expect(mcp.containsKey('kanbanmcp'), isFalse);
+      expect(servers.keys.where((k) => k.toLowerCase() == 'unitymcp'), hasLength(1));
+      expect(servers.keys.where((k) => k.toLowerCase() == 'kanbanmcp'), hasLength(1));
+      expect((servers['unityMCP'] as Map)['url'], 'http://127.0.0.1:8080/mcp');
+    });
+
     test('converts whole-value env placeholders to OpenCode {env:NAME}', () {
       final server = McpServerEntry(
         id: 'tavily',
@@ -665,6 +702,39 @@ FOO = "bar"
       final legacy = servers.firstWhere((s) => s.id == 'legacyFlat');
       expect(legacy.enabled, isFalse);
     });
+
+    test('parseOpenCodeServers deduplicates case-variant entries preferring mcp.servers', () {
+      const text = '''
+{
+  "mcp": {
+    "servers": {
+      "unityMCP": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8080/mcp"
+      }
+    },
+    "unitymcp": {
+      "type": "remote",
+      "url": "http://127.0.0.1:9090/mcp"
+    },
+    "kanbanmcp": {
+      "type": "remote",
+      "url": "http://127.0.0.1:1/mcp"
+    },
+    "kanbanMCP": {
+      "type": "remote",
+      "url": "http://127.0.0.1:2/mcp"
+    }
+  }
+}
+''';
+      final servers = McpClientConfigReader.parseOpenCodeServers(text);
+      expect(servers.length, 2);
+      final unity = servers.firstWhere((s) => s.id.toLowerCase() == 'unitymcp');
+      expect(unity.id, 'unityMCP');
+      expect(unity.url, 'http://127.0.0.1:8080/mcp');
+      expect(servers.where((s) => s.id.toLowerCase() == 'kanbanmcp'), hasLength(1));
+    });
   });
 
   group('McpClientAlignReport', () {
@@ -713,6 +783,138 @@ FOO = "bar"
       );
       expect(report.reasonText, '缺少 rmcp_client');
       expect(report.prefixedReason, 'Codex：缺少 rmcp_client');
+    });
+  });
+
+  group('Wave 4 TOML escaping & disabled Cursor diagnosis', () {
+    test('round-trips control escapes in Codex TOML env values', () {
+      const server = McpServerEntry(
+        id: 'toml-esc',
+        name: 'Esc',
+        transport: McpTransport.stdio,
+        command: 'node',
+        env: {
+          'MULTI': 'line1\nline2\r\n\t"quoted"\\end',
+        },
+      );
+      final toml = McpClientConfig.upsertCodexToml(
+        null,
+        servers: [server],
+        managedIds: {server.id},
+      );
+      expect(toml, contains(r'line1\nline2\r\n\t\"quoted\"\\end'));
+      final diag = McpClientConfig.diagnoseCodexServer(toml, server: server);
+      expect(diag.isAligned, isTrue);
+    });
+
+    test('diagnoseCursorServer treats disabled server as aligned on empty config', () {
+      const disabled = McpServerEntry(
+        id: 'off-srv',
+        name: 'Off',
+        transport: McpTransport.stdio,
+        command: 'node',
+        enabled: false,
+      );
+      expect(
+        McpClientConfig.diagnoseCursorServer(null, server: disabled).missing,
+        isFalse,
+      );
+      expect(
+        McpClientConfig.diagnoseCursorServer('{}', server: disabled).missing,
+        isFalse,
+      );
+      expect(
+        McpClientConfig.diagnoseCursorServer(
+          null,
+          server: disabled.copyWith(enabled: true),
+        ).missing,
+        isTrue,
+      );
+    });
+
+    test('P1-07 CodexMcpTomlRewriter preserves [[array_of_tables]] and handles commented headers', () {
+      const source = '''
+[mcp_servers.demo] # inline comment
+command = "node"
+
+[mcp_servers."my]demo"]
+command = "python"
+
+[other]
+desc = """
+[mcp_servers.demo]
+not a header
+"""
+
+[foo]]
+x = 1
+
+[[mcp_servers.notes]]
+title = "keep-me"
+''';
+      final stripped = CodexMcpTomlRewriter.stripServerTables(
+        source,
+        'demo',
+        keepNested: true,
+        canonicalId: 'demo',
+      );
+      expect(stripped.text, isNot(contains('[mcp_servers.demo] # inline comment')));
+      expect(stripped.text, contains('[mcp_servers."my]demo"]'));
+      expect(stripped.text, contains('not a header'));
+      expect(stripped.text, contains('[foo]]'));
+      expect(stripped.text, contains('[[mcp_servers.notes]]'));
+      expect(stripped.text, contains('title = "keep-me"'));
+    });
+
+    test('P1-07 diagnoseOpenCodeServer reports missing env var as diff without throwing', () {
+      const config = '''
+{
+  "mcp": {
+    "servers": {
+      "env-srv": {
+        "type": "local",
+        "command": ["node", "index.js"]
+      }
+    }
+  }
+}
+''';
+      const srv = McpServerEntry(
+        id: 'env-srv',
+        name: 'EnvSrv',
+        transport: McpTransport.stdio,
+        command: 'node',
+        args: ['index.js'],
+        env: {'TOKEN': r'${env:NON_EXISTENT_TEST_VAR_XYZ}'},
+      );
+      final diag = McpClientConfig.diagnoseOpenCodeServer(
+        config,
+        server: srv,
+        environment: const {},
+      );
+      expect(diag.missing, isFalse);
+      expect(diag.diffs.any((d) => d.field == 'environment'), isTrue);
+    });
+
+    test('P1-LOW HookTargetFilter matches quoted command and rejects suffixed scripts', () {
+      expect(
+        HookTargetFilter.isAntigravityOnlyCommand(
+          'node "dangling-choice-guard.mjs"',
+        ),
+        isTrue,
+      );
+      expect(
+        HookTargetFilter.isAntigravityOnlyCommand(
+          r'node "C:\hooks\dangling-choice-guard.js" --flag',
+        ),
+        isTrue,
+      );
+      expect(
+        HookTargetFilter.isAntigravityOnlyCommand(
+          'node dangling-choice-guard.mjs-v2.js',
+        ),
+        isFalse,
+      );
     });
   });
 }

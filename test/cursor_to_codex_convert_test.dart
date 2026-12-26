@@ -352,6 +352,58 @@ description: "编写 PR 正文"
         ),
       );
     });
+
+    test('保留源目录手写 agents/openai.yaml 并同步 allow_implicit_invocation', () async {
+      final cursor = Directory(p.join(temp.path, 'cursor-handcrafted'));
+      final codex = Directory(p.join(temp.path, 'codex-handcrafted'));
+      final pack = Directory(p.join(cursor.path, 'art-demo'));
+      await Directory(p.join(pack.path, 'agents')).create(recursive: true);
+      await File(p.join(pack.path, 'SKILL.md')).writeAsString('''
+---
+name: art-demo
+description: 很长的描述会被默认生成器截断
+disable-model-invocation: true
+---
+
+# Art Demo
+''');
+      await File(p.join(pack.path, 'agents', 'openai.yaml')).writeAsString('''
+interface:
+  display_name: "手写标题"
+  short_description: "保留完整手写短描述不被截断"
+  default_prompt: "Use \$art-demo custom prompt"
+
+policy:
+  allow_implicit_invocation: true
+''');
+
+      await const CursorToCodexSkillConverter().convertAll(
+        cursorSkillsDir: cursor.path,
+        codexSkillsDir: codex.path,
+      );
+
+      final yaml = await File(
+        p.join(codex.path, 'art-demo', 'agents', 'openai.yaml'),
+      ).readAsString();
+      expect(yaml, contains('display_name: "手写标题"'));
+      expect(yaml, contains('short_description: "保留完整手写短描述不被截断"'));
+      expect(yaml, contains(r'default_prompt: "Use $art-demo custom prompt"'));
+      expect(yaml, contains('allow_implicit_invocation: false'));
+      expect(yaml, isNot(contains('allow_implicit_invocation: true')));
+    });
+
+    test('syncPolicyInOpenAiYaml 正确处理行尾注释、重复键、policy: {} 与 BOM', () {
+      const commented = '\uFEFFinterface:\r\n  display_name: "Demo"\r\n\r\npolicy:\r\n  allow_implicit_invocation: true # manual\r\n  allow_implicit_invocation: true\r\n';
+      final syncedCommented = CursorToCodexSkillConverter.syncPolicyInOpenAiYaml(commented, false);
+      expect(syncedCommented.startsWith('\uFEFF'), isFalse);
+      expect(syncedCommented, contains('allow_implicit_invocation: false # manual'));
+      expect(RegExp('allow_implicit_invocation:').allMatches(syncedCommented), hasLength(1));
+
+      const emptyPolicy = 'interface:\n  display_name: "Demo"\n\npolicy: {} # placeholder\n';
+      final syncedEmpty = CursorToCodexSkillConverter.syncPolicyInOpenAiYaml(emptyPolicy, false);
+      expect(syncedEmpty, contains('policy: # placeholder\n  allow_implicit_invocation: false\n'));
+      expect(RegExp(r'^policy:', multiLine: true).allMatches(syncedEmpty), hasLength(1));
+    });
   });
 
   group('CursorToCodexAgentsConverter', () {

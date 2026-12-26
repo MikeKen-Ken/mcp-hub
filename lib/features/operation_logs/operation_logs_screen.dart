@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../common/app_locale.dart';
+import '../../common/app_theme.dart';
 import '../../controllers/hub_controller.dart';
 import '../../widgets/hub_notice/hub_notice.dart';
 import '../../widgets/status_badge.dart';
@@ -272,7 +273,10 @@ class _OperationLogsScreenState extends State<OperationLogsScreen> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                Row(
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     ChoiceChip(
                       label: Text(tr('全部结果', 'All results')),
@@ -280,27 +284,27 @@ class _OperationLogsScreenState extends State<OperationLogsScreen> {
                       onSelected: (_) =>
                           setState(() => _statusFilter = _StatusFilter.all),
                     ),
-                    const SizedBox(width: 6),
                     ChoiceChip(
                       label: Text(tr('仅成功', 'Success only')),
                       selected: _statusFilter == _StatusFilter.success,
                       onSelected: (_) =>
                           setState(() => _statusFilter = _StatusFilter.success),
                     ),
-                    const SizedBox(width: 6),
                     ChoiceChip(
                       label: Text(tr('仅异常/失败', 'Errors only')),
                       selected: _statusFilter == _StatusFilter.failed,
                       onSelected: (_) =>
                           setState(() => _statusFilter = _StatusFilter.failed),
                     ),
-                    const Spacer(),
-                    Text(
-                      tr(
-                        '共 ${filtered.length} 条（成功 $successCount · 部分失败 $partialCount · 失败 $failureCount）',
-                        '${filtered.length} total ($successCount ok · $partialCount partial · $failureCount failed)',
+                    Padding(
+                      padding: const EdgeInsets.only(left: 4),
+                      child: Text(
+                        tr(
+                          '共 ${filtered.length} 条（成功 $successCount · 部分失败 $partialCount · 失败 $failureCount）',
+                          '${filtered.length} total ($successCount ok · $partialCount partial · $failureCount failed)',
+                        ),
+                        style: Theme.of(context).textTheme.labelSmall,
                       ),
-                      style: Theme.of(context).textTheme.labelSmall,
                     ),
                   ],
                 ),
@@ -336,8 +340,10 @@ class _OperationLogsScreenState extends State<OperationLogsScreen> {
                     ),
                     itemCount: filtered.length,
                     separatorBuilder: (_, _) => const SizedBox(height: 8),
-                    itemBuilder: (context, index) =>
-                        _OperationLogTile(entry: filtered[index]),
+                    itemBuilder: (context, index) => _OperationLogTile(
+                      key: ValueKey(filtered[index].id),
+                      entry: filtered[index],
+                    ),
                   ),
           ),
         ],
@@ -364,7 +370,7 @@ class _OperationLogsScreenState extends State<OperationLogsScreen> {
 }
 
 class _OperationLogTile extends StatelessWidget {
-  const _OperationLogTile({required this.entry});
+  const _OperationLogTile({super.key, required this.entry});
 
   final OperationLogEntry entry;
 
@@ -372,6 +378,7 @@ class _OperationLogTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final warningColor = AppTheme.warning(context);
     final (icon, iconColor, badgeBg, badgeFg) = switch (entry.status) {
       OperationLogStatus.success => (
         Icons.check_circle_outline,
@@ -381,9 +388,9 @@ class _OperationLogTile extends StatelessWidget {
       ),
       OperationLogStatus.partial => (
         Icons.warning_amber_rounded,
-        Colors.orange.shade800,
-        Colors.orange.shade100,
-        Colors.orange.shade900,
+        warningColor,
+        warningColor.withValues(alpha: 0.14),
+        warningColor,
       ),
       OperationLogStatus.failure => (
         Icons.error_outline,

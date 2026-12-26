@@ -41,10 +41,6 @@ enum AgentResourceKind {
 
   /// 本机是否展示该客户端路径（含主源 Antigravity 及各下游转换产物）。
   bool supportsLocalPath(SkillTarget target) => switch ((this, target)) {
-    (_, SkillTarget.workBuddy || SkillTarget.workBuddyAi) =>
-      canConvertToWorkBuddy,
-    (_, SkillTarget.deepSeekHarness) => canConvertToDeepSeek,
-    (_, SkillTarget.doubao) => canConvertToDoubao,
     (AgentResourceKind.command, SkillTarget.antigravity) => false,
     (_, SkillTarget.antigravity) => true,
     (_, SkillTarget.cursor) => canConvertToCursor,
@@ -72,24 +68,9 @@ enum AgentResourceKind {
     SkillTarget.codex => canConvertToCodex,
     SkillTarget.openCode =>
       this == AgentResourceKind.skill || this == AgentResourceKind.rule,
-    SkillTarget.workBuddy || SkillTarget.workBuddyAi => canConvertToWorkBuddy,
-    SkillTarget.deepSeekHarness => canConvertToDeepSeek,
-    SkillTarget.doubao => canConvertToDoubao,
     SkillTarget.cursor => canConvertToCursor,
     SkillTarget.antigravity => false,
   };
-
-  /// WorkBuddy 仅确认了 Skill（`skills/`）与 Rule（`rules/`）目录。
-  bool get canConvertToWorkBuddy =>
-      this == AgentResourceKind.skill || this == AgentResourceKind.rule;
-
-  /// DeepSeek Harness 仅确认了 Skill（`~/.dsh/skills`）与 Rule（`~/.dsh/AGENTS.md`）。
-  bool get canConvertToDeepSeek =>
-      this == AgentResourceKind.skill || this == AgentResourceKind.rule;
-
-  /// 豆包只确认了 Skill（工作区 `.user_skills`）；连接器在客户端内配置，
-  /// Rule / Command / Hook 都没有对等目录。
-  bool get canConvertToDoubao => this == AgentResourceKind.skill;
 
   /// Antigravity 是权威主源（不再作为下游转换目标）。
   bool get canConvertToAntigravity => false;

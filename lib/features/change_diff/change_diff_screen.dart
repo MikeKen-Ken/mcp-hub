@@ -25,10 +25,12 @@ class ChangeDiffScreen extends StatefulWidget {
     super.key,
     this.initialMode = DiffCompareMode.uncommitted,
     this.serviceOverride,
+    this.navToken = 0,
   });
 
   final DiffCompareMode initialMode;
   final ChangeDiffService? serviceOverride;
+  final int navToken;
 
   @override
   State<ChangeDiffScreen> createState() => _ChangeDiffScreenState();
@@ -81,8 +83,11 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
   @override
   void didUpdateWidget(covariant ChangeDiffScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.initialMode != widget.initialMode &&
-        widget.initialMode != _mode) {
+    final navChanged = oldWidget.navToken != widget.navToken;
+    final modeChanged =
+        oldWidget.initialMode != widget.initialMode &&
+        widget.initialMode != _mode;
+    if (modeChanged || (navChanged && widget.initialMode != _mode)) {
       setState(() {
         _mode = widget.initialMode;
         _selectedKey = null;
@@ -91,6 +96,8 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
         _statusFilter = null;
         _searchController.clear();
       });
+      unawaited(_reload());
+    } else if (navChanged) {
       unawaited(_reload());
     }
   }
@@ -447,6 +454,7 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
             ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 320),
               child: DropdownButtonFormField<String>(
+                key: ValueKey(_selectedBeforeZipPath),
                 initialValue: _selectedBeforeZipPath,
                 isExpanded: true,
                 decoration: const InputDecoration(isDense: true),
@@ -472,6 +480,7 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
             ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 260),
               child: DropdownButtonFormField<String?>(
+                key: ValueKey(_selectedAfterZipPath),
                 initialValue: _selectedAfterZipPath,
                 isExpanded: true,
                 decoration: const InputDecoration(isDense: true),

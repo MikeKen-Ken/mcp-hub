@@ -3,6 +3,9 @@ import 'dart:io';
 import 'dart:convert';
 import 'package:path/path.dart' as p;
 
+import '../../common/process_runner.dart';
+import '../../common/resilient_file_ops.dart';
+
 class TraySettings {
   static String? get local => Platform.environment['LOCALAPPDATA'];
   static Directory? get root => Platform.isWindows && local != null
@@ -21,19 +24,22 @@ class TraySettings {
         'v1.0',
         'powershell.exe',
       );
-      final result = await Process.run(exe, [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        r'''
+      final result = await ProcessRunner.runWithTimeout(
+        exe,
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          r'''
 $ErrorActionPreference='Stop'
 Get-AppxPackage -Name OpenAI.Codex | ForEach-Object {
  if($_.Status -eq 'Ok' -and (Test-Path -LiteralPath (Join-Path $_.InstallLocation 'app\Codex.exe') -PathType Leaf)){'installed'}
 }
 ''',
-      ]).timeout(const Duration(seconds: 15));
-      return result.exitCode == 0 &&
-          result.stdout.toString().trim() == 'installed';
+        ],
+        timeout: const Duration(seconds: 15),
+      );
+      return result.exitCode == 0 && result.stdout.trim() == 'installed';
     } catch (_) {
       return false;
     }
@@ -97,16 +103,13 @@ Get-AppxPackage -Name OpenAI.Codex | ForEach-Object {
     final data = clean(value);
     if (data.isEmpty || appearance == null) return;
     final file = appearance!;
-    await file.parent.create(recursive: true);
-    final next = File('${file.path}.incoming');
-    await next.writeAsString(
+    await ResilientFileOps.writeStringAtomic(
+      file,
       jsonEncode({
         ...data,
         'revision': DateTime.now().microsecondsSinceEpoch.toString(),
       }),
-      flush: true,
     );
-    await next.rename(file.path);
   }
 
   // A trusted local companion ships next to Hub on Windows. No program path,
@@ -125,7 +128,7 @@ Get-AppxPackage -Name OpenAI.Codex | ForEach-Object {
       'v1.0',
       'powershell.exe',
     );
-    final result = await Process.run(
+    final result = await ProcessRunner.runWithTimeout(
       exe,
       [
         '-NoProfile',
@@ -152,7 +155,7 @@ if($t){
  $parent=Split-Path -Parent $env:HUB_LOCAL_TRAY
  $root=Split-Path -Parent $parent
  $old=$s.TargetPath
- $owned=$s.Description -eq $marker -and $s.Arguments -eq '--tray' -and
+ $owned=$s.Description -eq $marker -and $s.Arguments -eq '--tray' -and $old -and
    $old.StartsWith(($root+'\'),[StringComparison]::OrdinalIgnoreCase) -and
    $old.Substring($root.Length+1) -match '^CodexTray(-\d+\.\d+\.\d+)?\\CodexTweaks\.Windows\.exe$'
  if($owned -and $env:HUB_ENABLE_TRAY -eq 'yes' -and (Test-Path -LiteralPath $env:HUB_LOCAL_TRAY)){
@@ -188,10 +191,11 @@ else{
             ? 'yes'
             : 'disable',
       },
-    ).timeout(const Duration(seconds: 20));
+      timeout: const Duration(seconds: 20),
+    );
     if (result.exitCode != 0) {
       throw StateError('Startup configuration unavailable');
     }
-    return result.stdout.toString().trim();
+    return result.stdout.trim();
   }
 }

@@ -237,8 +237,15 @@ class HubConfigurationBulkCard extends StatelessWidget {
               },
             ),
             OpStatusBar(
-              progress: hub.hubConfiguration.busy && hub.isWebDavSyncing
-                  ? hub.webDavSync.progress
+              progress: hub.hubConfiguration.busy
+                  ? (hub.isWebDavSyncing
+                        ? hub.webDavSync.progress
+                        : (hub.skillSync.status == SkillSyncStatus.syncing
+                              ? hub.skillSync.progress
+                              : (hub.antigravityPlugins.status ==
+                                        SkillSyncStatus.syncing
+                                    ? hub.antigravityPlugins.progress
+                                    : null)))
                   : (hub.skillSync.status == SkillSyncStatus.syncing &&
                             hub.skillSync.lastResource == null
                         ? hub.skillSync.progress

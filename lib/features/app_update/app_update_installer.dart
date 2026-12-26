@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../common/app_locale.dart';
+import '../../common/writable_temp.dart';
 
 /// 平台安装：Android 调起 APK 安装器；Windows 写 updater 并退出替换。
 class AppUpdateInstaller {
@@ -135,24 +136,17 @@ class AppUpdateInstaller {
     final exePath = Platform.resolvedExecutable;
     final installDir = File(exePath).parent.path;
     final payloadDir = await resolveWindowsPayloadRoot(extractedDir);
-    final scriptFile = File(
-      p.join(Directory.systemTemp.path, 'mcp_hub_updater_$pid.ps1'),
-    );
+    final scriptFile = await WritableTemp.createFile('mcp_hub_updater_', '.ps1');
     // UTF-8 BOM：降低 PS 5.1 误用系统 ANSI 码页的风险；脚本本身保持 ASCII。
     await scriptFile.writeAsBytes(
       utf8.encode('\uFEFF$windowsUpdaterScript'),
       flush: true,
     );
 
-    // 经 cmd start 拉起，避免随本进程 Job 对象一起被结束。
+    // 直接脱离拉起 powershell.exe，绕开 cmd.exe 的 & / | / ^ / % 元字符解析。
     await Process.start(
-      'cmd.exe',
+      'powershell.exe',
       [
-        '/c',
-        'start',
-        '',
-        '/min',
-        'powershell.exe',
         '-NoProfile',
         '-ExecutionPolicy',
         'Bypass',
@@ -198,6 +192,7 @@ param(
   [Parameter(Mandatory = $true)][string]$ExePath,
   [Parameter(Mandatory = $true)][int]$TargetPid,
   [string]$PublishedAt,
+  [string]$StartupDir,
   [switch]$SkipLaunch
 )
 $ErrorActionPreference = 'Stop'
@@ -225,6 +220,8 @@ function Get-HubDigest([string]$Path) {
 }
 $journal = New-Object System.Collections.ArrayList
 $committed = $false
+$preserve = $false
+$stoppedTray = $false
 $work = $null
 try {
   Write-Log "Waiting for process exit PID=$TargetPid"
@@ -241,9 +238,38 @@ try {
   $InstallDir = Get-CanonicalPath $InstallDir
   $SourceDir = Get-CanonicalPath $SourceDir
   $ExePath = (Get-Item -LiteralPath $ExePath).FullName
+  $installPrefix = $InstallDir.TrimEnd('\') + '\'
   Write-Log "InstallDir=$InstallDir"
   Write-Log "SourceDir=$SourceDir"
   Write-Log "ExePath=$ExePath"
+  $trayNames = @('CodexTweaks.Windows.exe','codex-tweaks-backend.exe')
+  $trayTargets = @()
+  try {
+    $trayTargets = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+      $_.ExecutablePath -and ($trayNames -contains $_.Name) -and $_.ExecutablePath.StartsWith($installPrefix,[StringComparison]::OrdinalIgnoreCase)
+    })
+  } catch {
+    $trayTargets = @(Get-WmiObject Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+      $_.ExecutablePath -and ($trayNames -contains $_.Name) -and $_.ExecutablePath.StartsWith($installPrefix,[StringComparison]::OrdinalIgnoreCase)
+    })
+  }
+  foreach ($tp in $trayTargets) {
+    if ($tp.Name -ieq 'CodexTweaks.Windows.exe') { $stoppedTray = $true }
+    Write-Log ("Stopping companion PID=" + $tp.ProcessId + " " + $tp.Name)
+    Stop-Process -Id $tp.ProcessId -Force -ErrorAction SilentlyContinue
+  }
+  if ($trayTargets.Count -gt 0) {
+    $trayDeadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $trayDeadline) {
+      $alive = @($trayTargets | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+      if ($alive.Count -eq 0) { break }
+      Start-Sleep -Milliseconds 300
+    }
+    $stillAlive = @($trayTargets | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+    if ($stillAlive.Count -gt 0) {
+      Write-Log ("Warning: companion process still running after 10s: " + (($stillAlive | ForEach-Object { $_.ProcessId }) -join ','))
+    }
+  }
   foreach ($required in 'mcp_hub.exe','data\app.so') {
     if (!(Test-Path -LiteralPath (Join-Path $SourceDir $required) -PathType Leaf)) {
       throw "Missing payload: $required"
@@ -283,6 +309,62 @@ try {
   }
   $committed = $true
   Write-Log "Verified $($journal.Count) replacements"
+  try {
+    $newTrayDirs = @(Get-ChildItem -LiteralPath $SourceDir -Directory -Filter 'CodexTray-*' -ErrorAction SilentlyContinue | Sort-Object -Descending -Property @{Expression={
+      $v = $_.Name.Substring('CodexTray-'.Length)
+      try { [version]($v.Split('+')[0].Split('-')[0]) } catch { [version]'0.0.0' }
+    }}, @{Expression={
+      $v = $_.Name.Substring('CodexTray-'.Length)
+      [int](-not $v.Contains('-'))
+    }}, @{Expression={$_.Name}})
+    if ($newTrayDirs.Count -gt 0) {
+      $newTrayExe = Join-Path (Join-Path $InstallDir $newTrayDirs[0].Name) 'CodexTweaks.Windows.exe'
+      # Refresh Hub-managed shortcut before deleting old CodexTray-* dirs so 8.3 ShortPath matching works.
+      $effectiveStartup = if ($StartupDir) { $StartupDir } else { [Environment]::GetFolderPath('Startup') }
+      $shortcutPath = Join-Path $effectiveStartup 'Codex Tweaks (Hub).lnk'
+      if ((Test-Path -LiteralPath $newTrayExe -PathType Leaf) -and (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) {
+        $ws = New-Object -ComObject WScript.Shell
+        $sc = $ws.CreateShortcut($shortcutPath)
+        $oldTarget = $sc.TargetPath
+        $isHubMeta = ($sc.Description -eq 'MCP Hub managed Codex tray') -and ($sc.Arguments -eq '--tray')
+        $isHubShortcut = $false
+        if ($isHubMeta -and $oldTarget) {
+          if ($oldTarget.StartsWith($installPrefix,[StringComparison]::OrdinalIgnoreCase)) {
+            $isHubShortcut = $oldTarget.Substring($installPrefix.Length) -match '^CodexTray(-\d+\.\d+\.\d+)?\\CodexTweaks\.Windows\.exe$'
+          } elseif (Test-Path -LiteralPath $oldTarget -PathType Leaf) {
+            try {
+              $fso = New-Object -ComObject Scripting.FileSystemObject
+              $shortOld = $fso.GetFile($oldTarget).ShortPath
+              foreach ($candDir in (Get-ChildItem -LiteralPath $InstallDir -Directory -Filter 'CodexTray*' -ErrorAction SilentlyContinue)) {
+                $candExe = Join-Path $candDir.FullName 'CodexTweaks.Windows.exe'
+                if ((Test-Path -LiteralPath $candExe -PathType Leaf) -and ($fso.GetFile($candExe).ShortPath -ieq $shortOld)) {
+                  $isHubShortcut = $true
+                  break
+                }
+              }
+            } catch {}
+          }
+        }
+        if ($isHubShortcut) {
+          $sc.TargetPath = $newTrayExe
+          $sc.WorkingDirectory = Split-Path -Parent $newTrayExe
+          $sc.Save()
+          Write-Log ("Updated tray shortcut to " + $newTrayExe)
+        }
+      }
+      $keepNames = @($newTrayDirs | ForEach-Object { $_.Name })
+      Get-ChildItem -LiteralPath $InstallDir -Directory -Filter 'CodexTray-*' -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($keepNames -notcontains $_.Name) {
+          Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+      }
+      if (-not $SkipLaunch -and $stoppedTray -and (Test-Path -LiteralPath $newTrayExe -PathType Leaf)) {
+        Start-Process -FilePath $newTrayExe -ArgumentList '--tray' -WorkingDirectory (Split-Path -Parent $newTrayExe)
+      }
+    }
+  } catch {
+    Write-Log ("Warning: post-commit tray cleanup/shortcut update failed: " + $_.Exception.Message)
+  }
   if (-not $SkipLaunch) {
     Write-Log "Launch $ExePath cwd=$InstallDir"
     Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir
@@ -290,7 +372,6 @@ try {
     Write-Log "SkipLaunch"
   }
   Write-Log "Cleanup"
-  Remove-Item -LiteralPath $SourceDir -Recurse -Force -ErrorAction SilentlyContinue
 } catch {
   $failure = $_.Exception.Message
   if (!$committed) {
@@ -307,6 +388,23 @@ try {
         $preserve = $true
       }
     }
+    if (-not $SkipLaunch -and $stoppedTray -and -not $preserve) {
+      try {
+        $oldTrayDirs = @(Get-ChildItem -LiteralPath $InstallDir -Directory -Filter 'CodexTray-*' -ErrorAction SilentlyContinue | Sort-Object -Descending -Property @{Expression={
+          $v = $_.Name.Substring('CodexTray-'.Length)
+          try { [version]($v.Split('+')[0].Split('-')[0]) } catch { [version]'0.0.0' }
+        }}, @{Expression={
+          $v = $_.Name.Substring('CodexTray-'.Length)
+          [int](-not $v.Contains('-'))
+        }}, @{Expression={$_.Name}})
+        if ($oldTrayDirs.Count -gt 0) {
+          $oldTrayExe = Join-Path $oldTrayDirs[0].FullName 'CodexTweaks.Windows.exe'
+          if (Test-Path -LiteralPath $oldTrayExe -PathType Leaf) {
+            Start-Process -FilePath $oldTrayExe -ArgumentList '--tray' -WorkingDirectory $oldTrayDirs[0].FullName
+          }
+        }
+      } catch {}
+    }
   }
   Write-Log ("Update failed: " + $failure)
   if (!$SkipLaunch) {
@@ -315,6 +413,9 @@ try {
   }
   exit 1
 } finally {
+  if ($committed -and $SourceDir) {
+    Remove-Item -LiteralPath $SourceDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
   if ($work -and !$preserve) {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
   }

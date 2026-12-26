@@ -1,9 +1,11 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:path/path.dart' as p;
 
 import '../../common/app_locale.dart';
 import '../../common/resilient_file_ops.dart';
+import '../../common/sync_pack_filter.dart';
 
 /// Byte-level file diff plan between a source directory and target directory.
 class FileDiffPlan {
@@ -112,17 +114,65 @@ abstract final class AntigravityDiffSync {
     return false;
   }
 
+  /// Computes byte-level differences and cold/hot classification for an
+  /// Antigravity plugin directory in a single background isolate pass.
+  static Future<({FileDiffPlan diff, bool isCold})>
+  computePluginDirectoryDiffAndCold({
+    required String sourceDir,
+    required String targetDir,
+    bool useSyncIgnore = true,
+  }) => Isolate.run(
+    () => _computePluginDiffAndColdSync(
+      sourceDir: sourceDir,
+      targetDir: targetDir,
+      useSyncIgnore: useSyncIgnore,
+    ),
+  );
+
+  /// Scans [pluginsDir] in a background isolate for extra plugins absent from
+  /// [cachedDirNames], returning their display metadata and cold/hot flag in
+  /// one pass (avoiding a second directory walk).
+  static Future<
+    List<({String dirName, String title, String path, bool isCold})>
+  >
+  scanExtraPluginsAndCold({
+    required String pluginsDir,
+    required Set<String> cachedDirNames,
+    required Map<String, String> titlesByDir,
+  }) {
+    final cachedList = cachedDirNames.toList(growable: false);
+    final titlesCopy = Map<String, String>.from(titlesByDir);
+    return Isolate.run(
+      () => _scanExtraPluginsAndColdSync(
+        pluginsDir: pluginsDir,
+        cachedDirNames: cachedList.toSet(),
+        titlesByDir: titlesCopy,
+      ),
+    );
+  }
+
   /// Computes byte-level differences between [sourceDir] and [targetDir].
   static Future<FileDiffPlan> computeDirectoryDiff({
     required String sourceDir,
     required String targetDir,
     required bool Function(List<String> relParts, {required bool isDirectory})
     isExcluded,
+    bool useSyncIgnore = false,
   }) async {
     final src = Directory(sourceDir);
     final dst = Directory(targetDir);
-    final srcFiles = await _collectIncludedFiles(src, isExcluded);
-    final dstFiles = await _collectIncludedFiles(dst, isExcluded);
+    final srcFiles = await _collectIncludedFiles(
+      src,
+      isExcluded,
+      useSyncIgnore: useSyncIgnore,
+      extraIgnoreRoot: useSyncIgnore ? dst : null,
+    );
+    final dstFiles = await _collectIncludedFiles(
+      dst,
+      isExcluded,
+      useSyncIgnore: useSyncIgnore,
+      extraIgnoreRoot: useSyncIgnore ? src : null,
+    );
 
     final toWrite = <String>[];
     var unchanged = 0;
@@ -167,16 +217,29 @@ abstract final class AntigravityDiffSync {
 
     final copyImpl =
         copyFileFn ??
-        ((File s, File d) => ResilientFileOps.withLockRetry(
-          () => s.copy(d.path),
-          delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
-        ));
+        ((File s, File d) async {
+          await ResilientFileOps.assertNoSymlinkBetween(
+            rootDir: targetDir,
+            targetPath: d.path,
+          );
+          await ResilientFileOps.copyFileAtomic(
+            s,
+            d,
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+        });
     final deleteImpl =
         deleteFileFn ??
-        ((File d) => ResilientFileOps.withLockRetry(
-          () => d.delete(),
-          delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
-        ));
+        ((File d) async {
+          await ResilientFileOps.assertNoSymlinkBetween(
+            rootDir: targetDir,
+            targetPath: d.path,
+          );
+          await ResilientFileOps.deleteEntityResilient(
+            d,
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+        });
     var written = 0;
     var deleted = 0;
     final failures = <String>[];
@@ -186,6 +249,10 @@ abstract final class AntigravityDiffSync {
       final srcFile = File(p.joinAll([sourceDir, ...parts]));
       final dstFile = File(p.joinAll([targetDir, ...parts]));
       try {
+        await ResilientFileOps.assertNoSymlinkBetween(
+          rootDir: targetDir,
+          targetPath: dstFile.path,
+        );
         await dstFile.parent.create(recursive: true);
         await copyImpl(srcFile, dstFile);
         written += 1;
@@ -307,33 +374,106 @@ abstract final class AntigravityDiffSync {
   static Future<Map<String, File>> _collectIncludedFiles(
     Directory root,
     bool Function(List<String> relParts, {required bool isDirectory})
-    isExcluded,
-  ) async {
+    isExcluded, {
+    bool useSyncIgnore = false,
+    Directory? extraIgnoreRoot,
+  }) async {
     final files = <String, File>{};
     if (!await root.exists()) return files;
-    await for (final entity in root.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final relParts = p.split(p.relative(entity.path, from: root.path));
-      if (isExcluded(relParts, isDirectory: false)) continue;
-      files[p.posix.joinAll(relParts)] = entity;
-    }
+    final initialScope = useSyncIgnore
+        ? await _enterCombinedScope(
+            const SyncIgnoreScope.empty(),
+            primaryDir: root,
+            extraDir: extraIgnoreRoot,
+            relPosix: '',
+          )
+        : const SyncIgnoreScope.empty();
+    await _walkIncludedFiles(
+      dir: root,
+      relParts: const [],
+      isExcluded: isExcluded,
+      useSyncIgnore: useSyncIgnore,
+      extraIgnoreRoot: extraIgnoreRoot,
+      scope: initialScope,
+      files: files,
+    );
     return files;
   }
 
-  static Future<bool> _filesEqual(File a, File b) async {
-    final lenA = await a.length();
-    final lenB = await b.length();
-    if (lenA != lenB) return false;
-    if (lenA == 0) return true;
-
-    final bytesA = await a.readAsBytes();
-    final bytesB = await b.readAsBytes();
-    if (bytesA.length != bytesB.length) return false;
-    for (var i = 0; i < bytesA.length; i++) {
-      if (bytesA[i] != bytesB[i]) return false;
+  static Future<SyncIgnoreScope> _enterCombinedScope(
+    SyncIgnoreScope base, {
+    required Directory primaryDir,
+    Directory? extraDir,
+    required String relPosix,
+  }) async {
+    var next = base;
+    if (extraDir != null && await extraDir.exists()) {
+      final extraScope = await const SyncIgnoreScope.empty().enterDirectory(
+        extraDir,
+        relPosix,
+      );
+      next = next.mergeWith(extraScope);
     }
-    return true;
+    return next.enterDirectory(primaryDir, relPosix);
   }
+
+  static Future<void> _walkIncludedFiles({
+    required Directory dir,
+    required List<String> relParts,
+    required bool Function(List<String> relParts, {required bool isDirectory})
+    isExcluded,
+    required bool useSyncIgnore,
+    required Directory? extraIgnoreRoot,
+    required SyncIgnoreScope scope,
+    required Map<String, File> files,
+  }) async {
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is Link) continue;
+      final name = p.basename(entity.path);
+      final nextParts = [...relParts, name];
+      final relPosix = p.posix.joinAll(nextParts);
+
+      if (entity is Directory) {
+        if (isExcluded(nextParts, isDirectory: true)) continue;
+        if (useSyncIgnore && scope.matches(relPosix, isDirectory: true)) {
+          continue;
+        }
+        final extraDir = extraIgnoreRoot == null
+            ? null
+            : Directory(p.joinAll([extraIgnoreRoot.path, ...nextParts]));
+        final nextScope = useSyncIgnore
+            ? await _enterCombinedScope(
+                scope,
+                primaryDir: entity,
+                extraDir: extraDir,
+                relPosix: relPosix,
+              )
+            : scope;
+        await _walkIncludedFiles(
+          dir: entity,
+          relParts: nextParts,
+          isExcluded: isExcluded,
+          useSyncIgnore: useSyncIgnore,
+          extraIgnoreRoot: extraIgnoreRoot,
+          scope: nextScope,
+          files: files,
+        );
+      } else if (entity is File) {
+        final allowSyncIgnore =
+            useSyncIgnore && SyncPackFilter.isAllowedDotEntry(name);
+        if (!allowSyncIgnore) {
+          if (isExcluded(nextParts, isDirectory: false)) continue;
+          if (useSyncIgnore && scope.matches(relPosix, isDirectory: false)) {
+            continue;
+          }
+        }
+        files[relPosix] = entity;
+      }
+    }
+  }
+
+  static Future<bool> _filesEqual(File a, File b) =>
+      ResilientFileOps.filesEqual(a, b);
 
   static Future<void> _deleteEmptyAncestors(
     String startDir, {
@@ -353,4 +493,210 @@ abstract final class AntigravityDiffSync {
       current = p.dirname(current);
     }
   }
+}
+
+bool _isPluginBinaryPath(String pathOrRel) {
+  final lower = pathOrRel.toLowerCase();
+  for (final suffix in AntigravityDiffSync._binarySuffixes) {
+    if (lower.endsWith(suffix)) return true;
+  }
+  return false;
+}
+
+({FileDiffPlan diff, bool isCold}) _computePluginDiffAndColdSync({
+  required String sourceDir,
+  required String targetDir,
+  required bool useSyncIgnore,
+}) {
+  final src = Directory(sourceDir);
+  final dst = Directory(targetDir);
+  final srcFiles = _collectPluginFilesSync(
+    src,
+    useSyncIgnore: useSyncIgnore,
+    extraIgnoreRoot: useSyncIgnore ? dst : null,
+  );
+  final dstFiles = _collectPluginFilesSync(
+    dst,
+    useSyncIgnore: useSyncIgnore,
+    extraIgnoreRoot: useSyncIgnore ? src : null,
+  );
+
+  final toWrite = <String>[];
+  var unchanged = 0;
+  final sortedSrcKeys = srcFiles.keys.toList()..sort();
+  for (final rel in sortedSrcKeys) {
+    final srcFile = srcFiles[rel]!;
+    final dstFile = dstFiles[rel];
+    if (dstFile == null || !ResilientFileOps.filesEqualSync(srcFile, dstFile)) {
+      toWrite.add(rel);
+    } else {
+      unchanged += 1;
+    }
+  }
+  final toDelete = <String>[
+    for (final rel in dstFiles.keys)
+      if (!srcFiles.containsKey(rel)) rel,
+  ]..sort();
+
+  var isCold = false;
+  for (final dirPath in [sourceDir, targetDir]) {
+    if (Directory(p.join(dirPath, 'sidecars')).existsSync() ||
+        File(p.join(dirPath, 'mcp_config.json')).existsSync()) {
+      isCold = true;
+      break;
+    }
+  }
+  if (!isCold) {
+    for (final rel in [...toWrite, ...toDelete]) {
+      if (_isPluginBinaryPath(rel)) {
+        isCold = true;
+        break;
+      }
+    }
+  }
+
+  return (
+    diff: FileDiffPlan(
+      toWrite: toWrite,
+      toDelete: toDelete,
+      unchangedCount: unchanged,
+    ),
+    isCold: isCold,
+  );
+}
+
+Map<String, File> _collectPluginFilesSync(
+  Directory root, {
+  required bool useSyncIgnore,
+  Directory? extraIgnoreRoot,
+}) {
+  final files = <String, File>{};
+  if (!root.existsSync()) return files;
+  final initialScope = useSyncIgnore
+      ? _enterCombinedScopeSync(
+          const SyncIgnoreScope.empty(),
+          primaryDir: root,
+          extraDir: extraIgnoreRoot,
+          relPosix: '',
+        )
+      : const SyncIgnoreScope.empty();
+  _walkPluginFilesSync(
+    dir: root,
+    relParts: const [],
+    useSyncIgnore: useSyncIgnore,
+    extraIgnoreRoot: extraIgnoreRoot,
+    scope: initialScope,
+    files: files,
+  );
+  return files;
+}
+
+SyncIgnoreScope _enterCombinedScopeSync(
+  SyncIgnoreScope base, {
+  required Directory primaryDir,
+  Directory? extraDir,
+  required String relPosix,
+}) {
+  var next = base;
+  if (extraDir != null && extraDir.existsSync()) {
+    final extraScope = const SyncIgnoreScope.empty().enterDirectorySync(
+      extraDir,
+      relPosix,
+    );
+    next = next.mergeWith(extraScope);
+  }
+  return next.enterDirectorySync(primaryDir, relPosix);
+}
+
+void _walkPluginFilesSync({
+  required Directory dir,
+  required List<String> relParts,
+  required bool useSyncIgnore,
+  required Directory? extraIgnoreRoot,
+  required SyncIgnoreScope scope,
+  required Map<String, File> files,
+}) {
+  for (final entity in dir.listSync(followLinks: false)) {
+    if (entity is Link) continue;
+    final name = p.basename(entity.path);
+    final nextParts = [...relParts, name];
+    final relPosix = p.posix.joinAll(nextParts);
+    if (entity is Directory) {
+      if (SyncPackFilter.shouldSkipRelativePath(relPosix)) continue;
+      if (useSyncIgnore && scope.matches(relPosix, isDirectory: true)) {
+        continue;
+      }
+      final extraDir = extraIgnoreRoot == null
+          ? null
+          : Directory(p.joinAll([extraIgnoreRoot.path, ...nextParts]));
+      final nextScope = useSyncIgnore
+          ? _enterCombinedScopeSync(
+              scope,
+              primaryDir: entity,
+              extraDir: extraDir,
+              relPosix: relPosix,
+            )
+          : scope;
+      _walkPluginFilesSync(
+        dir: entity,
+        relParts: nextParts,
+        useSyncIgnore: useSyncIgnore,
+        extraIgnoreRoot: extraIgnoreRoot,
+        scope: nextScope,
+        files: files,
+      );
+    } else if (entity is File) {
+      final allowSyncIgnore =
+          useSyncIgnore && SyncPackFilter.isAllowedDotEntry(name);
+      if (!allowSyncIgnore) {
+        if (SyncPackFilter.shouldSkipRelativePath(relPosix)) continue;
+        if (useSyncIgnore && scope.matches(relPosix, isDirectory: false)) {
+          continue;
+        }
+      }
+      files[relPosix] = entity;
+    }
+  }
+}
+
+List<({String dirName, String title, String path, bool isCold})>
+_scanExtraPluginsAndColdSync({
+  required String pluginsDir,
+  required Set<String> cachedDirNames,
+  required Map<String, String> titlesByDir,
+}) {
+  final root = Directory(pluginsDir);
+  if (!root.existsSync()) return const [];
+  final extras =
+      <({String dirName, String title, String path, bool isCold})>[];
+  for (final entity in root.listSync(followLinks: false)) {
+    if (entity is! Directory) continue;
+    final dirName = p.basename(entity.path);
+    if (dirName.startsWith('.') || cachedDirNames.contains(dirName)) continue;
+    var isCold =
+        Directory(p.join(entity.path, 'sidecars')).existsSync() ||
+        File(p.join(entity.path, 'mcp_config.json')).existsSync();
+    if (!isCold) {
+      try {
+        for (final sub in entity.listSync(recursive: true, followLinks: false)) {
+          if (sub is File && _isPluginBinaryPath(sub.path)) {
+            isCold = true;
+            break;
+          }
+        }
+      } catch (_) {
+        isCold = true;
+      }
+    }
+    extras.add((
+      dirName: dirName,
+      title: titlesByDir[dirName] ?? dirName,
+      path: entity.path,
+      isCold: isCold,
+    ));
+  }
+  extras.sort(
+    (a, b) => a.dirName.toLowerCase().compareTo(b.dirName.toLowerCase()),
+  );
+  return extras;
 }

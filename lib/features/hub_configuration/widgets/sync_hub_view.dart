@@ -7,6 +7,7 @@ import '../../../controllers/hub_controller.dart';
 import '../../../features/antigravity_plugins/antigravity_plugins.dart';
 import '../../../features/change_diff/change_diff.dart';
 import '../../../features/operation_logs/operation_logs.dart';
+import '../../../features/sync_status/sync_status.dart';
 import '../../../features/skill_sync/skill_sync.dart';
 import '../../../services/mcp_paths.dart';
 import '../../codex_tweaks/codex_tweaks_card.dart';
@@ -33,9 +34,22 @@ class SyncHubView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final hub = context.watch<HubController>();
-    final counts = hub.cursorItemCounts;
-    final latestLog = hub.operationLogs.latest;
+    final serverCount = context.select<HubController, int>(
+      (hub) => hub.servers.length,
+    );
+    final counts = context.select<HubController, CursorItemCounts>(
+      (hub) => hub.cursorItemCounts,
+    );
+    final latestLog = context.select<HubController, OperationLogEntry?>(
+      (hub) => hub.operationLogs.latest,
+    );
+    final webDavReady = context.select<HubController, bool>(
+      (hub) => hub.isWebDavReady,
+    );
+    final uncommittedChangeCount = context.select<HubController, int>(
+      (hub) => hub.uncommittedChangeCount,
+    );
+    final refreshCounts = context.read<HubController>().refreshCursorItemCounts;
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 
@@ -43,7 +57,7 @@ class SyncHubView extends StatelessWidget {
       _KpiTile(
         icon: Icons.dns_outlined,
         label: tr('MCP 服务', 'MCP Servers'),
-        value: tr('${hub.servers.length} 个', '${hub.servers.length}'),
+        value: tr('$serverCount 个', '$serverCount'),
         subtitle: tr(
           'Antigravity 已写入 ${counts.mcp}',
           '${counts.mcp} in Antigravity',
@@ -62,11 +76,11 @@ class SyncHubView extends StatelessWidget {
       _KpiTile(
         icon: Icons.cloud_done_outlined,
         label: tr('WebDAV 云端', 'WebDAV Sync'),
-        value: hub.isWebDavReady ? tr('已就绪', 'Ready') : tr('未启用', 'Not set'),
-        subtitle: hub.isWebDavReady
+        value: webDavReady ? tr('已就绪', 'Ready') : tr('未启用', 'Not set'),
+        subtitle: webDavReady
             ? tr('支持下载 / 合并 / 上传', 'Download · Merge · Upload')
             : tr('点击配置服务器', 'Click to configure'),
-        accentColor: hub.isWebDavReady
+        accentColor: webDavReady
             ? AppTheme.success(context)
             : scheme.onSurfaceVariant,
         onTap: onOpenWebDavSettings,
@@ -131,16 +145,16 @@ class SyncHubView extends StatelessWidget {
                             onOpenChanges!(DiffCompareMode.uncommitted),
                         icon: const Icon(Icons.difference_outlined, size: 16),
                         label: Text(
-                          hub.uncommittedChangeCount > 0
+                          uncommittedChangeCount > 0
                               ? tr(
-                                  '变更对比 (${hub.uncommittedChangeCount})',
-                                  'Changes (${hub.uncommittedChangeCount})',
+                                  '变更对比 ($uncommittedChangeCount)',
+                                  'Changes ($uncommittedChangeCount)',
                                 )
                               : tr('变更对比', 'Changes'),
                         ),
                       ),
                     OutlinedButton.icon(
-                      onPressed: hub.refreshCursorItemCounts,
+                      onPressed: refreshCounts,
                       icon: const Icon(Icons.refresh, size: 16),
                       label: Text(tr('刷新计数', 'Refresh')),
                     ),

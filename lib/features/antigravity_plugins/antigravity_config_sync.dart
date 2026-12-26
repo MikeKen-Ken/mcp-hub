@@ -1,12 +1,13 @@
 import 'dart:convert';
-import '../../common/portable_json.dart';
-import '../../common/sync_pack_filter.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path/path.dart' as p;
 
+import '../../common/portable_json.dart';
 import '../../common/resilient_file_ops.dart';
+import '../../common/sync_pack_filter.dart';
 import '../../services/mcp_paths.dart';
 import '../../webdav/zip_directory_codec.dart';
 import 'antigravity_diff_sync.dart';
@@ -283,13 +284,17 @@ abstract final class AntigravityConfigSync {
     var copied = 0;
     final configFile = File(layout.configJsonPath);
     if (await configFile.exists()) {
-      final dest = File(p.join(targetConfigBundleDir, configJsonRelative));
-      await dest.parent.create(recursive: true);
-      final sanitized = sanitizeConfigJsonForExport(
-        await configFile.readAsString(),
-      );
-      await dest.writeAsString(sanitized, flush: true);
-      copied += 1;
+      try {
+        final dest = File(p.join(targetConfigBundleDir, configJsonRelative));
+        await dest.parent.create(recursive: true);
+        final sanitized = sanitizeConfigJsonForExport(
+          await configFile.readAsString(),
+        );
+        await dest.writeAsString(sanitized, flush: true);
+        copied += 1;
+      } on FormatException catch (error) {
+        debugPrint('跳过语法无效的 Antigravity config.json：$error');
+      }
     }
     copied += await _copyFilteredDir(
       sourceDir: layout.sidecarsDir,
@@ -312,15 +317,19 @@ abstract final class AntigravityConfigSync {
     final entries = <ZipSourceEntry>[];
     final configFile = File(layout.configJsonPath);
     if (await configFile.exists()) {
-      final sanitized = sanitizeConfigJsonForExport(
-        await configFile.readAsString(),
-      );
-      entries.add(
-        ZipSourceEntry(
-          relativePath: '$bundlePrefix/$configJsonRelative',
-          bytes: Uint8List.fromList(utf8.encode(sanitized)),
-        ),
-      );
+      try {
+        final sanitized = sanitizeConfigJsonForExport(
+          await configFile.readAsString(),
+        );
+        entries.add(
+          ZipSourceEntry(
+            relativePath: '$bundlePrefix/$configJsonRelative',
+            bytes: Uint8List.fromList(utf8.encode(sanitized)),
+          ),
+        );
+      } on FormatException catch (error) {
+        debugPrint('跳过语法无效的 Antigravity config.json：$error');
+      }
     }
     await _collectFilteredEntries(
       sourceDir: layout.sidecarsDir,
@@ -419,14 +428,18 @@ abstract final class AntigravityConfigSync {
     );
     if (await cachedConfig.exists()) {
       final dest = File(layout.configJsonPath);
-      final existing = await dest.exists() ? await dest.readAsString() : null;
-      final candidate = applyConfigJsonToTarget(
-        sourceRaw: await cachedConfig.readAsString(),
-        existingTargetRaw: existing,
-      );
-      if (existing == null || !_configContentEquals(existing, candidate)) {
-        configChanged = true;
-        nextConfigJson = candidate;
+      try {
+        final existing = await dest.exists() ? await dest.readAsString() : null;
+        final candidate = applyConfigJsonToTarget(
+          sourceRaw: await cachedConfig.readAsString(),
+          existingTargetRaw: existing,
+        );
+        if (existing == null || !_configContentEquals(existing, candidate)) {
+          configChanged = true;
+          nextConfigJson = candidate;
+        }
+      } on FormatException catch (error) {
+        debugPrint('跳过语法无效的 Antigravity config.json 对比：$error');
       }
     }
 
@@ -470,8 +483,11 @@ abstract final class AntigravityConfigSync {
     if (diff.configJsonChanged && diff.nextConfigJson != null) {
       final dest = File(layout.configJsonPath);
       try {
-        await dest.parent.create(recursive: true);
-        await dest.writeAsString(diff.nextConfigJson!, flush: true);
+        await ResilientFileOps.writeStringAtomic(
+          dest,
+          diff.nextConfigJson!,
+          delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+        );
         written += 1;
       } catch (error) {
         failures.add(
@@ -581,19 +597,26 @@ abstract final class AntigravityConfigSync {
     final srcConfig = File(p.join(sourceConfigBundleDir, configJsonRelative));
     if (await srcConfig.exists()) {
       final dest = File(layout.configJsonPath);
-      await dest.parent.create(recursive: true);
-      final incoming = await srcConfig.readAsString();
-      final next = await dest.exists()
-          ? applyConfigJsonToTarget(
-              sourceRaw: mergeConfigJson(
-                existingRaw: await dest.readAsString(),
-                incomingRaw: incoming,
-              ),
-              existingTargetRaw: await dest.readAsString(),
-            )
-          : incoming;
-      await dest.writeAsString(next, flush: true);
-      written += 1;
+      try {
+        final incoming = await srcConfig.readAsString();
+        String? existingRaw;
+        if (await dest.exists()) {
+          existingRaw = await dest.readAsString();
+        }
+        final next = existingRaw != null
+            ? applyConfigJsonToTarget(
+                sourceRaw: mergeConfigJson(
+                  existingRaw: existingRaw,
+                  incomingRaw: incoming,
+                ),
+                existingTargetRaw: existingRaw,
+              )
+            : incoming;
+        await ResilientFileOps.writeStringAtomic(dest, next);
+        written += 1;
+      } on FormatException catch (error) {
+        debugPrint('跳过语法无效的 Antigravity config.json 合并：$error');
+      }
     }
 
     written += await _copyFilteredDir(
@@ -617,13 +640,17 @@ abstract final class AntigravityConfigSync {
   }) async {
     final configFile = File(layout.configJsonPath);
     if (await configFile.exists()) {
-      final sanitized = sanitizeConfigJsonForExport(
-        await configFile.readAsString(),
-      );
-      await onEntry(
-        '$zipPrefix/$bundleDirName/$configJsonRelative',
-        utf8.encode(sanitized),
-      );
+      try {
+        final sanitized = sanitizeConfigJsonForExport(
+          await configFile.readAsString(),
+        );
+        await onEntry(
+          '$zipPrefix/$bundleDirName/$configJsonRelative',
+          utf8.encode(sanitized),
+        );
+      } on FormatException catch (error) {
+        debugPrint('跳过语法无效的 Antigravity config.json：$error');
+      }
     }
 
     for (final spec in [

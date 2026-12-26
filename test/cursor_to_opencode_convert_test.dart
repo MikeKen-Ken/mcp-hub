@@ -171,4 +171,29 @@ metadata:
     expect(converted, isNot(contains('disable-model-invocation')));
     expect(converted, contains('# 生成工作日报'));
   });
+
+  test('OpenCodeSkillMd 修正 metadata: {} 且支持 fallbackName', () {
+    final emptyMeta = const OpenCodeSkillMd().convert(
+      SkillMdDocument.parse('''
+---
+name: meta-empty
+description: Demo skill.
+disable-model-invocation: true
+metadata: {}
+---
+
+# Empty Meta
+'''),
+    );
+    expect(emptyMeta, isNot(contains('metadata: {}')));
+    expect(emptyMeta, contains('metadata:\n  opencode/autoinvoke: "false"'));
+
+    final fallback = const OpenCodeSkillMd().convert(
+      SkillMdDocument.parse('# Fallback Title\n\nBody text.\n'),
+      fallbackName: 'my-fallback-skill',
+    );
+    expect(fallback, contains('name: my-fallback-skill'));
+    expect(fallback, contains('description: Fallback Title'));
+    expect(fallback, contains('Body text.'));
+  });
 }

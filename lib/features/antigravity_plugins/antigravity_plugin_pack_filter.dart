@@ -24,6 +24,13 @@ abstract final class AntigravityPluginPackFilter {
     if (!await src.exists()) return 0;
 
     final dst = Directory(targetDir);
+    if (await FileSystemEntity.isLink(dst.path)) {
+      throw FormatException('Linked destination: ${dst.path}');
+    }
+    final dstType = await FileSystemEntity.type(dst.path, followLinks: false);
+    if (dstType == FileSystemEntityType.file) {
+      await ResilientFileOps.deleteEntityResilient(File(dst.path));
+    }
     await dst.create(recursive: true);
 
     final rootScope = await const SyncIgnoreScope.empty().enterDirectory(
@@ -31,6 +38,7 @@ abstract final class AntigravityPluginPackFilter {
       '',
     );
     return _copyWalk(
+      rootTarget: dst.path,
       srcDir: src,
       dstDir: dst,
       relPrefix: '',
@@ -39,6 +47,7 @@ abstract final class AntigravityPluginPackFilter {
   }
 
   static Future<int> _copyWalk({
+    required String rootTarget,
     required Directory srcDir,
     required Directory dstDir,
     required String relPrefix,
@@ -53,10 +62,23 @@ abstract final class AntigravityPluginPackFilter {
       if (entity is Directory) {
         if (SyncPackFilter.shouldSkipSegment(name)) continue;
         if (scope.matches(relPosix, isDirectory: true)) continue;
-        final childDst = Directory(p.join(dstDir.path, name));
+        final childDstPath = p.join(dstDir.path, name);
+        await ResilientFileOps.assertNoSymlinkBetween(
+          rootDir: rootTarget,
+          targetPath: childDstPath,
+        );
+        final childType = await FileSystemEntity.type(
+          childDstPath,
+          followLinks: false,
+        );
+        if (childType == FileSystemEntityType.file) {
+          await ResilientFileOps.deleteEntityResilient(File(childDstPath));
+        }
+        final childDst = Directory(childDstPath);
         await childDst.create(recursive: true);
         final childScope = await scope.enterDirectory(entity, relPosix);
         files += await _copyWalk(
+          rootTarget: rootTarget,
           srcDir: entity,
           dstDir: childDst,
           relPrefix: relPosix,
@@ -68,6 +90,10 @@ abstract final class AntigravityPluginPackFilter {
           if (scope.matches(relPosix, isDirectory: false)) continue;
         }
         final destFile = File(p.join(dstDir.path, name));
+        await ResilientFileOps.assertNoSymlinkBetween(
+          rootDir: rootTarget,
+          targetPath: destFile.path,
+        );
         await ResilientFileOps.copyFileIfChanged(entity, destFile);
         files += 1;
       }

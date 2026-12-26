@@ -6,7 +6,6 @@ import 'package:path/path.dart' as p;
 import '../../common/agent_platforms.dart';
 import '../../services/mcp_paths.dart';
 import '../../services/mcp_repo_service.dart';
-import 'agent_resource_kind.dart';
 import 'convert/managed_skills_manifest.dart';
 import 'convert/skill_md_document.dart';
 import 'convert/standard_skill_frontmatter.dart';
@@ -83,10 +82,6 @@ class OrphanSkillsCleaner {
     SkillTarget.cursor,
     SkillTarget.codex,
     SkillTarget.openCode,
-    SkillTarget.deepSeekHarness,
-    SkillTarget.workBuddy,
-    SkillTarget.workBuddyAi,
-    SkillTarget.doubao,
   ];
 
   /// 扫描所有受支持的客户端目录，返回不在 Antigravity 主源中的多余 Skill 与旧版 Codex 缓存状态。
@@ -212,9 +207,8 @@ class OrphanSkillsCleaner {
       final path = switch (target) {
         SkillTarget.codex => McpPaths.codexSkillsPath,
         SkillTarget.openCode => McpPaths.openCodeSkillsPath,
-        _ => AgentResourceKind.skill.canConvertTo(target)
-            ? _localPathFor(target)
-            : null,
+        SkillTarget.cursor => McpPaths.cursorSkillsPath,
+        SkillTarget.antigravity => McpPaths.antigravitySkillsPath,
       };
       if (path != null && path.trim().isNotEmpty) {
         map[target] = path;
@@ -223,18 +217,8 @@ class OrphanSkillsCleaner {
     return map;
   }
 
-  static String? _localPathFor(SkillTarget target) => switch (target) {
-    SkillTarget.cursor => McpPaths.cursorSkillsPath,
-    SkillTarget.workBuddy => McpPaths.workBuddySkillsPath,
-    SkillTarget.workBuddyAi => McpPaths.workBuddyAiSkillsPath,
-    SkillTarget.deepSeekHarness => McpPaths.deepSeekSkillsPath,
-    SkillTarget.antigravity => McpPaths.antigravitySkillsPath,
-    SkillTarget.doubao => McpPaths.doubaoSkillsPath,
-    _ => null,
-  };
-
   static bool _usesKebabFolderNames(SkillTarget target) =>
-      target == SkillTarget.antigravity || target == SkillTarget.doubao;
+      target == SkillTarget.antigravity;
 
   Future<_CursorSkillNameSet> _collectCursorSkillNames(
     String? sourceDir,

@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/features/antigravity_plugins/antigravity_config_sync.dart';
 import 'package:mcp_hub/features/change_diff/change_diff.dart';
@@ -323,16 +325,262 @@ void main() {
       ),
       isTrue,
     );
-    // Missing hook cache dir means applyAllResourcesFromCache will wipe live hooks.json.
+    // Empty hook cache must NOT wipe live hooks.json (matches SkillSyncService guard).
     expect(
       summary.items.any(
         (e) =>
             e.section == DiffSection.hook &&
-            e.displayPath == 'hooks.json' &&
+            e.displayPath == 'hooks.json',
+      ),
+      isFalse,
+    );
+  });
+
+  test('P0-05 computePendingApplyDiff respects empty skill/hook cache and legacy rules fallback', () async {
+    final backupService = createBackupService();
+    final diffService = createDiffService(backupService);
+
+    // Non-empty plugin cache makes anyCacheFound=true while skill/hook caches stay empty.
+    final cachedPlugin = File(
+      p.join(cacheAgyPluginsDir.path, 'p1', 'plugin.json'),
+    );
+    await cachedPlugin.parent.create(recursive: true);
+    await cachedPlugin.writeAsString('{"name":"p1"}');
+
+    final liveSkill = File(
+      p.join(
+        liveResourcePath(AgentResourceKind.skill, SkillTarget.antigravity),
+        'keep-skill',
+        'SKILL.md',
+      ),
+    );
+    await liveSkill.parent.create(recursive: true);
+    await liveSkill.writeAsString('keep');
+
+    // Legacy .mdc rule in cache should synthesize GEMINI.md preview.
+    final legacyRule = File(
+      p.join(
+        cacheResourceDir(AgentResourceKind.rule, SkillTarget.antigravity),
+        'legacy.mdc',
+      ),
+    );
+    await legacyRule.parent.create(recursive: true);
+    await legacyRule.writeAsString('---\ndescription: Legacy Rule\n---\n\nAlways test.\n');
+
+    final summary = await diffService.computePendingApplyDiff();
+    expect(summary.hasBaseline, isTrue);
+    expect(
+      summary.items.any((e) => e.section == DiffSection.skill),
+      isFalse,
+    );
+    expect(
+      summary.items.any((e) => e.section == DiffSection.hook),
+      isFalse,
+    );
+    expect(
+      summary.items.any(
+        (e) =>
+            e.section == DiffSection.rule &&
+            e.displayPath == 'GEMINI.md' &&
+            e.status == FileChangeStatus.added,
+      ),
+      isTrue,
+    );
+
+    // Once hook cache is non-empty, deletions of extra live hook scripts appear.
+    final cachedHookJson = File(
+      p.join(
+        cacheResourceDir(AgentResourceKind.hook, SkillTarget.antigravity),
+        'hooks.json',
+      ),
+    );
+    await cachedHookJson.parent.create(recursive: true);
+    await cachedHookJson.writeAsString('{"hooks":{}}');
+    final liveHookScript = File(
+      p.join(liveAgyConfigDir.path, 'hooks', 'extra.mjs'),
+    );
+    await liveHookScript.parent.create(recursive: true);
+    await liveHookScript.writeAsString('// extra');
+
+    final afterHookCache = await diffService.computePendingApplyDiff();
+    expect(
+      afterHookCache.items.any(
+        (e) =>
+            e.section == DiffSection.hook &&
+            e.displayPath == 'hooks/extra.mjs' &&
             e.status == FileChangeStatus.deleted,
       ),
       isTrue,
     );
+  });
+
+  test('P0-05 restoreFileFromBefore keeps local config.json fields when before is null', () async {
+    final backupService = createBackupService();
+    final diffService = createDiffService(backupService);
+
+    final liveConfig = File(agyLayout().configJsonPath);
+    await liveConfig.parent.create(recursive: true);
+    await liveConfig.writeAsString(
+      jsonEncode({
+        'plugins': {'demo': {'enabled': true}},
+        'userSettings': {'remoteControlHostname': 'KEEP-HOST'},
+      }),
+    );
+
+    final item = FileDiffItem(
+      key:
+          '${ConfigBackupPaths.antigravityPluginsZipDir}/${AntigravityConfigSync.bundleDirName}/${AntigravityConfigSync.configJsonRelative}',
+      section: DiffSection.antigravityPlugins,
+      displayPath: '.antigravity-config/config.json',
+      status: FileChangeStatus.added,
+      canRestoreFromBefore: true,
+    );
+    final res = await diffService.restoreFileFromBefore(item);
+    expect(res.ok, isTrue, reason: res.message);
+    expect(await liveConfig.exists(), isTrue);
+    final remaining = jsonDecode(await liveConfig.readAsString()) as Map;
+    expect(
+      (remaining['userSettings'] as Map)['remoteControlHostname'],
+      'KEEP-HOST',
+    );
+    expect(remaining.containsKey('plugins'), isFalse);
+
+    // Malformed local config.json must NOT be deleted on restore.
+    await liveConfig.writeAsString('{broken json');
+    final badRes = await diffService.restoreFileFromBefore(item);
+    expect(badRes.ok, isFalse);
+    expect(await liveConfig.exists(), isTrue);
+  });
+
+  test('P0-05 malformed local config.json does not crash Diff or ConfigBackup export', () async {
+    final backupService = createBackupService();
+    final diffService = createDiffService(backupService);
+
+    final liveConfig = File(agyLayout().configJsonPath);
+    await liveConfig.parent.create(recursive: true);
+    await liveConfig.writeAsString('{not-valid-json');
+    final skillFile = File(
+      p.join(
+        liveResourcePath(AgentResourceKind.skill, SkillTarget.antigravity),
+        'ok-skill',
+        'SKILL.md',
+      ),
+    );
+    await skillFile.parent.create(recursive: true);
+    await skillFile.writeAsString('# ok');
+
+    final zipOut = p.join(tempRoot.path, 'malformed_cfg_export.zip');
+    final exportRes = await backupService.exportToZip(
+      zipPath: zipOut,
+      servers: const [],
+    );
+    expect(exportRes.ok, isTrue, reason: exportRes.message);
+
+    final diffSummary = await diffService.computeBackupDiff(
+      beforeZipPath: zipOut,
+    );
+    expect(diffSummary.hasBaseline, isTrue);
+  });
+
+  test('P0-05 computeBackupDiff rejects malicious traversal entries in backup ZIP safely', () async {
+    final backupService = createBackupService();
+    final diffService = createDiffService(backupService);
+
+    final badZip = File(p.join(tempRoot.path, 'traversal_backup.zip'));
+    final archive = Archive()
+      ..addFile(ArchiveFile.string('manifest.json', '{"formatVersion":1,"exportedAt":"2026-01-01T00:00:00Z","appName":"Hub"}'))
+      ..addFile(ArchiveFile.string('../escape.txt', 'evil'))
+      ..addFile(ArchiveFile.string('resources/skills/antigravity/ok/SKILL.md', '# ok'));
+    await badZip.writeAsBytes(ZipEncoder().encodeBytes(archive));
+
+    final summary = await diffService.computeBackupDiff(
+      beforeZipPath: badZip.path,
+    );
+    expect(summary.hasBaseline, isTrue);
+    expect(
+      summary.items.any((e) => e.key.contains('escape.txt')),
+      isFalse,
+    );
+    expect(
+      summary.items.any((e) => e.displayPath == 'ok/SKILL.md'),
+      isTrue,
+    );
+  });
+
+  test('P0-05 computePendingApplyDiff treats empty or dot-only cache dirs as empty and classifies legacy codex AGENTS.md', () async {
+    final backupService = createBackupService();
+    final diffService = createDiffService(backupService);
+
+    final emptySkillCache = Directory(
+      cacheResourceDir(AgentResourceKind.skill, SkillTarget.antigravity),
+    )..createSync(recursive: true);
+    File(p.join(emptySkillCache.path, '.keep')).writeAsStringSync('');
+
+    final emptySummary = await diffService.computePendingApplyDiff();
+    expect(emptySummary.hasBaseline, isFalse);
+
+    final legacyZip = File(p.join(tempRoot.path, 'legacy_codex_agents.zip'));
+    final archive = Archive()
+      ..addFile(
+        ArchiveFile.string(
+          'manifest.json',
+          '{"formatVersion":1,"exportedAt":"2026-01-01T00:00:00Z","appName":"Hub"}',
+        ),
+      )
+      ..addFile(
+        ArchiveFile.string(
+          'resources/rules/codex/AGENTS.md',
+          '# Legacy Codex Rules\n',
+        ),
+      );
+    await legacyZip.writeAsBytes(ZipEncoder().encodeBytes(archive));
+
+    final backupSummary = await diffService.computeBackupDiff(
+      beforeZipPath: legacyZip.path,
+    );
+    expect(backupSummary.hasBaseline, isTrue);
+    expect(
+      backupSummary.items.any(
+        (e) =>
+            e.section == DiffSection.codexAgents &&
+            e.displayPath == 'AGENTS.md',
+      ),
+      isTrue,
+    );
+  });
+
+  test('P1-02 captureSyncBaseline invalidates cached baseline snapshot and detects subsequent edits', () async {
+    final backupService = createBackupService();
+    final diffService = createDiffService(backupService);
+
+    final skillFile = File(
+      p.join(
+        liveResourcePath(AgentResourceKind.skill, SkillTarget.antigravity),
+        'cache-test',
+        'SKILL.md',
+      ),
+    );
+    await skillFile.parent.create(recursive: true);
+    await skillFile.writeAsString('v1');
+    await diffService.captureSyncBaseline();
+
+    final clean = await diffService.computeUncommittedDiff();
+    expect(clean.items, isEmpty);
+
+    await skillFile.writeAsString('v2-changed');
+    final dirty = await diffService.computeUncommittedDiff();
+    expect(
+      dirty.items.any(
+        (e) =>
+            e.displayPath == 'cache-test/SKILL.md' &&
+            e.status == FileChangeStatus.modified,
+      ),
+      isTrue,
+    );
+
+    await diffService.captureSyncBaseline();
+    final reclean = await diffService.computeUncommittedDiff();
+    expect(reclean.items, isEmpty);
   });
 
   test('computePendingApplyDiff avoids false positive on semantically equal Antigravity config.json', () async {
@@ -516,5 +764,30 @@ void main() {
     ]);
     expect(results.every((r) => r.ok), isTrue);
     expect(await baselineZip.exists(), isTrue);
+  });
+
+  test('concurrent refreshUncommittedBadge coalesces and suppresses unchanged notifies', () async {
+    final backupService = createBackupService();
+    final diffService = createDiffService(backupService);
+    await diffService.captureSyncBaseline();
+
+    var notifications = 0;
+    diffService.addListener(() => notifications += 1);
+
+    await Future.wait([
+      diffService.refreshUncommittedBadge(),
+      diffService.refreshUncommittedBadge(),
+      diffService.refreshUncommittedBadge(),
+    ]);
+    // 仅在首次建立基线状态未变更时不应触发多余通知（hasBaseline=true, count=0）
+    // 即使 lastBaselineAt 从 capture 的 DateTime.now() 变为 manifest.exportedAt，
+    // 再次刷新时必须保持 0 次通知！
+    final afterFirstBatch = notifications;
+    await Future.wait([
+      diffService.refreshUncommittedBadge(),
+      diffService.refreshUncommittedBadge(),
+    ]);
+    expect(notifications, afterFirstBatch);
+    expect(diffService.uncommittedChangeCount, 0);
   });
 }

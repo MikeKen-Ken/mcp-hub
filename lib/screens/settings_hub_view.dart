@@ -11,9 +11,10 @@ import 'webdav_settings_screen.dart';
 
 /// 「设置与备份」一级视图：常规与外观、WebDAV 同步、配置备份三个清晰子页。
 class SettingsHubView extends StatefulWidget {
-  const SettingsHubView({super.key, this.initialTab = 0});
+  const SettingsHubView({super.key, this.initialTab = 0, this.navToken = 0});
 
   final int initialTab;
+  final int navToken;
 
   @override
   State<SettingsHubView> createState() => _SettingsHubViewState();
@@ -21,12 +22,15 @@ class SettingsHubView extends StatefulWidget {
 
 class _SettingsHubViewState extends State<SettingsHubView> {
   late int _tab = widget.initialTab.clamp(0, 2);
+  late final Set<int> _visitedTabs = {_tab};
 
   @override
   void didUpdateWidget(covariant SettingsHubView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.initialTab != widget.initialTab) {
+    if (oldWidget.initialTab != widget.initialTab ||
+        oldWidget.navToken != widget.navToken) {
       _tab = widget.initialTab.clamp(0, 2);
+      _visitedTabs.add(_tab);
     }
   }
 
@@ -86,15 +90,27 @@ class _SettingsHubViewState extends State<SettingsHubView> {
                   ),
                 ],
                 selected: {_tab},
-                onSelectionChanged: (sel) => setState(() => _tab = sel.first),
+                onSelectionChanged: (sel) => setState(() {
+                  _tab = sel.first;
+                  _visitedTabs.add(_tab);
+                }),
               ),
             ),
             const SizedBox(height: 18),
-            switch (_tab) {
-              0 => const _GeneralSettingsTab(),
-              1 => const WebDavSettingsScreen(embedded: true),
-              _ => const ConfigBackupScreen(embedded: true),
-            },
+            IndexedStack(
+              index: _tab,
+              children: [
+                _visitedTabs.contains(0)
+                    ? const _GeneralSettingsTab()
+                    : const SizedBox.shrink(),
+                _visitedTabs.contains(1)
+                    ? const WebDavSettingsScreen(embedded: true)
+                    : const SizedBox.shrink(),
+                _visitedTabs.contains(2)
+                    ? const ConfigBackupScreen(embedded: true)
+                    : const SizedBox.shrink(),
+              ],
+            ),
           ],
         ),
       ),
@@ -116,37 +132,34 @@ class _GeneralSettingsTab extends StatelessWidget {
             padding: const EdgeInsets.all(16),
             child: Column(
               children: [
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 10,
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final header = Row(
                       children: [
                         const Icon(Icons.contrast_outlined, size: 20),
                         const SizedBox(width: 14),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              tr('外观主题', 'Appearance Theme'),
-                              style: theme.textTheme.titleMedium,
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              tr(
-                                '支持跟随系统或手动固定为浅色 / 深色模式',
-                                'Follow system setting or force Light / Dark mode',
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                tr('外观主题', 'Appearance Theme'),
+                                style: theme.textTheme.titleMedium,
                               ),
-                              style: theme.textTheme.bodySmall,
-                            ),
-                          ],
+                              const SizedBox(height: 2),
+                              Text(
+                                tr(
+                                  '支持跟随系统或手动固定为浅色 / 深色模式',
+                                  'Follow system setting or force Light / Dark mode',
+                                ),
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
                         ),
                       ],
-                    ),
-                    SegmentedButton<AppThemePreference>(
+                    );
+                    final control = SegmentedButton<AppThemePreference>(
                       segments: [
                         ButtonSegment(
                           value: AppThemePreference.system,
@@ -165,8 +178,25 @@ class _GeneralSettingsTab extends StatelessWidget {
                       onSelectionChanged: (selected) {
                         AppThemeMode.setPreference(selected.first);
                       },
-                    ),
-                  ],
+                    );
+                    if (constraints.maxWidth >= 520) {
+                      return Row(
+                        children: [
+                          Expanded(child: header),
+                          const SizedBox(width: 12),
+                          control,
+                        ],
+                      );
+                    }
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        header,
+                        const SizedBox(height: 10),
+                        control,
+                      ],
+                    );
+                  },
                 ),
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 14),

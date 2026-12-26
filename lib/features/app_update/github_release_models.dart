@@ -80,6 +80,7 @@ class AppUpdateCheckResult {
     this.release,
     this.asset,
     this.updateAvailable = false,
+    this.isSameVersionRefresh = false,
     this.message,
   });
 
@@ -88,5 +89,6 @@ class AppUpdateCheckResult {
   final GithubReleaseInfo? release;
   final GithubReleaseAsset? asset;
   final bool updateAvailable;
+  final bool isSameVersionRefresh;
   final String? message;
 }

@@ -81,41 +81,65 @@ class _WebDavSettingsScreenState extends State<WebDavSettingsScreen> {
   }
 
   Future<void> _testConnection() async {
+    if (_testing || _saving) return;
     if (!_formKey.currentState!.validate()) return;
     setState(() {
       _testing = true;
       _testResult = null;
     });
-    final ok = await context.read<HubController>().testWebDav(_buildConfig());
-    if (!mounted) return;
-    setState(() {
-      _testing = false;
-      _testResult = ok
-          ? tr('连接成功', 'Connection successful')
-          : tr(
-              '连接失败，请检查地址与账号密码',
-              'Connection failed; check the URL and credentials',
-            );
-    });
+    try {
+      final ok = await context.read<HubController>().testWebDav(_buildConfig());
+      if (!mounted) return;
+      setState(() {
+        _testResult = ok
+            ? tr('连接成功', 'Connection successful')
+            : tr(
+                '连接失败，请检查地址与账号密码',
+                'Connection failed; check the URL and credentials',
+              );
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _testResult = tr('连接失败：$error', 'Connection failed: $error');
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _testing = false);
+      }
+    }
   }
 
   Future<void> _save() async {
+    if (_saving || _testing) return;
     if (!_formKey.currentState!.validate()) return;
     setState(() => _saving = true);
-    await context.read<HubController>().saveWebDavConfig(_buildConfig());
-    if (!mounted) return;
-    setState(() => _saving = false);
-    showHubNotice(
-      context,
-      message: !_enabled
-          ? tr('已保存', 'Saved')
-          : (!_autoSync && !_autoPull)
-          ? tr('已保存，当前仅手动下载/上传', 'Saved; manual download/upload only')
-          : tr('已保存', 'Saved'),
-      ok: true,
-    );
-    if (!widget.embedded) {
-      Navigator.pop(context);
+    try {
+      await context.read<HubController>().saveWebDavConfig(_buildConfig());
+      if (!mounted) return;
+      showHubNotice(
+        context,
+        message: !_enabled
+            ? tr('已保存', 'Saved')
+            : (!_autoSync && !_autoPull)
+            ? tr('已保存，当前仅手动下载/上传', 'Saved; manual download/upload only')
+            : tr('已保存', 'Saved'),
+        ok: true,
+      );
+      if (!widget.embedded) {
+        Navigator.pop(context);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      showHubNotice(
+        context,
+        message: tr('保存失败：$error', 'Save failed: $error'),
+        ok: false,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
     }
   }
 
@@ -180,8 +204,8 @@ class _WebDavSettingsScreenState extends State<WebDavSettingsScreen> {
                 title: Text(tr('配置备份', 'Configuration Backup')),
                 subtitle: Text(
                   tr(
-                    '导出、恢复及自动备份本地 MCP 与 Agent 配置',
-                    'Export, restore, and automatically back up local MCP and Agent configuration',
+                    '导出、恢复及自动备份本地 MCP 清单与文件夹资源',
+                    'Export, restore, and automatically back up local MCP catalog and Folder resources',
                   ),
                 ),
                 trailing: const Icon(Icons.chevron_right),
@@ -336,7 +360,7 @@ class _WebDavSettingsScreenState extends State<WebDavSettingsScreen> {
             ),
             const SizedBox(height: 8),
             OutlinedButton.icon(
-              onPressed: _testing ? null : _testConnection,
+              onPressed: _testing || _saving ? null : _testConnection,
               icon: _testing
                   ? const SizedBox(
                       width: 16,
@@ -361,7 +385,7 @@ class _WebDavSettingsScreenState extends State<WebDavSettingsScreen> {
           ],
           const SizedBox(height: 20),
           FilledButton(
-            onPressed: _saving ? null : _save,
+            onPressed: _saving || _testing ? null : _save,
             child: _saving
                 ? const SizedBox(
                     width: 18,

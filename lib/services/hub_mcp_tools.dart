@@ -33,7 +33,8 @@ void registerHubMcpTools(McpServer server, HubController hub) {
               'localPath': s.localPath,
               'command': s.command,
               'args': s.args,
-              'env': s.env,
+              'envKeys': s.env.keys.toList(),
+              'env': {for (final k in s.env.keys) k: '***'},
               'cwd': s.cwd,
               'url': s.url,
               'autoStart': s.autoStart,
@@ -78,10 +79,35 @@ void registerHubMcpTools(McpServer server, HubController hub) {
       try {
         final transportRaw =
             mcpTrimmedString(args['transport'])?.toLowerCase() ?? 'stdio';
-        final transport = transportRaw == 'http'
-            ? McpTransport.http
-            : McpTransport.stdio;
+        final McpTransport transport;
+        if (transportRaw == 'stdio') {
+          transport = McpTransport.stdio;
+        } else if (transportRaw == 'http') {
+          transport = McpTransport.http;
+        } else {
+          return mcpErrorResult(
+            '未知 transport：$transportRaw（仅支持 stdio | http）',
+          );
+        }
         final autoStartExplicit = args.containsKey('autoStart');
+        final enabled = args.containsKey('enabled')
+            ? mcpStrictBool(args['enabled'])
+            : true;
+        if (enabled == null) {
+          return mcpErrorResult('enabled 参数必须为布尔值');
+        }
+        final cloneRepo = args.containsKey('cloneRepo')
+            ? mcpStrictBool(args['cloneRepo'])
+            : true;
+        if (cloneRepo == null) {
+          return mcpErrorResult('cloneRepo 参数必须为布尔值');
+        }
+        final autoStart = autoStartExplicit
+            ? mcpStrictBool(args['autoStart'])
+            : null;
+        if (autoStartExplicit && autoStart == null) {
+          return mcpErrorResult('autoStart 参数必须为布尔值');
+        }
         final id = await hub.addServer(
           name: mcpTrimmedString(args['name']) ?? '',
           transport: transport,
@@ -91,9 +117,9 @@ void registerHubMcpTools(McpServer server, HubController hub) {
           env: mcpStringMap(args['env']),
           cwd: mcpTrimmedString(args['cwd']),
           url: mcpTrimmedString(args['url']),
-          enabled: mcpBool(args['enabled'], fallback: true),
-          autoStart: autoStartExplicit ? mcpBool(args['autoStart']) : null,
-          cloneRepo: mcpBool(args['cloneRepo'], fallback: true),
+          enabled: enabled,
+          autoStart: autoStart,
+          cloneRepo: cloneRepo,
         );
         return mcpJsonResult({
           'ok': true,
@@ -109,7 +135,7 @@ void registerHubMcpTools(McpServer server, HubController hub) {
   server.registerTool(
     'set_enabled',
     description:
-        '启用或禁用某个 MCP：同步 Hub 进程，并立即写入 Cursor（禁用则从 mcp.json 移除）、Codex / OpenCode（enabled）',
+        '启用或禁用某个 MCP：同步 Hub 进程，并立即写入已登记的客户端配置（Antigravity / Cursor / Codex / Open Code）',
     inputSchema: JsonSchema.object(
       properties: {'id': JsonSchema.string(), 'enabled': JsonSchema.boolean()},
       required: ['id', 'enabled'],
@@ -122,12 +148,24 @@ void registerHubMcpTools(McpServer server, HubController hub) {
     callback: (args, extra) async {
       final id = mcpTrimmedString(args['id']);
       if (id == null) return mcpErrorResult('id 不能为空');
-      await hub.setEnabled(id, mcpBool(args['enabled']));
-      return mcpJsonResult({
-        'ok': true,
-        'id': id,
-        'enabled': mcpBool(args['enabled']),
-      });
+      if (hub.serverById(id) == null) {
+        return mcpErrorResult('未找到 MCP：$id');
+      }
+      try {
+        final enabled = mcpStrictBool(args['enabled']);
+        if (enabled == null) {
+          return mcpErrorResult('enabled 参数必须为布尔值');
+        }
+        await hub.setEnabled(id, enabled);
+        return mcpJsonResult({
+          'ok': hub.lastSetEnabledOk,
+          'id': id,
+          'enabled': enabled,
+          'message': hub.lastMessage,
+        });
+      } catch (error) {
+        return mcpErrorResult('$error');
+      }
     },
   );
 
@@ -165,8 +203,15 @@ void registerHubMcpTools(McpServer server, HubController hub) {
       openWorldHint: true,
     ),
     callback: (args, extra) async {
-      await hub.updateAllServers();
-      return mcpJsonResult({'ok': true, 'message': hub.lastMessage});
+      try {
+        await hub.updateAllServers();
+        return mcpJsonResult({
+          'ok': hub.lastUpdateAllOk,
+          'message': hub.lastMessage,
+        });
+      } catch (error) {
+        return mcpErrorResult('$error');
+      }
     },
   );
 
@@ -188,6 +233,9 @@ void registerHubMcpTools(McpServer server, HubController hub) {
       if (id == HubMcpConstants.serverKey) {
         return mcpErrorResult('不能移除内置 hubMCP');
       }
+      if (hub.serverById(id) == null) {
+        return mcpErrorResult('未找到 MCP：$id');
+      }
       try {
         await hub.removeServer(id);
         return mcpJsonResult({'ok': true, 'id': id});
@@ -200,13 +248,13 @@ void registerHubMcpTools(McpServer server, HubController hub) {
   server.registerTool(
     'configure_clients',
     description:
-        '一键把全部 MCP 写入已登记的客户端（Cursor / Codex / Open Code / WorkBuddy / DeepSeek Harness）。'
+        '一键把全部 MCP 写入已登记的客户端（Antigravity / Cursor / Codex / Open Code）。'
         '会从各客户端移除 Hub 已删除的 MCP；导入未登记 MCP 请使用 import_from_clients。',
     inputSchema: JsonSchema.object(
       properties: {
         'target': JsonSchema.string(
           description:
-              'all | cursor | codex | openCode | opencode | workBuddy | workBuddyAi | deepSeekHarness | dsh，默认 all',
+              'all | antigravity | cursor | codex | openCode | opencode，默认 all',
         ),
       },
     ),
@@ -245,7 +293,7 @@ void registerHubMcpTools(McpServer server, HubController hub) {
   server.registerTool(
     'import_from_clients',
     description:
-        '从 Cursor / Codex / Open Code / WorkBuddy / DeepSeek Harness 配置文件导入 Hub 未登记的 MCP（不覆盖已有条目）',
+        '从 Antigravity / Cursor / Codex / Open Code 配置文件导入 Hub 未登记的 MCP（不覆盖已有条目）',
     inputSchema: JsonSchema.object(properties: const {}),
     annotations: const ToolAnnotations(
       readOnlyHint: false,
@@ -324,15 +372,18 @@ void registerHubMcpTools(McpServer server, HubController hub) {
   server.registerTool(
     'sync_skills',
     description:
-        'WebDAV 仅下载/上传 Cursor Skill（固定名 skills.zip 覆盖）。'
+        'WebDAV 仅下载/上传 Antigravity 主源 Skill（固定名 skills.zip 覆盖）。'
         'direction=pull：远端压缩包解压覆盖到本机缓存（不覆盖正式目录）；'
         'direction=merge：远端压缩包解压后合并到缓存（覆盖同名，不删多余项）；'
-        'direction=apply：缓存全量镜像到正式 Cursor 目录（本地多余删除）；'
-        'direction=push：本机 Cursor 正式目录打包为 skills.zip 覆盖远端（不经缓存）。'
-        'target=codex 且 direction=pull/apply/merge 时仅执行本机 Cursor→Codex 转换（不访问 WebDAV）。',
+        'direction=apply：缓存全量镜像到正式 Antigravity 目录（缓存为空且正式目录非空时跳过防误删）；'
+        'direction=push：本机 Antigravity 正式目录打包为 skills.zip 覆盖远端（不经缓存）。'
+        'target=cursor、codex 或 openCode 时仅执行本机 Antigravity→目标客户端转换（不访问 WebDAV）。',
     inputSchema: JsonSchema.object(
       properties: {
-        'target': JsonSchema.string(description: 'all | cursor | codex，默认 all'),
+        'target': JsonSchema.string(
+          description:
+              'all | antigravity | cursor | codex | openCode | opencode，默认 all',
+        ),
         'direction': JsonSchema.string(
           description: 'pull（默认）| merge | apply | push',
         ),
@@ -343,79 +394,24 @@ void registerHubMcpTools(McpServer server, HubController hub) {
       destructiveHint: false,
       openWorldHint: true,
     ),
-    callback: (args, extra) async {
-      final targetRaw =
-          mcpTrimmedString(args['target'])?.toLowerCase() ?? 'all';
-      final direction =
-          mcpTrimmedString(args['direction'])?.toLowerCase() ?? 'pull';
-      final isPush = direction == 'push';
-      final isApply = direction == 'apply';
-      final isMerge = direction == 'merge';
-
-      Map<String, Object?> pack(SkillSyncResult r) => {
-        'ok': r.ok,
-        'message': r.message,
-        'pulledFiles': r.pulledFiles,
-        'pushedFiles': r.pushedFiles,
-        'deployedFiles': r.deployedFiles,
-        'packageCount': r.packageCount,
-      };
-
-      try {
-        if (targetRaw == 'codex') {
-          if (isPush) {
-            return mcpJsonResult({
-              'ok': false,
-              'message': '远端仅保留 Cursor；Codex 不上传 WebDAV，请用本机 Cursor→Codex 转换',
-            });
-          }
-          final r = await hub.convertResourceFromCursor(
-            AgentResourceKind.skill,
-          );
-          return mcpJsonResult(pack(r));
-        }
-        if (targetRaw == 'cursor') {
-          final SkillSyncResult r;
-          if (isPush) {
-            r = await hub.pushSkillsToWebDav(SkillTarget.cursor);
-          } else if (isApply) {
-            r = await hub.applyResourceFromCache(AgentResourceKind.skill);
-          } else if (isMerge) {
-            r = await hub.mergeResourceToAllTargets(AgentResourceKind.skill);
-          } else {
-            r = await hub.syncSkillsFromWebDav(SkillTarget.cursor);
-          }
-          return mcpJsonResult(pack(r));
-        }
-        final SkillSyncResult r;
-        if (isPush) {
-          r = await hub.pushAllSkillsToWebDav();
-        } else if (isApply) {
-          r = await hub.applyResourceFromCache(AgentResourceKind.skill);
-        } else if (isMerge) {
-          r = await hub.mergeResourceToAllTargets(AgentResourceKind.skill);
-        } else {
-          r = await hub.syncAllSkillsFromWebDav();
-        }
-        return mcpJsonResult(pack(r));
-      } catch (error) {
-        return mcpErrorResult('$error');
-      }
-    },
+    callback: (args, extra) =>
+        _handleResourceSync(hub, AgentResourceKind.skill, args),
   );
 
   server.registerTool(
     'sync_hooks',
     description:
-        'WebDAV 仅下载/上传 Cursor Hook（固定名 hooks.zip，含 hooks.json 与 hooks/）。'
+        'WebDAV 仅下载/上传 Antigravity 主源 Hook（固定名 hooks.zip，含 hooks.json 与 hooks/）。'
         'direction=pull：远端压缩包解压覆盖到本机缓存（不覆盖正式目录）；'
         'direction=merge：远端压缩包解压后合并到缓存（覆盖同名，不删多余项）；'
-        'direction=apply：缓存写入正式 Cursor hooks.json 与 hooks/（不碰其它 .cursor 文件）；'
-        'direction=push：本机 Cursor 正式 Hook 打包为 hooks.zip 覆盖远端（不经缓存）。'
-        'target=codex 且 direction=pull/apply/merge 时仅执行本机 Cursor→Codex 转换（不访问 WebDAV）。',
+        'direction=apply：缓存写入正式 Antigravity hooks.json 与 hooks/（缓存为空且正式目录非空时跳过防误删）；'
+        'direction=push：本机 Antigravity 正式 Hook 打包为 hooks.zip 覆盖远端（不经缓存）。'
+        'target=cursor 或 codex 时仅执行本机 Antigravity→目标客户端转换（不访问 WebDAV）。',
     inputSchema: JsonSchema.object(
       properties: {
-        'target': JsonSchema.string(description: 'all | cursor | codex，默认 all'),
+        'target': JsonSchema.string(
+          description: 'all | antigravity | cursor | codex，默认 all',
+        ),
         'direction': JsonSchema.string(
           description: 'pull（默认）| merge | apply | push',
         ),
@@ -426,49 +422,79 @@ void registerHubMcpTools(McpServer server, HubController hub) {
       destructiveHint: false,
       openWorldHint: true,
     ),
-    callback: (args, extra) async {
-      final targetRaw =
-          mcpTrimmedString(args['target'])?.toLowerCase() ?? 'all';
-      final direction =
-          mcpTrimmedString(args['direction'])?.toLowerCase() ?? 'pull';
-      final isPush = direction == 'push';
-      final isApply = direction == 'apply';
-      final isMerge = direction == 'merge';
-
-      Map<String, Object?> pack(SkillSyncResult r) => {
-        'ok': r.ok,
-        'message': r.message,
-        'pulledFiles': r.pulledFiles,
-        'pushedFiles': r.pushedFiles,
-        'deployedFiles': r.deployedFiles,
-        'packageCount': r.packageCount,
-      };
-
-      try {
-        if (targetRaw == 'codex') {
-          if (isPush) {
-            return mcpJsonResult({
-              'ok': false,
-              'message': '远端仅保留 Cursor；Codex 不上传 WebDAV，请用本机 Cursor→Codex 转换',
-            });
-          }
-          final r = await hub.convertResourceFromCursor(AgentResourceKind.hook);
-          return mcpJsonResult(pack(r));
-        }
-        final SkillSyncResult r;
-        if (isPush) {
-          r = await hub.pushResourceToAllTargets(AgentResourceKind.hook);
-        } else if (isApply) {
-          r = await hub.applyResourceFromCache(AgentResourceKind.hook);
-        } else if (isMerge) {
-          r = await hub.mergeResourceToAllTargets(AgentResourceKind.hook);
-        } else {
-          r = await hub.syncResourceToAllTargets(AgentResourceKind.hook);
-        }
-        return mcpJsonResult(pack(r));
-      } catch (error) {
-        return mcpErrorResult('$error');
-      }
-    },
+    callback: (args, extra) =>
+        _handleResourceSync(hub, AgentResourceKind.hook, args),
   );
+}
+
+Future<CallToolResult> _handleResourceSync(
+  HubController hub,
+  AgentResourceKind resource,
+  Map<String, dynamic> args,
+) async {
+  final targetRaw = mcpTrimmedString(args['target'])?.toLowerCase() ?? 'all';
+  final direction =
+      mcpTrimmedString(args['direction'])?.toLowerCase() ?? 'pull';
+  const allowedDirections = {'pull', 'merge', 'apply', 'push'};
+  if (!allowedDirections.contains(direction)) {
+    return mcpErrorResult(
+      '未知 direction：$direction（仅支持 pull | merge | apply | push）',
+    );
+  }
+
+  Map<String, Object?> pack(SkillSyncResult r) => {
+    'ok': r.ok,
+    'message': r.message,
+    'pulledFiles': r.pulledFiles,
+    'pushedFiles': r.pushedFiles,
+    'deployedFiles': r.deployedFiles,
+    'packageCount': r.packageCount,
+  };
+
+  try {
+    if (targetRaw == 'all' || targetRaw == 'antigravity') {
+      final SkillSyncResult r;
+      switch (direction) {
+        case 'push':
+          r = resource == AgentResourceKind.skill
+              ? await hub.pushAllSkillsToWebDav()
+              : await hub.pushResourceToAllTargets(resource);
+        case 'apply':
+          r = await hub.applyResourceFromCache(resource);
+        case 'merge':
+          r = await hub.mergeResourceToAllTargets(resource);
+        default:
+          r = resource == AgentResourceKind.skill
+              ? await hub.syncAllSkillsFromWebDav()
+              : await hub.syncResourceToAllTargets(resource);
+      }
+      return mcpJsonResult(pack(r));
+    }
+
+    final platform = AgentPlatformDefinition.tryParse(targetRaw);
+    if (platform == null) {
+      return mcpErrorResult('未知 target：$targetRaw');
+    }
+    if (!resource.canConvertTo(platform)) {
+      return mcpErrorResult(
+        '${platform.label} 暂不支持 ${resource.label} 转换或同步',
+      );
+    }
+    if (direction == 'push') {
+      return mcpJsonResult({
+        'ok': false,
+        'message':
+            '远端仅保留 Antigravity 主源；${platform.label} 不上传 WebDAV，请使用 target=antigravity 或 all 上传，或在本机执行转换',
+      });
+    }
+    if (direction != 'pull') {
+      return mcpErrorResult(
+        '${platform.label} 仅支持本机转换（direction=pull）；请对 target=antigravity 或 all 使用 $direction',
+      );
+    }
+    final r = await hub.convertResourceFromCursor(resource, target: platform);
+    return mcpJsonResult(pack(r));
+  } catch (error) {
+    return mcpErrorResult('$error');
+  }
 }

@@ -3,8 +3,10 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../common/resilient_file_ops.dart';
 import '../cursor_hooks_bundle.dart';
 import '../skill_folder_copy.dart';
+import 'hook_target_filter.dart';
 
 /// Cursor Hook 转换到 Codex `hooks.json` + `hooks/` 的结果。
 class CodexHooksConvertResult {
@@ -130,6 +132,12 @@ class CursorToCodexHooksConverter {
               skipped.add('$cursorEvent(Glob)');
               continue;
             }
+            if (HookTargetFilter.isAntigravityOnlyCommand(
+              itemMap['command']?.toString(),
+            )) {
+              skipped.add('$cursorEvent(antigravity-only)');
+              continue;
+            }
             final group = _toCodexGroup(
               cursorEvent: cursorEvent,
               item: itemMap,
@@ -141,12 +149,26 @@ class CursorToCodexHooksConverter {
       } else {
         // Antigravity hooks.json format: { "<hookName>": { "enabled": true, "PreToolUse": [ { "matcher": "...", "hooks": [...] } ] } }
         for (final namedEntry in decoded.entries) {
+          final hookName = '${namedEntry.key}';
           final hookCfg = namedEntry.value;
           if (hookCfg is! Map) continue;
           if (hookCfg['enabled'] == false) continue;
+          final skipReason = HookTargetFilter.skipReasonForNamedHook(
+            hookName: hookName,
+            hookConfig: hookCfg,
+            target: 'codex',
+          );
+          if (skipReason != null) {
+            skipped.add(skipReason);
+            continue;
+          }
           for (final evEntry in hookCfg.entries) {
             final evName = '${evEntry.key}';
-            if (evName == 'enabled') continue;
+            if (evName == 'enabled' ||
+                evName == 'antigravityOnly' ||
+                evName == 'targets') {
+              continue;
+            }
             final codexEvent = _antigravityEventMap[evName];
             if (codexEvent == null) {
               skipped.add(evName);
@@ -157,16 +179,33 @@ class CursorToCodexHooksConverter {
             for (final item in items) {
               if (item is! Map) continue;
               final itemMap = Map<String, dynamic>.from(item);
+              final normEv = evName == 'PreToolUse'
+                  ? 'preToolUse'
+                  : (evName == 'PostToolUse' ? 'postToolUse' : evName);
+              if (_isCursorOnlyGlobHook(
+                normEv,
+                itemMap['matcher']?.toString(),
+              )) {
+                skipped.add('$evName(Glob)');
+                continue;
+              }
               if (itemMap['hooks'] is List) {
                 final mapped = _toCodexGroupFromAntigravityGroup(
-                  eventName: evName,
+                  hookName: hookName,
                   groupMap: itemMap,
+                  skipped: skipped,
                 );
                 if (mapped != null) {
                   grouped.putIfAbsent(codexEvent, () => []).add(mapped);
                   converted += 1;
                 }
               } else {
+                if (HookTargetFilter.isAntigravityOnlyCommand(
+                  itemMap['command']?.toString(),
+                )) {
+                  skipped.add('$hookName(antigravity-only)');
+                  continue;
+                }
                 final group = _toCodexGroup(
                   cursorEvent: evName,
                   item: itemMap,
@@ -186,9 +225,9 @@ class CursorToCodexHooksConverter {
       'hooks': grouped,
     };
     final destJson = File(codex.hooksJsonPath);
-    await destJson.parent.create(recursive: true);
-    await destJson.writeAsString(
-      const JsonEncoder.withIndent('  ').convert(payload),
+    await ResilientFileOps.writeStringIfChanged(
+      destJson,
+      '${const JsonEncoder.withIndent('  ').convert(payload)}\n',
     );
 
     var enabledFlag = false;
@@ -206,8 +245,9 @@ class CursorToCodexHooksConverter {
   }
 
   Map<String, Object?>? _toCodexGroupFromAntigravityGroup({
-    required String eventName,
+    required String hookName,
     required Map<String, dynamic> groupMap,
+    required Set<String> skipped,
   }) {
     final rawHandlers = groupMap['hooks'];
     if (rawHandlers is! List || rawHandlers.isEmpty) return null;
@@ -217,13 +257,21 @@ class CursorToCodexHooksConverter {
       final hm = Map<String, dynamic>.from(h);
       final type = (hm['type']?.toString() ?? 'command').trim();
       final command = hm['command']?.toString();
+      if (HookTargetFilter.isAntigravityOnlyCommand(command)) {
+        skipped.add('$hookName(antigravity-only)');
+        continue;
+      }
+      final prompt = hm['prompt']?.toString();
       final timeout = hm['timeout'];
       final out = <String, Object?>{'type': type.isEmpty ? 'command' : type};
       if (command != null && command.trim().isNotEmpty) {
         final relocated = relocateHookCommand(command.trim());
         out['command'] = relocated.unix;
         out['commandWindows'] = relocated.windows;
-        out['statusMessage'] = p.basename(relocated.unix);
+        out['statusMessage'] = _statusMessageForCommand(relocated.unix);
+      }
+      if (prompt != null && prompt.trim().isNotEmpty) {
+        out['prompt'] = prompt.trim();
       }
       if (timeout is num) {
         out['timeout'] = timeout.toInt();
@@ -250,6 +298,8 @@ class CursorToCodexHooksConverter {
           if (t == 'write_file' || t == 'edit_file') return 'Write';
           return t;
         })
+        .where((t) => t.isNotEmpty)
+        .toSet()
         .join('|');
   }
 
@@ -267,7 +317,7 @@ class CursorToCodexHooksConverter {
       final relocated = relocateHookCommand(command.trim());
       handler['command'] = relocated.unix;
       handler['commandWindows'] = relocated.windows;
-      handler['statusMessage'] = p.basename(relocated.unix);
+      handler['statusMessage'] = _statusMessageForCommand(relocated.unix);
     }
     if (prompt != null && prompt.trim().isNotEmpty) {
       handler['prompt'] = prompt.trim();
@@ -315,12 +365,22 @@ class CursorToCodexHooksConverter {
     return tokens.every((t) => t == 'glob' || t == 'glob_file_search');
   }
 
-  /// 把指向 Cursor `hooks/` 的相对路径改写成 Codex 用户目录。
+  /// 把指向 Cursor / Antigravity `hooks/` 的路径改写成 Codex 用户目录。
   static ({String unix, String windows}) relocateHookCommand(String command) {
     var unix = command.replaceAll(r'\', '/');
-    unix = unix.replaceAll('.cursor/hooks/', '~/.codex/hooks/');
-    unix = unix.replaceAll('.gemini/config/hooks/', '~/.codex/hooks/');
-    unix = unix.replaceAll('./hooks/', '~/.codex/hooks/');
+    for (final prefix in const [
+      '%USERPROFILE%/.gemini/config/hooks/',
+      '%USERPROFILE%/.cursor/hooks/',
+      '%USERPROFILE%/.codex/hooks/',
+      '~/.gemini/config/hooks/',
+      '~/.cursor/hooks/',
+      '~/.codex/hooks/',
+      '.gemini/config/hooks/',
+      '.cursor/hooks/',
+      './hooks/',
+    ]) {
+      unix = unix.replaceAll(prefix, '~/.codex/hooks/');
+    }
     unix = unix.replaceAllMapped(
       RegExp(r'''(^|[\s"'])hooks/'''),
       (m) => '${m[1]}~/.codex/hooks/',
@@ -345,9 +405,7 @@ class CursorToCodexHooksConverter {
       final trimmed = source.trimRight();
       const block = '[features]\nhooks = true\n';
       final next = trimmed.isEmpty ? block : '$trimmed\n\n$block';
-      await file.parent.create(recursive: true);
-      await file.writeAsString(next);
-      return true;
+      return ResilientFileOps.writeStringIfChanged(file, next);
     }
 
     var sectionEnd = lines.length;
@@ -383,8 +441,17 @@ class CursorToCodexHooksConverter {
 
     final next = lines.join('\n');
     if (!changed) return false;
-    await file.parent.create(recursive: true);
-    await file.writeAsString(next);
-    return true;
+    return ResilientFileOps.writeStringIfChanged(file, next);
+  }
+
+  /// 从命令行中提取脚本文件名作为 `statusMessage`，剥除首尾引号。
+  static String _statusMessageForCommand(String command) {
+    final trimmed = command.trim();
+    final match = RegExp(
+      r'''("([^"]+)"|'([^']+)'|(\S+))\s*$''',
+    ).firstMatch(trimmed);
+    final token = match?.group(2) ?? match?.group(3) ?? match?.group(4) ?? trimmed;
+    final clean = token.replaceAll(r'\', '/');
+    return p.posix.basename(clean);
   }
 }

@@ -172,7 +172,7 @@ class CursorToOpenCodeConverter {
     final destSkillMd = File(p.join(targetPackageDir, 'SKILL.md'));
     await ResilientFileOps.writeStringIfChanged(
       destSkillMd,
-      skillMd.convert(doc),
+      skillMd.convert(doc, fallbackName: p.basename(targetPackageDir)),
     );
   }
 

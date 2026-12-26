@@ -18,7 +18,7 @@ abstract final class PlatformFormatsExporter {
       'https://github.com/${AppUpdateConstants.owner}/${AppUpdateConstants.repo}';
 
   /// 最近一次对照代码与官方规范核验各平台格式的日期。
-  static const String lastVerifiedDate = '2026-12-15';
+  static const String lastVerifiedDate = '2026-12-25';
 
   /// 构建完整的平台格式契约文档对象。
   static Map<String, Object?> buildDocument({required String appVersion}) {
@@ -83,14 +83,10 @@ abstract final class PlatformFormatsExporter {
     if (mcp == null) {
       return <String, Object?>{
         'supported': false,
-        'status': def.id == AgentPlatformId.doubao
-            ? 'unsupported'
-            : 'unconfirmed',
+        'status': 'unconfirmed',
         'path': null,
         'format': null,
-        'schema_summary': def.id == AgentPlatformId.doubao
-            ? '豆包连接器仅在客户端界面配置，无用户可写本地 MCP 配置文件'
-            : '尚无已确认的本地 MCP 配置文件格式',
+        'schema_summary': '尚无已确认的本地 MCP 配置文件格式',
       };
     }
     return <String, Object?>{
@@ -109,10 +105,6 @@ abstract final class PlatformFormatsExporter {
     AgentPlatformId.cursor => '~/.cursor/mcp.json',
     AgentPlatformId.codex => '~/.codex/config.toml',
     AgentPlatformId.openCode => '~/.config/opencode/opencode.json',
-    AgentPlatformId.workBuddy => '~/.workbuddy/mcp.json',
-    AgentPlatformId.workBuddyAi => '~/.workbuddy-ai/mcp.json',
-    AgentPlatformId.deepSeekHarness => '~/.dsh/cordis.patch.yml',
-    AgentPlatformId.doubao => null,
   };
 
   static String _mcpFormatSummary(AgentMcpConfigFormat format) =>
@@ -124,9 +116,7 @@ abstract final class PlatformFormatsExporter {
         AgentMcpConfigFormat.codexToml =>
           'TOML [mcp_servers.<id>] with quoted special keys; disabled uses enabled = false; no legacy [features].rmcp_client',
         AgentMcpConfigFormat.openCodeJson =>
-          'OpenCode 2.x JSON/JSONC mcp.servers + disabled flag (migrates legacy flat entries)',
-        AgentMcpConfigFormat.cordisPatchYaml =>
-          'YAML cordis.patch.yml managed mcp-hub marker block',
+          'OpenCode 2.x JSON/JSONC mcp.servers + disabled flag (migrates legacy flat entries with case-insensitive dedup)',
       };
 
   static Map<String, Object?> _resourceContract(
@@ -182,7 +172,8 @@ abstract final class PlatformFormatsExporter {
       (AgentPlatformId.cursor, AgentResourceKind.hook) => {
         'status': 'supported',
         'path': '~/.cursor/hooks.json + hooks/',
-        'format': 'Antigravity -> Cursor hooks.json event mapping + scripts',
+        'format':
+            'Antigravity -> Cursor hooks.json event mapping + scripts (skips Antigravity-only hooks)',
       },
       (AgentPlatformId.codex, AgentResourceKind.skill) => {
         'status': 'supported',
@@ -199,57 +190,20 @@ abstract final class PlatformFormatsExporter {
       (AgentPlatformId.codex, AgentResourceKind.hook) => {
         'status': 'supported',
         'path': '~/.codex/hooks.json + hooks/',
-        'format': '3-layer event -> matcher group -> handler hooks.json',
+        'format':
+            '3-layer event -> matcher group -> handler hooks.json (skips Antigravity-only hooks; idempotent write)',
       },
       (AgentPlatformId.openCode, AgentResourceKind.skill) => {
         'status': 'supported',
         'path': '~/.config/opencode/skills',
         'format':
-            'OpenCode frontmatter SKILL.md mirror + .mcp-hub-managed.json',
+            'OpenCode frontmatter SKILL.md mirror + .mcp-hub-managed.json (strict-Zod-safe metadata.opencode/autoinvoke + fallback name)',
       },
       (AgentPlatformId.openCode, AgentResourceKind.rule) => {
         'status': 'supported',
         'path': '~/.config/opencode/AGENTS.md',
         'format':
             'Markdown managed block (<!-- mcp-hub:cursor-rules:begin/end -->)',
-      },
-      (AgentPlatformId.workBuddy, AgentResourceKind.skill) => {
-        'status': 'supported',
-        'path': '~/.workbuddy/skills',
-        'format': 'Standard SKILL.md package mirror + .mcp-hub-managed.json',
-      },
-      (AgentPlatformId.workBuddy, AgentResourceKind.rule) => {
-        'status': 'supported',
-        'path': '~/.workbuddy/rules/cursor-sync/gemini-rules.mdc',
-        'format': 'Managed subfolder .mdc with alwaysApply: true',
-      },
-      (AgentPlatformId.workBuddyAi, AgentResourceKind.skill) => {
-        'status': 'supported',
-        'path': '~/.workbuddy-ai/skills',
-        'format': 'Standard SKILL.md package mirror + .mcp-hub-managed.json',
-      },
-      (AgentPlatformId.workBuddyAi, AgentResourceKind.rule) => {
-        'status': 'supported',
-        'path': '~/.workbuddy-ai/rules/cursor-sync/gemini-rules.mdc',
-        'format': 'Managed subfolder .mdc with alwaysApply: true',
-      },
-      (AgentPlatformId.deepSeekHarness, AgentResourceKind.skill) => {
-        'status': 'supported',
-        'path': '~/.dsh/skills',
-        'format':
-            'kebab-case SKILL.md (name + description required) + .mcp-hub-managed.json',
-      },
-      (AgentPlatformId.deepSeekHarness, AgentResourceKind.rule) => {
-        'status': 'supported',
-        'path': '~/.dsh/AGENTS.md',
-        'format':
-            'Markdown managed block (<!-- mcp-hub:cursor-rules:begin/end -->)',
-      },
-      (AgentPlatformId.doubao, AgentResourceKind.skill) => {
-        'status': 'supported',
-        'path':
-            '%LOCALAPPDATA%/Doubao/User Data/Default/.doubao/agent_mode/workspace/.user_skills',
-        'format': 'Standard SKILL.md package copy + .mcp-hub-managed.json',
       },
       _ => {
         'status': 'unconfirmed',
@@ -263,7 +217,6 @@ abstract final class PlatformFormatsExporter {
     AgentPlatformId id,
     AgentResourceKind kind,
   ) => switch ((id, kind)) {
-    (AgentPlatformId.doubao, _) => 'unsupported',
     (AgentPlatformId.openCode, AgentResourceKind.hook) => 'unsupported',
     _ => 'unconfirmed',
   };
@@ -274,12 +227,6 @@ abstract final class PlatformFormatsExporter {
   ) => switch ((id, kind)) {
     (AgentPlatformId.openCode, AgentResourceKind.hook) =>
       'OpenCode uses TypeScript plugins rather than hooks.json',
-    (AgentPlatformId.deepSeekHarness, AgentResourceKind.hook) =>
-      'Requires explicit dsh-hooks configPath in cordis; no auto-loaded hooks.json',
-    (AgentPlatformId.workBuddy || AgentPlatformId.workBuddyAi, _) =>
-      'Desktop Command/Hook directory not yet confirmed',
-    (AgentPlatformId.doubao, _) =>
-      'Doubao workspace only reads local skills (.user_skills)',
     (_, AgentResourceKind.command) =>
       'Antigravity primary source has no global standalone commands pack',
     _ => 'Not confirmed for automatic conversion',
@@ -294,6 +241,7 @@ abstract final class PlatformFormatsExporter {
     ],
     AgentPlatformId.cursor => const [
       'lib/features/skill_sync/convert/antigravity_to_cursor_converter.dart',
+      'lib/features/skill_sync/convert/hook_target_filter.dart',
       'lib/features/skill_sync/cursor_conversion.dart',
       'lib/services/mcp_client_config.dart',
     ],
@@ -301,26 +249,14 @@ abstract final class PlatformFormatsExporter {
       'lib/features/skill_sync/convert/cursor_to_codex_skill_converter.dart',
       'lib/features/skill_sync/convert/cursor_to_codex_agents_converter.dart',
       'lib/features/skill_sync/convert/cursor_to_codex_hooks_converter.dart',
+      'lib/features/skill_sync/convert/hook_target_filter.dart',
+      'lib/services/mcp_client_config.dart',
       'lib/services/codex_mcp_toml_rewriter.dart',
     ],
     AgentPlatformId.openCode => const [
       'lib/features/skill_sync/convert/cursor_to_opencode_converter.dart',
       'lib/features/skill_sync/convert/opencode_skill_md.dart',
       'lib/services/mcp_client_config.dart',
-    ],
-    AgentPlatformId.workBuddy || AgentPlatformId.workBuddyAi => const [
-      'lib/features/skill_sync/convert/cursor_to_workbuddy_converter.dart',
-      'lib/features/skill_sync/workbuddy_conversion.dart',
-      'lib/services/mcp_client_config.dart',
-    ],
-    AgentPlatformId.deepSeekHarness => const [
-      'lib/features/skill_sync/convert/cursor_to_deepseek_converter.dart',
-      'lib/features/skill_sync/deepseek_conversion.dart',
-      'lib/services/dsh_cordis_patch.dart',
-    ],
-    AgentPlatformId.doubao => const [
-      'lib/features/skill_sync/convert/cursor_to_doubao_converter.dart',
-      'lib/features/skill_sync/doubao_conversion.dart',
     ],
   };
 
@@ -341,8 +277,5 @@ abstract final class PlatformFormatsExporter {
       'https://github.com/anomalyco/opencode/releases',
       'https://opencode.ai/docs/config/',
     ],
-    AgentPlatformId.workBuddy || AgentPlatformId.workBuddyAi => const [],
-    AgentPlatformId.deepSeekHarness => const [],
-    AgentPlatformId.doubao => const [],
   };
 }

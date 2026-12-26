@@ -3,9 +3,9 @@ import 'dart:io';
 
 import '../common/agent_platforms.dart';
 import '../common/app_locale.dart';
+import '../common/resilient_file_ops.dart';
 import '../models/mcp_server_entry.dart';
 import '../services/hub_mcp_constants.dart';
-import 'dsh_cordis_patch.dart';
 import 'mcp_client_config.dart';
 import 'mcp_client_config_reader.dart';
 import 'mcp_paths.dart';
@@ -276,6 +276,7 @@ abstract final class McpClientConfigurator {
       );
     }
 
+    Map<dynamic, dynamic>? decodedRoot;
     if (_usesJsonRootValidation(mcpConfig.format) && text.trim().isNotEmpty) {
       try {
         final decoded = mcpConfig.format == AgentMcpConfigFormat.openCodeJson
@@ -289,6 +290,7 @@ abstract final class McpClientConfigurator {
             parseErrorMessage: tr('根节点必须为对象', 'The root node must be an object'),
           );
         }
+        decodedRoot = decoded;
       } on FormatException catch (error) {
         return McpClientAlignReport(
           platform: platform,
@@ -302,7 +304,25 @@ abstract final class McpClientConfigurator {
     final missing = <String>[];
     final diffs = <McpClientFieldDiff>[];
     for (final server in servers) {
-      final diagnosis = _diagnoseServer(mcpConfig.format, text, server);
+      final McpServerConfigDiagnosis diagnosis;
+      try {
+        diagnosis = _diagnoseServer(
+          mcpConfig.format,
+          text,
+          server,
+          decodedRoot: decodedRoot,
+        );
+      } on StateError catch (error) {
+        diffs.add(
+          McpClientFieldDiff(
+            serverId: server.id,
+            field: 'environment',
+            expected: 'valid config',
+            actual: error.message,
+          ),
+        );
+        continue;
+      }
       if (diagnosis.missing) {
         missing.add(server.id);
       } else {
@@ -313,7 +333,11 @@ abstract final class McpClientConfigurator {
     final rmcpMissing = false;
 
     final hubIds = servers.map((s) => s.id).toSet();
-    final extraServerIds = await _extraServerIds(platform, hubIds: hubIds);
+    final extraServerIds = _extraServerIdsFromText(
+      mcpConfig.format,
+      text,
+      hubIds: hubIds,
+    );
 
     if (missing.isEmpty && diffs.isEmpty && !rmcpMissing) {
       if (extraServerIds.isEmpty) {
@@ -446,7 +470,18 @@ abstract final class McpClientConfigurator {
     AgentPlatformId platform, {
     required Set<String> hubIds,
   }) async {
-    final parsed = await readServersFromClient(platform);
+    final text = await _readClientConfigText(platform);
+    final mcpConfig = AgentPlatforms.of(platform).mcpConfig;
+    if (text == null || mcpConfig == null) return const [];
+    return _extraServerIdsFromText(mcpConfig.format, text, hubIds: hubIds);
+  }
+
+  static List<String> _extraServerIdsFromText(
+    AgentMcpConfigFormat format,
+    String text, {
+    required Set<String> hubIds,
+  }) {
+    final parsed = _parseClientServers(format, text);
     return [
       for (final s in parsed)
         if (!hubIds.contains(s.id) &&
@@ -468,7 +503,6 @@ abstract final class McpClientConfigurator {
     ),
     AgentMcpConfigFormat.openCodeJson =>
       McpClientConfigReader.parseOpenCodeServers(text),
-    AgentMcpConfigFormat.cordisPatchYaml => DshCordisPatch.parseServers(text),
     AgentMcpConfigFormat.antigravityJson =>
       McpClientConfigReader.parseAntigravityServers(text),
   };
@@ -536,7 +570,7 @@ abstract final class McpClientConfigurator {
         managedIds: managedIds,
         removeIds: removeIds,
       );
-      await file.writeAsString(next);
+      await ResilientFileOps.writeStringIfChanged(file, next);
       final enabledCount = servers.where((s) => s.enabled).length;
       return McpConfigureResult(
         ok: true,
@@ -563,11 +597,13 @@ abstract final class McpClientConfigurator {
   static McpServerConfigDiagnosis _diagnoseServer(
     AgentMcpConfigFormat format,
     String text,
-    McpServerEntry server,
-  ) => switch (format) {
+    McpServerEntry server, {
+    Map<dynamic, dynamic>? decodedRoot,
+  }) => switch (format) {
     AgentMcpConfigFormat.cursorJson => McpClientConfig.diagnoseCursorServer(
       text,
       server: server,
+      decodedRoot: decodedRoot,
     ),
     AgentMcpConfigFormat.codexToml => McpClientConfig.diagnoseCodexServer(
       text,
@@ -577,13 +613,14 @@ abstract final class McpClientConfigurator {
       text,
       server: server,
       environment: Platform.environment,
-    ),
-    AgentMcpConfigFormat.cordisPatchYaml => DshCordisPatch.diagnose(
-      text,
-      server: server,
+      decodedRoot: decodedRoot,
     ),
     AgentMcpConfigFormat.antigravityJson =>
-      McpClientConfig.diagnoseAntigravityServer(text, server: server),
+      McpClientConfig.diagnoseAntigravityServer(
+        text,
+        server: server,
+        decodedRoot: decodedRoot,
+      ),
   };
 
   static String _upsertConfig(
@@ -611,12 +648,6 @@ abstract final class McpClientConfigurator {
       managedIds: managedIds,
       removeIds: removeIds,
       environment: Platform.environment,
-    ),
-    AgentMcpConfigFormat.cordisPatchYaml => DshCordisPatch.upsert(
-      existing,
-      servers: servers,
-      managedIds: managedIds,
-      removeIds: removeIds,
     ),
     AgentMcpConfigFormat.antigravityJson =>
       McpClientConfig.upsertAntigravityJson(

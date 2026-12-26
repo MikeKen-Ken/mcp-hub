@@ -20,17 +20,33 @@ class AppUpdateService {
     AppUpdateInstaller? installer,
     Future<PackageInfo> Function()? packageInfoLoader,
     Future<SharedPreferences> Function()? prefsLoader,
+    String Function()? executablePathProvider,
+    this.isWindowsOverride,
+    this.isAndroidOverride,
   }) : _client = client ?? GithubReleaseClient(),
        _installer = installer ?? AppUpdateInstaller(),
        _packageInfoLoader = packageInfoLoader ?? PackageInfo.fromPlatform,
-       _prefsLoader = prefsLoader ?? SharedPreferences.getInstance;
+       _prefsLoader = prefsLoader ?? SharedPreferences.getInstance,
+       _executablePathProvider =
+           executablePathProvider ?? (() => Platform.resolvedExecutable);
 
   final GithubReleaseClient _client;
   final AppUpdateInstaller _installer;
   final Future<PackageInfo> Function() _packageInfoLoader;
   final Future<SharedPreferences> Function() _prefsLoader;
+  final String Function() _executablePathProvider;
+  @visibleForTesting
+  final bool? isWindowsOverride;
+  @visibleForTesting
+  final bool? isAndroidOverride;
 
-  bool get isSupported => _installer.isSupported;
+  bool get _isWindows => isWindowsOverride ?? (!kIsWeb && Platform.isWindows);
+  bool get _isAndroid => isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
+
+  bool get isSupported =>
+      isWindowsOverride != null || isAndroidOverride != null
+          ? (_isWindows || _isAndroid)
+          : _installer.isSupported;
 
   Future<AppUpdateCheckResult> checkForUpdate() async {
     final info = await _packageInfoLoader();
@@ -65,8 +81,8 @@ class AppUpdateService {
     final release = pool.first;
     final asset = await _client.resolvePlatformAsset(
       release,
-      android: !kIsWeb && Platform.isAndroid,
-      windows: !kIsWeb && Platform.isWindows,
+      android: _isAndroid,
+      windows: _isWindows,
     );
     if (asset == null) {
       return AppUpdateCheckResult(
@@ -81,7 +97,11 @@ class AppUpdateService {
     }
 
     final newer = VersionCompare.isNewer(release.versionLabel, currentVersion);
-    final rebuilt = await _isSameVersionNewerAsset(release.versionLabel, asset);
+    final rebuilt = await _isSameVersionNewerAsset(
+      release.versionLabel,
+      asset,
+      currentVersion: currentVersion,
+    );
     final updateAvailable = newer || rebuilt;
 
     return AppUpdateCheckResult(
@@ -90,6 +110,7 @@ class AppUpdateService {
       release: release,
       asset: asset,
       updateAvailable: updateAvailable,
+      isSameVersionRefresh: !newer && rebuilt,
       message: updateAvailable
           ? (newer
                 ? tr(
@@ -106,21 +127,18 @@ class AppUpdateService {
 
   Future<bool> _isSameVersionNewerAsset(
     String remoteVersion,
-    GithubReleaseAsset asset,
-  ) async {
-    if (VersionCompare.compare(
-          remoteVersion,
-          (await _packageInfoLoader()).version,
-        ) !=
-        0) {
+    GithubReleaseAsset asset, {
+    required String currentVersion,
+  }) async {
+    if (VersionCompare.compare(remoteVersion, currentVersion) != 0) {
       return false;
     }
     final updatedAt = asset.updatedAt;
     if (updatedAt == null) return false;
     final receipt = File(
-      p.join(p.dirname(Platform.resolvedExecutable), '.hub-installed-at'),
+      p.join(p.dirname(_executablePathProvider()), '.hub-installed-at'),
     );
-    final raw = Platform.isWindows
+    final raw = _isWindows
         ? (await receipt.exists() ? await receipt.readAsString() : null)
         : (await _prefsLoader()).getString(
             AppUpdateConstants.prefsLastAssetUpdatedAt,
@@ -158,7 +176,7 @@ class AppUpdateService {
     final release = check.release;
     final asset = check.asset;
     final current = await _packageInfoLoader();
-    if (!Platform.isWindows ||
+    if (!_isWindows ||
         release == null ||
         asset == null ||
         VersionCompare.compare(release.versionLabel, current.version) != 0) {
@@ -178,7 +196,8 @@ class AppUpdateService {
       'mcp_hub_zip_',
     );
     final file = File(p.join(temp.path, 'download.zip'));
-    late Directory source;
+    Directory? source;
+    Directory? extractRoot;
     try {
       await _client.downloadAsset(asset, file, onProgress: progress);
       if (await AppUpdateInstaller.digest(file) != expected) {
@@ -187,34 +206,53 @@ class AppUpdateService {
         );
       }
       source = await _installer.extractZip(file);
+      extractRoot = p.basename(source.parent.path).startsWith('mcp_hub_update_')
+          ? source.parent
+          : source;
     } finally {
-      await temp.delete(recursive: true);
-    }
-    for (final rel in [
-      'mcp_hub.exe',
-      'data/app.so',
-      'flutter_windows.dll',
-      'CodexTray-$version/CodexTweaks.Windows.exe',
-      'CodexTray-$version/codex-tweaks-backend.exe',
-    ]) {
-      final required = File(p.join(source.path, rel));
-      if (!await required.exists() || await required.length() == 0) {
-        throw const FormatException('Incomplete Windows payload');
+      if (await temp.exists()) {
+        await temp.delete(recursive: true);
       }
     }
-    if (repair &&
-        await AppUpdateInstaller.matchesPayload(
-          source,
-          File(Platform.resolvedExecutable).parent,
-        )) {
-      await source.delete(recursive: true);
-      return false;
+    try {
+      for (final rel in [
+        'mcp_hub.exe',
+        'data/app.so',
+        'flutter_windows.dll',
+        'CodexTray-$version/CodexTweaks.Windows.exe',
+        'CodexTray-$version/codex-tweaks-backend.exe',
+      ]) {
+        final required = File(p.join(source.path, rel));
+        if (!await required.exists() || await required.length() == 0) {
+          throw const FormatException('Incomplete Windows payload');
+        }
+      }
+      if (repair &&
+          await AppUpdateInstaller.matchesPayload(
+            source,
+            File(_executablePathProvider()).parent,
+          )) {
+        await _safeDeleteDir(extractRoot);
+        return false;
+      }
+      await _installer.applyWindowsZipUpdate(
+        source,
+        publishedAt: asset.updatedAt,
+      );
+      return true;
+    } catch (_) {
+      await _safeDeleteDir(extractRoot);
+      rethrow;
     }
-    await _installer.applyWindowsZipUpdate(
-      source,
-      publishedAt: asset.updatedAt,
-    );
-    return true;
+  }
+
+  Future<void> _safeDeleteDir(Directory? dir) async {
+    if (dir == null) return;
+    try {
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } catch (_) {}
   }
 
   /// 下载并安装；Windows 成功时进程会退出。
@@ -228,7 +266,7 @@ class AppUpdateService {
       throw StateError(tr('当前没有可安装的更新', 'No update is available to install'));
     }
 
-    if (!kIsWeb && Platform.isWindows) {
+    if (_isWindows) {
       await _windowsInstall(asset, release.versionLabel, false, onProgress);
       return;
     }
@@ -239,12 +277,25 @@ class AppUpdateService {
       await file.delete();
     }
 
-    await _client.downloadAsset(asset, file, onProgress: onProgress);
-
-    if (!kIsWeb && Platform.isAndroid) {
-      await _installer.installAndroidApk(file);
-      await markAssetInstalled(asset);
-      return;
+    try {
+      await _client.downloadAsset(asset, file, onProgress: onProgress);
+      if (_isAndroid) {
+        final expected = await _client.optionalChecksum(asset);
+        if (expected != null &&
+            await AppUpdateInstaller.digest(file) != expected) {
+          throw StateError(
+            tr('安装包 SHA-256 校验失败，已停止。', 'Installer SHA-256 mismatch.'),
+          );
+        }
+        await _installer.installAndroidApk(file);
+        await markAssetInstalled(asset);
+        return;
+      }
+    } catch (_) {
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+      rethrow;
     }
 
     throw UnsupportedError(

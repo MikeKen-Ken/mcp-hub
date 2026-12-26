@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import '../../common/app_locale.dart';
 import '../../models/mcp_server_entry.dart';
 import '../../services/mcp_paths.dart';
+import '../../webdav/zip_directory_codec.dart';
 import 'auto_backup_settings.dart';
 import 'config_backup_service.dart';
 
@@ -20,6 +21,7 @@ class AutoConfigBackupService extends ChangeNotifier {
     AutoBackupSettingsStore? settingsStore,
     DateTime Function()? now,
     this._defaultDirectory,
+    this.isWriteBusy,
     this.onAutoBackupLogged,
   }) : _backupService = backupService ?? ConfigBackupService(),
        _settingsStore = settingsStore ?? AutoBackupSettingsStore(),
@@ -32,6 +34,7 @@ class AutoConfigBackupService extends ChangeNotifier {
   final AutoBackupSettingsStore _settingsStore;
   final DateTime Function() _now;
   final String? _defaultDirectory;
+  final bool Function()? isWriteBusy;
   final void Function(ConfigBackupResult result, Duration duration)?
   onAutoBackupLogged;
 
@@ -90,7 +93,11 @@ class AutoConfigBackupService extends ChangeNotifier {
   }
 
   /// 立即生成备份，不受内容是否变化限制。
-  Future<ConfigBackupResult> backupNow({String? precomputedFingerprint}) async {
+  Future<ConfigBackupResult> backupNow({
+    String? precomputedFingerprint,
+    List<ZipSourceEntry>? precollectedEntries,
+    List<McpServerEntry>? precollectedServers,
+  }) async {
     if (_inFlight) {
       return ConfigBackupResult(
         ok: false,
@@ -121,13 +128,14 @@ class AutoConfigBackupService extends ChangeNotifier {
       await cleanupExpiredBackups(directoryPath);
       final at = _now();
       final zipPath = p.join(directoryPath, _autoFileName(at));
-      final servers = await _loadServers();
+      final servers = precollectedServers ?? await _loadServers();
       final fingerprint =
           precomputedFingerprint ?? await _safeComputeFingerprint(servers);
       final result = await _backupService.exportToZip(
         zipPath: zipPath,
         servers: servers,
         contentFingerprint: fingerprint,
+        precollectedEntries: precollectedEntries,
       );
       if (result.ok) {
         _lastContentFingerprint = fingerprint;
@@ -168,6 +176,15 @@ class AutoConfigBackupService extends ChangeNotifier {
         ),
       );
     }
+    if (isWriteBusy?.call() ?? false) {
+      return ConfigBackupResult(
+        ok: true,
+        message: tr(
+          '同步写入进行中，已延后本次自动备份',
+          'Sync write in progress; automatic backup deferred',
+        ),
+      );
+    }
     final directoryPath = effectiveDirectory;
     if (directoryPath == null || directoryPath.trim().isEmpty) {
       return ConfigBackupResult(
@@ -186,9 +203,14 @@ class AutoConfigBackupService extends ChangeNotifier {
 
     List<McpServerEntry> servers;
     String fingerprint;
+    List<ZipSourceEntry> entries;
     try {
       servers = await _loadServers();
-      fingerprint = await _backupService.contentFingerprint(servers: servers);
+      final collected = await _backupService.collectEntriesAndFingerprint(
+        servers: servers,
+      );
+      entries = collected.entries;
+      fingerprint = collected.fingerprint;
     } catch (error) {
       lastError = tr(
         '读取自动备份内容失败：$error',
@@ -214,7 +236,11 @@ class AutoConfigBackupService extends ChangeNotifier {
         ),
       );
     }
-    return backupNow(precomputedFingerprint: fingerprint);
+    return backupNow(
+      precomputedFingerprint: fingerprint,
+      precollectedEntries: entries,
+      precollectedServers: servers,
+    );
   }
 
   Future<void> _runScheduledBackup() async {

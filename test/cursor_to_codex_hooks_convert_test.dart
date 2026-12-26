@@ -182,6 +182,18 @@ void main() {
     );
     expect(relocated.unix, 'python3 ~/.codex/hooks/check.py');
     expect(relocated.windows, r'python3 "%USERPROFILE%\.codex\hooks\check.py"');
+
+    final tildeAgy = CursorToCodexHooksConverter.relocateHookCommand(
+      'node ~/.gemini/config/hooks/safety-guard.mjs',
+    );
+    expect(tildeAgy.unix, 'node ~/.codex/hooks/safety-guard.mjs');
+    expect(tildeAgy.windows, r'node "%USERPROFILE%\.codex\hooks\safety-guard.mjs"');
+
+    final envVarWin = CursorToCodexHooksConverter.relocateHookCommand(
+      r'node "%USERPROFILE%\.gemini\config\hooks\safety-guard.mjs"',
+    );
+    expect(envVarWin.unix, 'node "~/.codex/hooks/safety-guard.mjs"');
+    expect(envVarWin.windows, r'node "%USERPROFILE%\.codex\hooks\safety-guard.mjs"');
   });
 
   test('Antigravity UserPromptSubmit 与 SessionEnd 事件映射到 Codex', () async {
@@ -224,5 +236,121 @@ void main() {
     final hooks = decoded['hooks'] as Map<String, dynamic>;
     expect(hooks['UserPromptSubmit'], isNotEmpty);
     expect(hooks['SessionEnd'], isNotEmpty);
+  });
+
+  test('跳过 dangling-choice-guard、antigravityOnly 与 targets 不匹配的 Hook', () async {
+    final agyDir = Directory(p.join(temp.path, 'agy_filter'))..createSync();
+    final codexDir = Directory(p.join(temp.path, 'codex_filter'))..createSync();
+    await File(p.join(agyDir.path, 'hooks.json')).writeAsString(
+      jsonEncode({
+        'safety-guard': {
+          'enabled': true,
+          'PreToolUse': [
+            {
+              'matcher': 'run_command|read_file|view_file',
+              'hooks': [
+                {
+                  'type': 'command',
+                  'command': r'node "%USERPROFILE%\.gemini\config\hooks\safety-guard.mjs"',
+                },
+              ],
+            },
+          ],
+        },
+        'dangling-choice-guard': {
+          'enabled': true,
+          'Stop': [
+            {
+              'hooks': [
+                {'type': 'command', 'command': 'node ./hooks/dangling-choice-guard.mjs'},
+              ],
+            },
+          ],
+        },
+        'custom-agy-only': {
+          'enabled': true,
+          'antigravityOnly': true,
+          'Stop': [
+            {
+              'hooks': [
+                {'type': 'command', 'command': 'node ./hooks/custom.mjs'},
+              ],
+            },
+          ],
+        },
+        'cursor-only': {
+          'enabled': true,
+          'targets': ['cursor'],
+          'Stop': [
+            {
+              'hooks': [
+                {'type': 'command', 'command': 'node ./hooks/cursor-only.mjs'},
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    final result = await const CursorToCodexHooksConverter().convertAll(
+      cursor: CursorHooksLayout(configDirectory: agyDir.path),
+      codex: CursorHooksLayout(configDirectory: codexDir.path),
+    );
+
+    expect(result.convertedHooks, 1);
+    expect(
+      result.skippedEvents,
+      containsAll([
+        'dangling-choice-guard(antigravity-only)',
+        'custom-agy-only(antigravity-only)',
+        'cursor-only(target-filtered)',
+      ]),
+    );
+    final decoded =
+        jsonDecode(
+              await File(p.join(codexDir.path, 'hooks.json')).readAsString(),
+            )
+            as Map<String, dynamic>;
+    final hooks = decoded['hooks'] as Map<String, dynamic>;
+    expect(hooks.containsKey('Stop'), isFalse);
+    final pre = (hooks['PreToolUse'] as List).single as Map<String, dynamic>;
+    expect(pre['matcher'], 'Bash|Read');
+    final handler = (pre['hooks'] as List).single as Map<String, dynamic>;
+    expect(handler['statusMessage'], 'safety-guard.mjs');
+  });
+
+  test('Codex hooks.json 二次转换内容未变化时不重写 mtime', () async {
+    final agyDir = Directory(p.join(temp.path, 'agy_idem'))..createSync();
+    final codexDir = Directory(p.join(temp.path, 'codex_idem'))..createSync();
+    await File(p.join(agyDir.path, 'hooks.json')).writeAsString(
+      jsonEncode({
+        'safety-guard': {
+          'enabled': true,
+          'PreToolUse': [
+            {
+              'matcher': 'run_command',
+              'hooks': [
+                {'type': 'command', 'command': 'node ./hooks/safety-guard.mjs'},
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    const converter = CursorToCodexHooksConverter();
+    await converter.convertAll(
+      cursor: CursorHooksLayout(configDirectory: agyDir.path),
+      codex: CursorHooksLayout(configDirectory: codexDir.path),
+    );
+    final outFile = File(p.join(codexDir.path, 'hooks.json'));
+    final fixed = DateTime.utc(2025, 1, 2, 3, 4, 5);
+    await outFile.setLastModified(fixed);
+
+    await converter.convertAll(
+      cursor: CursorHooksLayout(configDirectory: agyDir.path),
+      codex: CursorHooksLayout(configDirectory: codexDir.path),
+    );
+    expect((await outFile.lastModified()).toUtc(), fixed);
   });
 }

@@ -90,11 +90,13 @@ class _SyncIgnorePattern {
     required this.regex,
     required this.directoryOnly,
     required this.anchored,
+    required this.negated,
   });
 
   final RegExp regex;
   final bool directoryOnly;
   final bool anchored;
+  final bool negated;
 
   bool matches(String relPosix, {required bool isDirectory}) {
     if (directoryOnly && !isDirectory) return false;
@@ -120,6 +122,15 @@ class SyncIgnoreRules {
       if (line.isEmpty || line.startsWith('#')) continue;
       line = line.replaceAll('\\', '/');
 
+      var negated = false;
+      if (line.startsWith('/!')) {
+        line = line.substring(1);
+      } else if (line.startsWith('!')) {
+        negated = true;
+        line = line.substring(1);
+      }
+      if (line.isEmpty) continue;
+
       var directoryOnly = false;
       if (line.endsWith('/')) {
         directoryOnly = true;
@@ -128,6 +139,12 @@ class SyncIgnoreRules {
       if (line.isEmpty) continue;
 
       var anchored = false;
+      if (line.startsWith('./')) {
+        anchored = true;
+        while (line.startsWith('./')) {
+          line = line.substring(2);
+        }
+      }
       if (line.startsWith('/')) {
         anchored = true;
         line = line.replaceFirst(RegExp(r'^/+'), '');
@@ -141,6 +158,7 @@ class SyncIgnoreRules {
           regex: _globToRegExp(line),
           directoryOnly: directoryOnly,
           anchored: anchored,
+          negated: negated,
         ),
       );
     }
@@ -167,21 +185,25 @@ class SyncIgnoreRules {
     }
   }
 
-  bool matches(String relPosix, {required bool isDirectory}) {
-    if (_patterns.isEmpty || relPosix.isEmpty) return false;
+  bool matches(String relPosix, {required bool isDirectory}) =>
+      matchResult(relPosix, isDirectory: isDirectory) ?? false;
+
+  bool? matchResult(String relPosix, {required bool isDirectory}) {
+    if (_patterns.isEmpty || relPosix.isEmpty) return null;
     final normalized = relPosix
         .replaceAll('\\', '/')
         .replaceAll(RegExp(r'^/+|/+$'), '');
-    if (normalized.isEmpty) return false;
+    if (normalized.isEmpty) return null;
     if (p.posix.basename(normalized) == SyncPackFilter.ignoreFileName) {
       return false;
     }
+    bool? result;
     for (final pattern in _patterns) {
       if (pattern.matches(normalized, isDirectory: isDirectory)) {
-        return true;
+        result = !pattern.negated;
       }
     }
-    return false;
+    return result;
   }
 
   static RegExp _globToRegExp(String pattern) {
@@ -252,6 +274,13 @@ class SyncIgnoreScope {
     ]);
   }
 
+  /// Merges rules from another scope evaluated after `this` scope.
+  SyncIgnoreScope mergeWith(SyncIgnoreScope other) {
+    if (_layers.isEmpty) return other;
+    if (other._layers.isEmpty) return this;
+    return SyncIgnoreScope._([..._layers, ...other._layers]);
+  }
+
   bool matches(String entryRelPosix, {required bool isDirectory}) {
     if (_layers.isEmpty) return false;
     final normalized = entryRelPosix
@@ -261,14 +290,16 @@ class SyncIgnoreScope {
     if (p.posix.basename(normalized) == SyncPackFilter.ignoreFileName) {
       return false;
     }
+    var ignored = false;
     for (final layer in _layers) {
       final subRel = _relativeBelow(normalized, layer.baseRelPosix);
       if (subRel == null) continue;
-      if (layer.rules.matches(subRel, isDirectory: isDirectory)) {
-        return true;
+      final hit = layer.rules.matchResult(subRel, isDirectory: isDirectory);
+      if (hit != null) {
+        ignored = hit;
       }
     }
-    return false;
+    return ignored;
   }
 
   static String? _relativeBelow(String entryRelPosix, String baseRelPosix) {

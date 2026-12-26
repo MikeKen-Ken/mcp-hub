@@ -146,7 +146,40 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                   style: theme.textTheme.bodySmall,
                 ),
               )
-            else
+            else ...[
+              Row(
+                children: [
+                  Text(
+                    tr(
+                      '已选 ${pluginSync.selectedDirNames.length} / ${pluginSync.plugins.length}',
+                      '${pluginSync.selectedDirNames.length} / ${pluginSync.plugins.length} selected',
+                    ),
+                    style: theme.textTheme.labelSmall,
+                  ),
+                  const Spacer(),
+                  TextButton(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            final allSelected =
+                                pluginSync.selectedDirNames.length ==
+                                pluginSync.plugins.length;
+                            for (final plugin in pluginSync.plugins) {
+                              await pluginSync.setPluginSelected(
+                                plugin.dirName,
+                                !allSelected,
+                              );
+                            }
+                          },
+                    child: Text(
+                      pluginSync.selectedDirNames.length ==
+                              pluginSync.plugins.length
+                          ? tr('取消全选', 'Deselect all')
+                          : tr('全选', 'Select all'),
+                    ),
+                  ),
+                ],
+              ),
               Material(
                 color: scheme.surfaceContainerLowest,
                 clipBehavior: Clip.antiAlias,
@@ -206,6 +239,7 @@ class AntigravityPluginsSyncCard extends StatelessWidget {
                 ),
                 ),
               ),
+            ],
             const SizedBox(height: 10),
             Wrap(
               spacing: 6,

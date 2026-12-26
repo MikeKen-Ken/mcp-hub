@@ -20,42 +20,42 @@ void main() {
       return f;
     }
 
-    test('scans extra skills across targets, ignores dot dirs and kebab matches', () async {
+    test('scans extra skills across targets and ignores dot dirs', () async {
+      final sourceDir = p.join(temp.path, 'agy');
       final cursorDir = p.join(temp.path, 'cursor');
-      final agyDir = p.join(temp.path, 'agy');
-      final dshDir = p.join(temp.path, 'dsh');
-      final wbDir = p.join(temp.path, 'wb');
+      final codexDir = p.join(temp.path, 'codex');
+      final openCodeDir = p.join(temp.path, 'opencode');
       final codexCacheDir = p.join(temp.path, 'cache', 'codex');
 
-      file('cursor/alpha/SKILL.md', '---\nname: alpha\ndescription: Alpha\n---\n');
-      file('cursor/My Skill/SKILL.md', '# My Skill\n');
+      file('agy/alpha/SKILL.md', '---\nname: alpha\ndescription: Alpha\n---\n');
+      file('agy/My Skill/SKILL.md', '# My Skill\n');
 
-      // Converted versions that match Cursor should NOT be reported.
-      file('agy/alpha/SKILL.md', 'ok');
-      file('agy/my-skill/SKILL.md', 'ok');
-      file('dsh/alpha/SKILL.md', 'ok');
-      file('dsh/My Skill/SKILL.md', 'ok');
+      // Matching skills should NOT be reported.
+      file('cursor/alpha/SKILL.md', 'ok');
+      file('cursor/My Skill/SKILL.md', 'ok');
+      file('codex/alpha/SKILL.md', 'ok');
+      file('opencode/alpha/SKILL.md', 'ok');
 
       // Dot directories must be ignored.
-      file('dsh/.system/SKILL.md', 'system');
+      file('codex/.system/SKILL.md', 'system');
 
       // Real extras across multiple targets.
       file(
-        'dsh/old-skill/SKILL.md',
+        'codex/old-skill/SKILL.md',
         '---\nname: old-skill\ndescription: Old leftover skill\n---\n',
       );
-      file('wb/old-skill/SKILL.md', 'old');
-      file('wb/marketplace-skill/SKILL.md', 'keep');
+      file('opencode/old-skill/SKILL.md', 'old');
+      file('opencode/marketplace-skill/SKILL.md', 'keep');
 
       // Obsolete codex cache.
       file('cache/codex/legacy/SKILL.md', 'legacy');
 
       final scan = await cleaner.scan(
-        cursorSkillsDir: cursorDir,
+        cursorSkillsDir: sourceDir,
         targetSkillDirs: {
-          SkillTarget.antigravity: agyDir,
-          SkillTarget.deepSeekHarness: dshDir,
-          SkillTarget.workBuddy: wbDir,
+          SkillTarget.cursor: cursorDir,
+          SkillTarget.codex: codexDir,
+          SkillTarget.openCode: openCodeDir,
         },
         obsoleteCodexCacheDir: codexCacheDir,
       );
@@ -70,28 +70,28 @@ void main() {
       final old = scan.entries.firstWhere((e) => e.name == 'old-skill');
       expect(old.description, 'Old leftover skill');
       expect(old.locations.map((l) => l.target).toList(), [
-        SkillTarget.deepSeekHarness,
-        SkillTarget.workBuddy,
+        SkillTarget.codex,
+        SkillTarget.openCode,
       ]);
     });
 
     test('deleteSelected deletes only checked skills and obsolete codex cache', () async {
-      final cursorDir = p.join(temp.path, 'cursor');
-      final dshDir = p.join(temp.path, 'dsh');
-      final wbDir = p.join(temp.path, 'wb');
+      final sourceDir = p.join(temp.path, 'agy');
+      final codexDir = p.join(temp.path, 'codex');
+      final openCodeDir = p.join(temp.path, 'opencode');
       final codexCacheDir = p.join(temp.path, 'cache', 'codex');
 
-      file('cursor/alpha/SKILL.md', 'ok');
-      file('dsh/old-skill/SKILL.md', 'old');
-      file('wb/old-skill/SKILL.md', 'old');
-      file('wb/marketplace-skill/SKILL.md', 'keep');
+      file('agy/alpha/SKILL.md', 'ok');
+      file('codex/old-skill/SKILL.md', 'old');
+      file('opencode/old-skill/SKILL.md', 'old');
+      file('opencode/marketplace-skill/SKILL.md', 'keep');
       file('cache/codex/legacy/SKILL.md', 'legacy');
 
       final scan = await cleaner.scan(
-        cursorSkillsDir: cursorDir,
+        cursorSkillsDir: sourceDir,
         targetSkillDirs: {
-          SkillTarget.deepSeekHarness: dshDir,
-          SkillTarget.workBuddy: wbDir,
+          SkillTarget.codex: codexDir,
+          SkillTarget.openCode: openCodeDir,
         },
         obsoleteCodexCacheDir: codexCacheDir,
       );
@@ -107,9 +107,9 @@ void main() {
       expect(result.deletedDirectoryCount, 2);
       expect(result.deletedObsoleteCodexCache, isTrue);
 
-      expect(Directory(p.join(dshDir, 'old-skill')).existsSync(), isFalse);
-      expect(Directory(p.join(wbDir, 'old-skill')).existsSync(), isFalse);
-      expect(Directory(p.join(wbDir, 'marketplace-skill')).existsSync(), isTrue);
+      expect(Directory(p.join(codexDir, 'old-skill')).existsSync(), isFalse);
+      expect(Directory(p.join(openCodeDir, 'old-skill')).existsSync(), isFalse);
+      expect(Directory(p.join(openCodeDir, 'marketplace-skill')).existsSync(), isTrue);
       expect(Directory(codexCacheDir).existsSync(), isFalse);
     });
   });

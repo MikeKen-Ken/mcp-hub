@@ -1,10 +1,4 @@
 import 'dart:async';
-import 'package:shared_preferences/shared_preferences.dart';
-import '../features/hub_configuration/portable_sync.dart';
-import '../features/hub_configuration/tray_settings.dart';
-import '../features/hub_configuration/portable_settings.dart';
-import '../features/hub_configuration/client_resources.dart';
-import '../features/codex_tweaks/codex_tweaks_sync.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -23,6 +17,7 @@ import '../features/operation_logs/operation_logs.dart';
 import '../features/skill_sync/skill_sync.dart';
 import '../features/sync_status/sync_status.dart';
 import 'hub_maintenance_actions.dart';
+import 'hub_portable_sync_coordinator.dart';
 import '../models/mcp_server_entry.dart';
 import '../models/mcp_transport.dart';
 import '../services/hub_mcp_constants.dart';
@@ -82,6 +77,10 @@ class HubController extends ChangeNotifier {
       versionStore: _packageVersions,
       syncStateStore: _packageSyncStates,
       attemptStore: syncAttempts,
+      isExternalSyncBusy: () =>
+          hubConfiguration.busy ||
+          skillSync.status == SkillSyncStatus.syncing ||
+          antigravityPlugins.status == SkillSyncStatus.syncing,
       onAutoSyncLogged:
           ({
             required action,
@@ -130,43 +129,27 @@ class HubController extends ChangeNotifier {
       webDav: webDavSync,
       skillSync: skillSync,
       antigravityPlugins: antigravityPlugins,
-      portable: (upload, base) async {
-        final root = CodexTweaksSync.windowsRoot();
-        final detected = root != null && await TraySettings.installed();
-        final settings = PortableSettings(p.dirname(McpPaths.hubDataRoot!));
-        final prefs = await SharedPreferences.getInstance();
-        return PortableSync(
-          transfer: _zipTransfer,
-          clients: ClientResources.desktop(
-            skipCodex: root != null && !detected,
-          ),
-          hasCodex: () async => detected,
-          tweaks: root == null
-              ? null
-              : CodexTweaksSync(root, transfer: _zipTransfer),
-          capture: () async => {
-            'ui': PortableSettings.exportUi(prefs, autoConfigBackup.settings),
-            'servers': settings.exportServers(_servers),
-          },
-          restore: (data) async {
-            if (data['servers'] is Map) {
-              final next = settings.restoreServers(_servers, data['servers']);
-              await _catalogStore.save(next);
-              _servers = next;
-              notifyListeners();
-            }
-            if (data['ui'] is Map) {
-              final updated = await PortableSettings.restoreUi(
-                prefs,
-                data['ui'],
-                autoConfigBackup.settings,
-              );
-              await autoConfigBackup.updateSettings(updated);
-              await antigravityPlugins.initialize();
-            }
-          },
-        ).run(webDavConfig, upload, base);
-      },
+      portable: (upload, base) => HubPortableSyncCoordinator(
+        zipTransfer: _zipTransfer,
+        autoConfigBackup: autoConfigBackup,
+        antigravityPlugins: antigravityPlugins,
+        getWebDavConfig: () => webDavConfig,
+        getServers: () => _servers,
+        setServers: (next) => _servers = next,
+        saveCatalog: _catalogStore.save,
+        repairWorkingDirectories: _repairInvalidWorkingDirectories,
+        refreshGitManagedFlags: _refreshGitManagedFlags,
+        refreshClientStatus: refreshClientStatus,
+        autoStartEnabledServers: autoStartEnabledServers,
+        consumeDeferredAutoStart: () {
+          final value = _deferredAutoStartAfterDownload;
+          _deferredAutoStartAfterDownload = false;
+          return value;
+        },
+        isDisposed: () => _disposed,
+        isShuttingDown: () => _shuttingDown,
+        notify: _notify,
+      ).run(upload, base),
       ensureReady: _ensureWebDavReadyForManualSync,
       currentMessage: () => _lastMessage,
       setMessage: (message) => _lastMessage = message,
@@ -188,6 +171,7 @@ class HubController extends ChangeNotifier {
     autoConfigBackup = AutoConfigBackupService(
       backupService: configBackup,
       loadServers: () async => List<McpServerEntry>.from(_servers),
+      isWriteBusy: () => isSyncBusy,
       onAutoBackupLogged: (result, duration) {
         unawaited(
           _logRecorder.recordBackup(
@@ -216,6 +200,12 @@ class HubController extends ChangeNotifier {
   final bool _ownsOperationLogs;
   final _uuid = const Uuid();
 
+  bool _lastSetEnabledOk = true;
+  bool get lastSetEnabledOk => _lastSetEnabledOk;
+  bool _lastUpdateAllOk = true;
+  bool get lastUpdateAllOk => _lastUpdateAllOk;
+  bool _deferredAutoStartAfterDownload = false;
+
   late final OperationLogStore operationLogs;
   late final OperationLogRecorder _logRecorder;
   late final HubMcpHost hubMcpHost;
@@ -239,6 +229,7 @@ class HubController extends ChangeNotifier {
   WebDavConfig webDavConfig = WebDavConfig.empty;
   bool _loading;
   bool _disposed = false;
+  bool _shuttingDown = false;
   String? _lastMessage;
   final Map<AgentPlatformId, McpClientAlignReport?> _clientAlignReports = {};
   final Map<String, bool> _gitManaged = {};
@@ -296,20 +287,26 @@ class HubController extends ChangeNotifier {
 
   bool get hasUpdatableServers => _servers.any((s) => isGitManaged(s.id));
 
-  void _onProcessStateChanged() => notifyListeners();
-
-  void _onHostChanged() {
-    _syncBuiltInUrl();
-    notifyListeners();
+  void _notify() {
+    if (!_disposed) notifyListeners();
   }
 
-  void _onWebDavChanged() => notifyListeners();
+  void _onProcessStateChanged() => _notify();
 
-  void _onHubConfigurationChanged() => notifyListeners();
+  void _onHostChanged() {
+    if (_disposed) return;
+    _syncBuiltInUrl();
+    _notify();
+  }
 
-  void _onAntigravityPluginsChanged() => notifyListeners();
+  void _onWebDavChanged() => _notify();
+
+  void _onHubConfigurationChanged() => _notify();
+
+  void _onAntigravityPluginsChanged() => _notify();
 
   void _onSkillSyncChanged() {
+    if (_disposed) return;
     final status = skillSync.status;
     final finished =
         _skillSyncStatus == SkillSyncStatus.syncing &&
@@ -319,49 +316,72 @@ class HubController extends ChangeNotifier {
     if (finished) unawaited(refreshCursorItemCounts());
   }
 
-  void _onAutoConfigBackupChanged() => notifyListeners();
+  void _onAutoConfigBackupChanged() => _notify();
 
-  void _onChangeDiffChanged() => notifyListeners();
+  void _onChangeDiffChanged() => _notify();
 
-  void _onOperationLogsChanged() => notifyListeners();
+  void _onOperationLogsChanged() => _notify();
 
   Future<void> load() async {
     _loading = true;
     notifyListeners();
-    await operationLogs.load();
-    webDavConfig = await _webDavConfigStore.load();
-    _servers = await _catalogStore.load();
-    await _packageVersions.load();
-    await _packageSyncStates.load();
-    await syncAttempts.load();
-    webDavSync.hydrateCatalogUploadedAt(
-      _packageVersions.get(PackageVersionStore.catalogKey),
-    );
-    skillSync.hydratePackageUploadedAt(_packageVersions.snapshot());
-    antigravityPlugins.hydrateUploadedAt(
-      _packageVersions.get(PackageVersionStore.antigravityPluginsKey),
-    );
-    await antigravityPlugins.initialize();
-    await webDavSync.seedCatalogUploadedAtIfMissing();
-    await _ensureBuiltInHubMcp();
-    await _repairInvalidWorkingDirectories();
-    await _migrateAutoStartForEnabledServers();
-    await _refreshGitManagedFlags();
-    await refreshCursorItemCounts(notify: false);
-    _loading = false;
-    notifyListeners();
-    await refreshClientStatus();
-    await _syncHubMcpHost();
-    await autoStartEnabledServers();
-    await autoConfigBackup.initialize();
-    unawaited(_exportPlatformFormats());
-    unawaited(changeDiff.refreshUncommittedBadge());
-    if (webDavConfig.enabled &&
-        webDavConfig.autoPull &&
-        webDavConfig.isConfigured) {
-      unawaited(webDavSync.mergeNow(automatic: true));
+    try {
+      final loaded = await Future.wait<dynamic>([
+        operationLogs.load(),
+        _webDavConfigStore.load(),
+        _catalogStore.load(),
+        _packageVersions.load(),
+        _packageSyncStates.load(),
+        syncAttempts.load(),
+        webDavSync.loadPendingTombstones(),
+      ]);
+      webDavConfig = loaded[1] as WebDavConfig;
+      _servers = loaded[2] as List<McpServerEntry>;
+      webDavSync.hydrateCatalogUploadedAt(
+        _packageVersions.get(PackageVersionStore.catalogKey),
+      );
+      skillSync.hydratePackageUploadedAt(_packageVersions.snapshot());
+      antigravityPlugins.hydrateUploadedAt(
+        _packageVersions.get(PackageVersionStore.antigravityPluginsKey),
+      );
+      await antigravityPlugins.initialize();
+      await webDavSync.seedCatalogUploadedAtIfMissing();
+      await _ensureBuiltInHubMcp();
+      await _repairInvalidWorkingDirectories();
+      await _migrateAutoStartForEnabledServers();
+      await _refreshGitManagedFlags();
+      await refreshCursorItemCounts(notify: false, refreshPlugins: false);
+      _loading = false;
+      _notify();
+      if (_disposed || _shuttingDown) return;
+      await refreshClientStatus();
+      if (_disposed || _shuttingDown) return;
+      await _syncHubMcpHost();
+      if (_disposed || _shuttingDown) return;
+      await autoStartEnabledServers();
+      if (_disposed || _shuttingDown) return;
+      await autoConfigBackup.initialize();
+      if (_disposed || _shuttingDown) return;
+      unawaited(_exportPlatformFormats());
+      unawaited(changeDiff.refreshUncommittedBadge());
+      if (webDavConfig.enabled &&
+          webDavConfig.autoPull &&
+          webDavConfig.isConfigured) {
+        unawaited(webDavSync.mergeNow(automatic: true));
+      }
+      await webDavSync.startPolling();
+    } catch (error) {
+      _lastMessage = tr(
+        '启动加载失败：$error',
+        'Startup load failed: $error',
+      );
+      debugPrint('HubController.load failed: $error');
+    } finally {
+      if (_loading && !_disposed) {
+        _loading = false;
+        notifyListeners();
+      }
     }
-    await webDavSync.startPolling();
   }
 
   /// 旧目录里「已启用但 autoStart=false」会导致不启动；迁移为一致标记。
@@ -382,18 +402,20 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> _refreshGitManagedFlags() async {
-    final next = <String, bool>{};
-    for (final server in _servers) {
-      next[server.id] = await _repoService.isHubGitCheckout(server.localPath);
-    }
+    final results = await Future.wait([
+      for (final server in _servers)
+        _repoService
+            .isHubGitCheckout(server.localPath)
+            .then((managed) => MapEntry(server.id, managed)),
+    ]);
     _gitManaged
       ..clear()
-      ..addAll(next);
+      ..addEntries(results);
   }
 
   /// 客户端会直接使用目录中的 cwd；失效目录会令 Windows 无法创建 stdio
   /// 进程。优先回退到已存在的本地仓库，否则清空 cwd 让客户端继承自身目录。
-  Future<void> _repairInvalidWorkingDirectories() async {
+  Future<bool> _repairInvalidWorkingDirectories({bool persist = true}) async {
     var changed = false;
     final next = <McpServerEntry>[];
     for (final server in _servers) {
@@ -414,26 +436,70 @@ class HubController extends ChangeNotifier {
             : server.copyWith(cwd: resolved),
       );
     }
-    if (!changed) return;
+    if (!changed) return false;
     _servers = next;
-    await _persist(scheduleRemote: false);
+    if (persist) {
+      await _persist(scheduleRemote: false);
+    }
+    return true;
   }
 
   Future<void> _applySyncDocument(CatalogSyncDocument doc) async {
+    final prevExec = {
+      for (final s in _servers)
+        s.id: (
+          transport: s.transport,
+          command: s.command,
+          args: List<String>.from(s.args),
+          url: s.url,
+          enabled: s.enabled,
+        ),
+    };
     _servers = CatalogSyncMapper.applyDocument(local: _servers, doc: doc);
     await _ensureBuiltInHubMcp(persist: false);
     await _repairInvalidWorkingDirectories();
     await _catalogStore.save(_servers);
     await _refreshGitManagedFlags();
-    _lastMessage = tr(
-      '已从 WebDAV 合并清单（共 ${doc.servers.length} 个 MCP）',
-      'Merged catalog from WebDAV (${doc.servers.length} MCPs)',
-    );
+    final changedExecIds = <String>{};
+    for (final s in _servers) {
+      if (s.builtIn || !s.shouldAutoStartByHub) continue;
+      final prev = prevExec[s.id];
+      if (prev == null) {
+        changedExecIds.add(s.id);
+        continue;
+      }
+      if (prev.transport != s.transport ||
+          prev.command != s.command ||
+          prev.url != s.url ||
+          !listEquals(prev.args, s.args)) {
+        changedExecIds.add(s.id);
+      }
+    }
+    final isAutoPull = webDavSync.isAutomaticPullInFlight;
+    if (isAutoPull && changedExecIds.isNotEmpty) {
+      final joined = changedExecIds.join('、');
+      _lastMessage = tr(
+        '已从 WebDAV 合并清单（共 ${doc.servers.length} 个 MCP）；'
+            '以下服务的命令或端点已变更，自动同步未重启它们，请核对后手动重启：$joined',
+        'Merged catalog from WebDAV (${doc.servers.length} MCPs); '
+            'command/URL changed for $joined — skipped auto-restart, please review and restart manually.',
+      );
+    } else {
+      _lastMessage = tr(
+        '已从 WebDAV 合并清单（共 ${doc.servers.length} 个 MCP）',
+        'Merged catalog from WebDAV (${doc.servers.length} MCPs)',
+      );
+    }
     notifyListeners();
     await refreshClientStatus();
     // 批量下载仍需恢复开关和路径，避免按旧开关提前执行刚下载的命令。
-    if (hubConfiguration.downloading) return;
-    await autoStartEnabledServers();
+    if (hubConfiguration.downloading) {
+      _deferredAutoStartAfterDownload = true;
+      return;
+    }
+    await autoStartEnabledServers(
+      excludeIds: isAutoPull ? changedExecIds : const {},
+    );
   }
 
   Future<void> _ensureBuiltInHubMcp({bool persist = true}) async {
@@ -452,20 +518,29 @@ class HubController extends ChangeNotifier {
       updatedAt: DateTime.now().millisecondsSinceEpoch,
     );
 
+    var changed = false;
     if (index < 0) {
       _servers = [builtIn, ..._servers];
+      changed = true;
     } else {
       final existing = _servers[index];
-      _servers = [..._servers];
-      _servers[index] = existing.copyWith(
-        name: AppBrand.displayName,
-        transport: McpTransport.http,
-        url: hubEndpointUrl,
-        builtIn: true,
-        notes: builtIn.notes,
-      );
+      if (existing.name != AppBrand.displayName ||
+          existing.transport != McpTransport.http ||
+          existing.url != hubEndpointUrl ||
+          !existing.builtIn ||
+          existing.notes != builtIn.notes) {
+        _servers = [..._servers];
+        _servers[index] = existing.copyWith(
+          name: AppBrand.displayName,
+          transport: McpTransport.http,
+          url: hubEndpointUrl,
+          builtIn: true,
+          notes: builtIn.notes,
+        );
+        changed = true;
+      }
     }
-    if (persist) await _persist(scheduleRemote: false);
+    if (persist && changed) await _persist(scheduleRemote: false);
   }
 
   void _syncBuiltInUrl() {
@@ -493,24 +568,33 @@ class HubController extends ChangeNotifier {
     for (final platform in AgentPlatforms.mcpConfigurable) {
       _clientAlignReports[platform.id] = null;
     }
-    notifyListeners();
-    for (final platform in AgentPlatforms.mcpConfigurable) {
-      _clientAlignReports[platform.id] =
-          await McpClientConfigurator.diagnoseAll(
-            platform.id,
-            servers: _servers,
-          );
+    _notify();
+    final results = await Future.wait([
+      for (final platform in AgentPlatforms.mcpConfigurable)
+        McpClientConfigurator.diagnoseAll(
+          platform.id,
+          servers: _servers,
+        ).then((report) => MapEntry(platform.id, report)),
+    ]);
+    if (_disposed) return;
+    for (final entry in results) {
+      _clientAlignReports[entry.key] = entry.value;
     }
-    await refreshCursorItemCounts();
+    await refreshCursorItemCounts(refreshPlugins: false);
   }
 
-  /// Re-read Cursor's installed MCP / Skill / Command / Rule / Hook counts.
-  Future<void> refreshCursorItemCounts({bool notify = true}) async {
+  /// Re-read Antigravity's installed MCP / Skill / Command / Rule / Hook counts.
+  Future<void> refreshCursorItemCounts({
+    bool notify = true,
+    bool refreshPlugins = true,
+  }) async {
     if (_disposed) return;
     try {
-      cursorItemCounts = _cursorItemCounter.loadSync();
+      cursorItemCounts = await _cursorItemCounter.load();
     } catch (_) {}
-    await antigravityPlugins.refreshLocalPlugins();
+    if (refreshPlugins) {
+      await antigravityPlugins.refreshLocalPlugins(notify: false);
+    }
     if (_disposed) return;
     if (notify) {
       notifyListeners();
@@ -522,10 +606,17 @@ class HubController extends ChangeNotifier {
 
   /// 已启用且有启动命令的 MCP 在 Hub 启动时自动拉起。
   /// 不再依赖单独的 autoStart 开关，避免「已启用却不启动」。
-  Future<void> autoStartEnabledServers() async {
-    for (final server in _servers) {
-      if (!server.shouldAutoStartByHub) continue;
-      await _processManager.start(server);
+  Future<void> autoStartEnabledServers({Set<String> excludeIds = const {}}) async {
+    if (_shuttingDown) return;
+    final eligible = [
+      for (final server in _servers)
+        if (!excludeIds.contains(server.id) && server.shouldAutoStartByHub)
+          server,
+    ];
+    if (eligible.isNotEmpty) {
+      await Future.wait([
+        for (final server in eligible) _processManager.start(server),
+      ]);
     }
     notifyListeners();
   }
@@ -543,7 +634,7 @@ class HubController extends ChangeNotifier {
           ? true
           : current.autoStart,
     );
-    await _persist();
+    await _persist(scheduleRemote: false);
     if (id == HubMcpConstants.serverKey) {
       await _syncHubMcpHost();
     } else if (_servers[index].canHubStartProcess) {
@@ -555,15 +646,16 @@ class HubController extends ChangeNotifier {
     }
     notifyListeners();
     final sync = await configureAllClients(log: false);
+    _lastSetEnabledOk = sync.ok;
     if (sync.ok) {
       _lastMessage = enabled
           ? tr(
-              '已启用 $id 并同步到 Cursor / Codex / OpenCode',
-              'Enabled $id and synced to Cursor / Codex / OpenCode',
+              '已启用 $id 并同步到已登记客户端',
+              'Enabled $id and synced to registered clients',
             )
           : tr(
-              '已停用 $id 并同步到 Cursor / Codex / OpenCode',
-              'Disabled $id and synced to Cursor / Codex / OpenCode',
+              '已停用 $id 并同步到已登记客户端',
+              'Disabled $id and synced to registered clients',
             );
       notifyListeners();
     }
@@ -767,6 +859,7 @@ class HubController extends ChangeNotifier {
         .where((s) => !s.builtIn && isGitManaged(s.id))
         .toList();
     if (withPath.isEmpty) {
+      _lastUpdateAllOk = true;
       _lastMessage = tr('暂无可更新的本地仓库', 'No local repositories can be updated');
       notifyListeners();
       return;
@@ -788,6 +881,7 @@ class HubController extends ChangeNotifier {
       }
       lines.add(line);
     }
+    _lastUpdateAllOk = failCount == 0;
     final summary = failCount == 0
         ? tr('已更新 ${lines.length} 个仓库', 'Updated ${lines.length} repositories')
         : tr(
@@ -820,7 +914,7 @@ class HubController extends ChangeNotifier {
         break;
       }
     }
-    await _processManager.stop(id);
+    await _processManager.removeState(id);
 
     String? deleteMsg;
     final path = server?.localPath;
@@ -844,7 +938,7 @@ class HubController extends ChangeNotifier {
       }
     }
 
-    webDavSync.rememberTombstone(id);
+    await webDavSync.rememberTombstoneAndPersist(id);
     _servers = _servers.where((s) => s.id != id).toList();
     await _persist();
     await _refreshGitManagedFlags();
@@ -1083,18 +1177,19 @@ class HubController extends ChangeNotifier {
     return skillSync.peekRemoteUploadedAt(resource);
   }
 
-  Future<void> syncWebDavNow() async {
-    final action = tr('同步 MCP 清单（合并并上传）', 'Sync MCP catalog (merge & upload)');
+  Future<void> _runCatalogSyncLogged({
+    required String action,
+    required Future<void> Function() run,
+    required String Function() successMessage,
+    required String Function(String error) failureMessage,
+  }) async {
     if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
     final sw = Stopwatch()..start();
-    await webDavSync.syncNow();
+    await run();
     final ok = webDavSync.status == CatalogSyncStatus.success;
     _lastMessage = ok
-        ? tr('WebDAV 合并与上传完成', 'WebDAV merge and upload complete')
-        : tr(
-            '合并/上传失败：${webDavSync.lastError ?? tr('未知错误', 'Unknown error')}',
-            'Merge/upload failed: ${webDavSync.lastError ?? 'Unknown error'}',
-          );
+        ? successMessage()
+        : failureMessage(webDavSync.lastError ?? tr('未知错误', 'Unknown error'));
     await _logRecorder.recordWebDavCatalog(
       action: action,
       ok: ok,
@@ -1102,97 +1197,61 @@ class HubController extends ChangeNotifier {
       durationMs: sw.elapsedMilliseconds,
     );
     unawaited(changeDiff.refreshUncommittedBadge());
-    notifyListeners();
+    _notify();
   }
+
+  Future<void> syncWebDavNow() => _runCatalogSyncLogged(
+    action: tr('同步 MCP 清单（合并并上传）', 'Sync MCP catalog (merge & upload)'),
+    run: webDavSync.syncNow,
+    successMessage: () =>
+        tr('WebDAV 合并与上传完成', 'WebDAV merge and upload complete'),
+    failureMessage: (err) =>
+        tr('合并/上传失败：$err', 'Merge/upload failed: $err'),
+  );
 
   /// 用远端 catalog.zip 覆盖本机 MCP 清单（不合并）。
-  Future<void> pullWebDavNow() async {
-    final action = tr(
+  Future<void> pullWebDavNow() => _runCatalogSyncLogged(
+    action: tr(
       '下载 MCP 清单（覆盖本机）',
       'Download MCP catalog (replace local)',
-    );
-    if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
-    final sw = Stopwatch()..start();
-    await webDavSync.pullNow();
-    final ok = webDavSync.status == CatalogSyncStatus.success;
-    _lastMessage = ok
-        ? (webDavSync.lastOpSkipped
-              ? tr('MCP 清单无变动，已跳过下载', 'MCP catalog unchanged; download skipped')
-              : (webDavSync.catalogUploadedAt == null
-                    ? tr(
-                        '已从 WebDAV 下载并覆盖本机 MCP 清单',
-                        'Downloaded and replaced the MCP catalog from WebDAV',
-                      )
-                    : tr(
-                        '已从 WebDAV 下载并覆盖本机 MCP 清单（远端版本 ${formatPackageTime(webDavSync.catalogUploadedAt)}）',
-                        'Downloaded and replaced the MCP catalog from WebDAV (remote version ${formatPackageTime(webDavSync.catalogUploadedAt)})',
-                      )))
-        : tr(
-            '下载失败：${webDavSync.lastError ?? tr('未知错误', 'Unknown error')}',
-            'Download failed: ${webDavSync.lastError ?? 'Unknown error'}',
-          );
-    await _logRecorder.recordWebDavCatalog(
-      action: action,
-      ok: ok,
-      message: _lastMessage!,
-      durationMs: sw.elapsedMilliseconds,
-    );
-    unawaited(changeDiff.refreshUncommittedBadge());
-    notifyListeners();
-  }
+    ),
+    run: webDavSync.pullNow,
+    successMessage: () => webDavSync.lastOpSkipped
+        ? tr('MCP 清单无变动，已跳过下载', 'MCP catalog unchanged; download skipped')
+        : (webDavSync.catalogUploadedAt == null
+              ? tr(
+                  '已从 WebDAV 下载并覆盖本机 MCP 清单',
+                  'Downloaded and replaced the MCP catalog from WebDAV',
+                )
+              : tr(
+                  '已从 WebDAV 下载并覆盖本机 MCP 清单（远端版本 ${formatPackageTime(webDavSync.catalogUploadedAt)}）',
+                  'Downloaded and replaced the MCP catalog from WebDAV (remote version ${formatPackageTime(webDavSync.catalogUploadedAt)})',
+                )),
+    failureMessage: (err) => tr('下载失败：$err', 'Download failed: $err'),
+  );
 
   /// 下载 catalog.zip 后与本机三路合并。
-  Future<void> mergeWebDavNow() async {
-    final action = tr('合并 MCP 清单', 'Merge MCP catalog');
-    if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
-    final sw = Stopwatch()..start();
-    await webDavSync.mergeNow();
-    final ok = webDavSync.status == CatalogSyncStatus.success;
-    _lastMessage = ok
-        ? (webDavSync.lastOpSkipped
-              ? tr('MCP 清单无变动，已跳过合并', 'MCP catalog unchanged; merge skipped')
-              : tr('已从 WebDAV 合并 MCP 清单', 'Merged the MCP catalog from WebDAV'))
-        : tr(
-            '合并失败：${webDavSync.lastError ?? tr('未知错误', 'Unknown error')}',
-            'Merge failed: ${webDavSync.lastError ?? 'Unknown error'}',
-          );
-    await _logRecorder.recordWebDavCatalog(
-      action: action,
-      ok: ok,
-      message: _lastMessage!,
-      durationMs: sw.elapsedMilliseconds,
-    );
-    unawaited(changeDiff.refreshUncommittedBadge());
-    notifyListeners();
-  }
+  Future<void> mergeWebDavNow() => _runCatalogSyncLogged(
+    action: tr('合并 MCP 清单', 'Merge MCP catalog'),
+    run: webDavSync.mergeNow,
+    successMessage: () => webDavSync.lastOpSkipped
+        ? tr('MCP 清单无变动，已跳过合并', 'MCP catalog unchanged; merge skipped')
+        : tr('已从 WebDAV 合并 MCP 清单', 'Merged the MCP catalog from WebDAV'),
+    failureMessage: (err) => tr('合并失败：$err', 'Merge failed: $err'),
+  );
 
   /// 把本机 MCP 清单打成 catalog.zip 覆盖上传。
-  Future<void> pushWebDavNow() async {
-    final action = tr('上传 MCP 清单', 'Upload MCP catalog');
-    if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
-    final sw = Stopwatch()..start();
-    await webDavSync.pushNow();
-    final ok = webDavSync.status == CatalogSyncStatus.success;
-    _lastMessage = ok
-        ? (webDavSync.lastOpSkipped
-              ? tr('MCP 清单无变动，已跳过上传', 'MCP catalog unchanged; upload skipped')
-              : tr(
-                  '已将 MCP 清单压缩包上传到 WebDAV',
-                  'Uploaded the MCP catalog archive to WebDAV',
-                ))
+  Future<void> pushWebDavNow() => _runCatalogSyncLogged(
+    action: tr('上传 MCP 清单', 'Upload MCP catalog'),
+    run: webDavSync.pushNow,
+    successMessage: () => webDavSync.lastOpSkipped
+        ? tr('MCP 清单无变动，已跳过上传', 'MCP catalog unchanged; upload skipped')
         : tr(
-            '上传失败：${webDavSync.lastError ?? tr('未知错误', 'Unknown error')}',
-            'Upload failed: ${webDavSync.lastError ?? 'Unknown error'}',
-          );
-    await _logRecorder.recordWebDavCatalog(
-      action: action,
-      ok: ok,
-      message: _lastMessage!,
-      durationMs: sw.elapsedMilliseconds,
-    );
-    unawaited(changeDiff.refreshUncommittedBadge());
-    notifyListeners();
-  }
+            '已将 MCP 清单压缩包上传到 WebDAV',
+            'Uploaded the MCP catalog archive to WebDAV',
+          ),
+    failureMessage: (err) => tr('上传失败：$err', 'Upload failed: $err'),
+  );
 
   bool _ensureWebDavReadyForManualSync({String? catalogAction}) {
     if (!isWebDavReady) {
@@ -1425,6 +1484,15 @@ class HubController extends ChangeNotifier {
   }
 
   Future<SkillSyncResult> applyAllResourcesFromCache() async {
+    if (isSyncBusy) {
+      return SkillSyncResult(
+        ok: false,
+        message: tr(
+          '已有同步任务进行中，请稍候再应用缓存',
+          'Another sync is in progress; please wait before applying cache',
+        ),
+      );
+    }
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.apply,
       action: tr('应用文件夹资源', 'Apply Folder resources'),
@@ -1620,7 +1688,37 @@ class HubController extends ChangeNotifier {
     ];
     await _catalogStore.save(next);
     _servers = next;
+    final updated = _servers.firstWhere((item) => item.id == id);
+    if (updated.canHubStartProcess &&
+        _processManager.stateFor(id).status == McpProcessStatus.running) {
+      await _processManager.start(updated);
+    }
+    final sync = await configureAllClients(log: false);
+    _lastMessage = sync.ok
+        ? tr(
+            '已更新 $id 的本机变量 $key 并同步到已登记客户端',
+            'Updated local variable $key for $id and synced to registered clients',
+          )
+        : tr(
+            '已更新 $id 的本机变量 $key，但客户端同步失败：${sync.message}',
+            'Updated local variable $key for $id, but client sync failed: ${sync.message}',
+          );
+    await _logRecorder.record(
+      category: OperationLogCategory.mcp,
+      action: tr('更新本机环境变量', 'Update local variable'),
+      target: '$id:$key',
+      ok: sync.ok,
+      message: _lastMessage!,
+    );
     notifyListeners();
+  }
+
+  /// 应用退出前优雅停止轮询、内置 hubMCP 与所有托管子进程树。
+  Future<void> shutdown() async {
+    if (_shuttingDown) return;
+    _shuttingDown = true;
+    webDavSync.stopPolling();
+    await Future.wait([hubMcpHost.stop(), _processManager.stopAll()]);
   }
 
   Future<void> _persist({bool scheduleRemote = true}) async {
@@ -1640,6 +1738,7 @@ class HubController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _processManager.onStateChanged = null;
     operationLogs.removeListener(_onOperationLogsChanged);
     if (_ownsOperationLogs) operationLogs.dispose();
     hubMcpHost.removeListener(_onHostChanged);

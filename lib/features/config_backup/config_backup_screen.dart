@@ -25,6 +25,7 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
   String? _lastPath;
 
   Future<void> _export() async {
+    if (_busy) return;
     final hub = context.read<HubController>();
     if (!hub.isDesktopSupported) return;
 
@@ -38,16 +39,27 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
     if (!mounted) return;
 
     setState(() => _busy = true);
-    final result = await hub.exportConfigBackup(location.path);
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _lastPath = result.path;
-    });
-    showHubNotice(context, message: result.message, ok: result.ok);
+    try {
+      final result = await hub.exportConfigBackup(location.path);
+      if (!mounted) return;
+      setState(() => _lastPath = result.path);
+      showHubNotice(context, message: result.message, ok: result.ok);
+    } catch (error) {
+      if (!mounted) return;
+      showHubNotice(
+        context,
+        message: tr('导出失败：$error', 'Export failed: $error'),
+        ok: false,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
   }
 
   Future<void> _import() async {
+    if (_busy) return;
     final hub = context.read<HubController>();
     if (!hub.isDesktopSupported) return;
 
@@ -88,13 +100,23 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
     if (ok != true || !mounted) return;
 
     setState(() => _busy = true);
-    final result = await hub.importConfigBackup(file.path);
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _lastPath = result.path;
-    });
-    showHubNotice(context, message: result.message, ok: result.ok);
+    try {
+      final result = await hub.importConfigBackup(file.path);
+      if (!mounted) return;
+      setState(() => _lastPath = result.path);
+      showHubNotice(context, message: result.message, ok: result.ok);
+    } catch (error) {
+      if (!mounted) return;
+      showHubNotice(
+        context,
+        message: tr('恢复失败：$error', 'Restore failed: $error'),
+        ok: false,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
   }
 
   Future<void> _openLast() async {
@@ -222,18 +244,48 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
   }
 
   Future<void> _runAutoBackupNow() async {
+    if (_busy) return;
     final hub = context.read<HubController>();
-    final result = await hub.runAutoBackupNow();
-    if (!mounted) return;
-    setState(() => _lastPath = result.path);
-    showHubNotice(context, message: result.message, ok: result.ok);
+    setState(() => _busy = true);
+    try {
+      final result = await hub.runAutoBackupNow();
+      if (!mounted) return;
+      setState(() => _lastPath = result.path);
+      showHubNotice(context, message: result.message, ok: result.ok);
+    } catch (error) {
+      if (!mounted) return;
+      showHubNotice(
+        context,
+        message: tr('自动备份失败：$error', 'Auto backup failed: $error'),
+        ok: false,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
   }
 
   Future<void> _cleanupExpiredAutoBackups() async {
+    if (_busy) return;
     final hub = context.read<HubController>();
-    final result = await hub.cleanupExpiredAutoBackups();
-    if (!mounted) return;
-    showHubNotice(context, message: result.message, ok: result.ok);
+    setState(() => _busy = true);
+    try {
+      final result = await hub.cleanupExpiredAutoBackups();
+      if (!mounted) return;
+      showHubNotice(context, message: result.message, ok: result.ok);
+    } catch (error) {
+      if (!mounted) return;
+      showHubNotice(
+        context,
+        message: tr('清理失败：$error', 'Cleanup failed: $error'),
+        ok: false,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
   }
 
   String _formatLocalTime(DateTime dt) {
@@ -274,9 +326,9 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
       children: [
           Text(
             tr(
-              '定期把本地 MCP 清单、Agent 配置（Skill / Command / Rule / Hook）与 Antigravity 插件/配置导出为 zip，'
+              '定期把本地 MCP 清单、文件夹资源（Skill / Command / Rule / Hook）与 Antigravity 插件/配置导出为 zip，'
                   '以便在误下载或误上传后恢复。导出包不包含 WebDAV 密码、MCP 仓库克隆、node_modules、大二进制与 accounts.json。',
-              'Periodically export the local MCP catalog, Agent configuration (Skill / Command / Rule / Hook), and Antigravity plugins/config to a zip '
+              'Periodically export the local MCP catalog, Folder resources (Skill / Command / Rule / Hook), and Antigravity plugins/config to a zip '
                   'for recovery after an accidental download or upload. WebDAV passwords, MCP repository clones, node_modules, large binaries, and accounts.json are excluded.',
             ),
             style: Theme.of(context).textTheme.bodySmall,
@@ -425,30 +477,28 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
                         child: Text(tr('恢复默认目录', 'Restore default directory')),
                       ),
                     ),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      Expanded(
-                        child: FilledButton.tonalIcon(
-                          onPressed:
-                              !supported ||
-                                  automatic.status == AutoBackupStatus.backingUp
-                              ? null
-                              : _runAutoBackupNow,
-                          icon: const Icon(Icons.backup_outlined),
-                          label: Text(tr('立即备份', 'Back up now')),
-                        ),
+                      FilledButton.tonalIcon(
+                        onPressed:
+                            !supported ||
+                                _busy ||
+                                automatic.status == AutoBackupStatus.backingUp
+                            ? null
+                            : _runAutoBackupNow,
+                        icon: const Icon(Icons.backup_outlined),
+                        label: Text(tr('立即备份', 'Back up now')),
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: supported
-                              ? _cleanupExpiredAutoBackups
-                              : null,
-                          icon: const Icon(Icons.cleaning_services_outlined),
-                          label: Text(tr('清理过期', 'Clean up expired')),
-                        ),
+                      OutlinedButton.icon(
+                        onPressed: supported && !_busy
+                            ? _cleanupExpiredAutoBackups
+                            : null,
+                        icon: const Icon(Icons.cleaning_services_outlined),
+                        label: Text(tr('清理过期', 'Clean up expired')),
                       ),
-                      const SizedBox(width: 8),
                       IconButton.outlined(
                         tooltip: tr('打开自动备份目录', 'Open automatic backup directory'),
                         onPressed: supported ? _openAutoBackupDirectory : null,

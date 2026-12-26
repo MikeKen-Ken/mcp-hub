@@ -91,8 +91,8 @@ class CatalogSyncCard extends StatelessWidget {
                           CursorCountChip(
                             count: counts.mcp,
                             tooltip: tr(
-                              'Cursor 中已有 ${counts.mcp} 个 MCP',
-                              '${counts.mcp} MCPs in Cursor',
+                              'Antigravity 中已有 ${counts.mcp} 个 MCP',
+                              '${counts.mcp} MCPs in Antigravity',
                             ),
                           ),
                         ],
@@ -266,7 +266,7 @@ Future<bool> confirmWriteToClients(BuildContext context) async {
             tr(
               '这会把当前全部 MCP 写入已登记的客户端配置。\n\n'
                   '同名 MCP 会被更新，客户端里其他非 Hub 管理的服务会保留。',
-              'This will write all current MCPs to Cursor and Codex configuration.\n\n'
+              'This will write all current MCPs to registered client configurations.\n\n'
                   'MCPs with matching names will be updated; other client-managed services will be preserved.',
             ),
           ),

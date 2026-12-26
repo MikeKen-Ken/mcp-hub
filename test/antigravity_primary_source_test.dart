@@ -8,9 +8,7 @@ import 'package:mcp_hub/features/skill_sync/convert/antigravity_to_cursor_conver
 import 'package:mcp_hub/features/skill_sync/convert/cursor_rule_markdown.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_agents_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_hooks_converter.dart';
-import 'package:mcp_hub/features/skill_sync/convert/cursor_to_deepseek_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_opencode_converter.dart';
-import 'package:mcp_hub/features/skill_sync/convert/cursor_to_workbuddy_converter.dart';
 import 'package:mcp_hub/features/skill_sync/cursor_hooks_bundle.dart';
 import 'package:mcp_hub/features/skill_sync/skill_sync_service.dart';
 import 'package:mcp_hub/features/skill_sync/skill_target.dart';
@@ -32,7 +30,7 @@ void main() {
     setUp(() => temp = Directory.systemTemp.createTempSync('agy_primary_'));
     tearDown(() => temp.deleteSync(recursive: true));
 
-    test('GEMINI.md single file converts to Cursor, Codex, OpenCode, DeepSeek, and WorkBuddy', () async {
+    test('GEMINI.md single file converts to Cursor, Codex, and OpenCode', () async {
       final geminiMd = File(p.join(temp.path, '.gemini', 'GEMINI.md'));
       geminiMd.parent.createSync(recursive: true);
       geminiMd.writeAsStringSync('# 全局工作约定\n\n- 使用简体中文\n- 路径使用环境变量\n');
@@ -66,25 +64,6 @@ void main() {
       );
       expect(openCodeCount, 1);
       expect(File(openCodeAgents).readAsStringSync(), contains('路径使用环境变量'));
-
-      final dshAgents = p.join(temp.path, '.dsh', 'AGENTS.md');
-      final dshCount = await const CursorToDeepSeekConverter().convertRules(
-        sourceDir: geminiMd.path,
-        agentsMdPath: dshAgents,
-      );
-      expect(dshCount, 1);
-      expect(File(dshAgents).readAsStringSync(), contains('使用简体中文'));
-
-      final wbRulesDir = p.join(temp.path, '.workbuddy', 'rules');
-      final wbCount = await const CursorToWorkBuddyConverter().convertRules(
-        sourceDir: geminiMd.path,
-        rulesDir: wbRulesDir,
-      );
-      expect(wbCount, 1);
-      expect(
-        File(p.join(wbRulesDir, 'cursor-sync', 'gemini-rules.mdc')).existsSync(),
-        isTrue,
-      );
     });
 
     test('CursorRuleMarkdown strips legacy cursor-rules wrapper from GEMINI.md', () async {
@@ -148,11 +127,26 @@ void main() {
             'enabled': true,
             'PreToolUse': [
               {
-                'matcher': 'run_command|read_file',
+                'matcher': 'run_command|read_file|write_file|edit_file',
                 'hooks': [
                   {
                     'type': 'command',
                     'command': 'node ./hooks/safety-guard.mjs',
+                    'timeout': 5,
+                  },
+                ],
+              },
+            ],
+          },
+          'cursor-glob-guard': {
+            'enabled': true,
+            'PreToolUse': [
+              {
+                'matcher': r'^(Glob|glob|glob_file_search)$',
+                'hooks': [
+                  {
+                    'type': 'command',
+                    'command': 'node ./hooks/block-unbounded-glob.mjs',
                     'timeout': 5,
                   },
                 ],
@@ -177,13 +171,14 @@ void main() {
         codex: CursorHooksLayout(configDirectory: codexCfg.path),
       );
       expect(result.convertedHooks, 1);
+      expect(result.skippedEvents, ['PreToolUse(Glob)']);
       expect(File(p.join(codexCfg.path, 'hooks', 'safety-guard.mjs')).existsSync(), isTrue);
       final codexJson = jsonDecode(
         File(p.join(codexCfg.path, 'hooks.json')).readAsStringSync(),
       ) as Map<String, dynamic>;
       final pre = (codexJson['hooks'] as Map<String, dynamic>)['PreToolUse'] as List<dynamic>;
       expect(pre, hasLength(1));
-      expect((pre.first as Map<String, dynamic>)['matcher'], 'Bash|Read');
+      expect((pre.first as Map<String, dynamic>)['matcher'], 'Bash|Read|Write');
     });
 
     test('AntigravityToCursorConverter converts hooks.json and scripts to Cursor format', () async {
@@ -198,7 +193,7 @@ void main() {
             'enabled': true,
             'PreToolUse': [
               {
-                'matcher': 'run_command|read_file',
+                'matcher': 'run_command|read_file|write_file|edit_file',
                 'hooks': [
                   {
                     'type': 'command',
@@ -242,10 +237,80 @@ void main() {
       expect(decoded['version'], 1);
       final hooks = decoded['hooks'] as Map<String, dynamic>;
       final pre = (hooks['preToolUse'] as List).single as Map<String, dynamic>;
-      expect(pre['matcher'], 'Shell|Read');
+      expect(pre['matcher'], 'Shell|Read|Write');
       expect(pre['command'], 'node ./hooks/guard.mjs');
       expect(hooks['beforeSubmitPrompt'], isNotEmpty);
       expect(hooks.containsKey('stop'), isFalse);
+    });
+
+    test('AntigravityToCursorConverter filters dangling-choice-guard, antigravityOnly, and targets', () async {
+      final agyCfg = Directory(p.join(temp.path, 'agy_hooks_filter'))..createSync();
+      final cursorCfg = Directory(p.join(temp.path, 'cursor_hooks_filter'))..createSync();
+      File(p.join(agyCfg.path, 'hooks.json')).writeAsStringSync(
+        jsonEncode({
+          'guard': {
+            'enabled': true,
+            'PreToolUse': [
+              {
+                'matcher': 'run_command',
+                'hooks': [
+                  {'type': 'command', 'command': 'node ./hooks/guard.mjs'},
+                ],
+              },
+            ],
+          },
+          'dangling-choice-guard': {
+            'enabled': true,
+            'Stop': [
+              {
+                'hooks': [
+                  {'type': 'command', 'command': 'node ./hooks/dangling-choice-guard.mjs'},
+                ],
+              },
+            ],
+          },
+          'agy-flag': {
+            'enabled': true,
+            'antigravityOnly': true,
+            'Stop': [
+              {
+                'hooks': [
+                  {'type': 'command', 'command': 'node ./hooks/agy.mjs'},
+                ],
+              },
+            ],
+          },
+          'codex-only': {
+            'enabled': true,
+            'targets': ['codex'],
+            'Stop': [
+              {
+                'hooks': [
+                  {'type': 'command', 'command': 'node ./hooks/codex.mjs'},
+                ],
+              },
+            ],
+          },
+        }),
+      );
+
+      final result = await const AntigravityToCursorConverter().convertHooks(
+        source: CursorHooksLayout(configDirectory: agyCfg.path),
+        target: CursorHooksLayout(configDirectory: cursorCfg.path),
+      );
+      expect(result.convertedHooks, 1);
+      expect(
+        result.skippedEvents,
+        containsAll([
+          'dangling-choice-guard(antigravity-only)',
+          'agy-flag(antigravity-only)',
+          'codex-only(target-filtered)',
+        ]),
+      );
+      final decoded = jsonDecode(
+        File(p.join(cursorCfg.path, 'hooks.json')).readAsStringSync(),
+      ) as Map<String, dynamic>;
+      expect((decoded['hooks'] as Map<String, dynamic>).containsKey('stop'), isFalse);
     });
 
     test('SkillSyncService pushes and applies single-file Antigravity GEMINI.md via WebDAV', () async {

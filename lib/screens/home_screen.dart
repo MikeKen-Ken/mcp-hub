@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../common/app_motion.dart';
@@ -23,8 +24,11 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   HubDestination _selected = HubDestination.sync;
+  final Set<HubDestination> _visited = {HubDestination.sync};
   DiffCompareMode _changesInitialMode = DiffCompareMode.uncommitted;
   int _settingsInitialTab = 0;
+  int _settingsNavToken = 0;
+  int _changesNavToken = 0;
 
   @override
   void initState() {
@@ -42,11 +46,14 @@ class _HomeScreenState extends State<HomeScreen> {
   }) {
     setState(() {
       _selected = dest;
+      _visited.add(dest);
       if (dest == HubDestination.settings) {
         _settingsInitialTab = settingsTab;
+        _settingsNavToken += 1;
       }
       if (dest == HubDestination.changes) {
         _changesInitialMode = changesMode ?? DiffCompareMode.uncommitted;
+        _changesNavToken += 1;
       }
     });
   }
@@ -79,62 +86,112 @@ class _HomeScreenState extends State<HomeScreen> {
                 key: ValueKey('loading'),
                 child: CircularProgressIndicator(),
               )
-            : LayoutBuilder(
+            : Shortcuts(
                 key: const ValueKey('workbench'),
-                builder: (context, constraints) {
-                  final compact = constraints.maxWidth < 780;
-                  return Row(
-                    children: [
-                      AppSidebar(
-                        selected: _selected,
-                        onSelect: (dest) => _selectDestination(dest),
-                        compact: compact,
-                        serverCount: serverCount,
-                        logFailureCount: failureCount,
-                        pendingChangeCount: changeCount,
-                        webDavReady: webDavReady,
-                        operationLogs: operationLogs,
-                        onOpenWebDavSettings: () => _selectDestination(
-                          HubDestination.settings,
-                          settingsTab: 1,
-                        ),
-                      ),
-                      const VerticalDivider(width: 1),
-                      Expanded(
-                        child: CursorCountRefreshScope(
-                          refresh: refreshCounts,
-                          child: switch (_selected) {
-                            HubDestination.sync => SyncHubView(
-                              onOpenMcp: () =>
-                                  _selectDestination(HubDestination.mcp),
-                              onOpenLogs: () =>
-                                  _selectDestination(HubDestination.logs),
-                              onOpenChanges: (mode) => _selectDestination(
-                                HubDestination.changes,
-                                changesMode: mode,
-                              ),
-                              onOpenWebDavSettings: () => _selectDestination(
-                                HubDestination.settings,
-                                settingsTab: 1,
-                              ),
-                            ),
-                            HubDestination.changes => ChangeDiffScreen(
-                              initialMode: _changesInitialMode,
-                            ),
-                            HubDestination.mcp => const McpWorkbenchView(),
-                            HubDestination.logs =>
-                              const OperationLogsScreen(embedded: true),
-                            HubDestination.settings => SettingsHubView(
-                              initialTab: _settingsInitialTab,
-                            ),
-                          },
-                        ),
-                      ),
-                    ],
-                  );
+                shortcuts: const <ShortcutActivator, Intent>{
+                  SingleActivator(LogicalKeyboardKey.digit1, control: true):
+                      _NavIntent(HubDestination.sync),
+                  SingleActivator(LogicalKeyboardKey.digit2, control: true):
+                      _NavIntent(HubDestination.changes),
+                  SingleActivator(LogicalKeyboardKey.digit3, control: true):
+                      _NavIntent(HubDestination.mcp),
+                  SingleActivator(LogicalKeyboardKey.digit4, control: true):
+                      _NavIntent(HubDestination.logs),
+                  SingleActivator(LogicalKeyboardKey.digit5, control: true):
+                      _NavIntent(HubDestination.settings),
                 },
+                child: Actions(
+                  actions: <Type, Action<Intent>>{
+                    _NavIntent: CallbackAction<_NavIntent>(
+                      onInvoke: (intent) {
+                        _selectDestination(intent.destination);
+                        return null;
+                      },
+                    ),
+                  },
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final compact = constraints.maxWidth < 780;
+                      return Row(
+                        children: [
+                          AppSidebar(
+                            selected: _selected,
+                            onSelect: (dest) => _selectDestination(dest),
+                            compact: compact,
+                            serverCount: serverCount,
+                            logFailureCount: failureCount,
+                            pendingChangeCount: changeCount,
+                            webDavReady: webDavReady,
+                            operationLogs: operationLogs,
+                            onOpenWebDavSettings: () => _selectDestination(
+                              HubDestination.settings,
+                              settingsTab: 1,
+                            ),
+                          ),
+                          const VerticalDivider(width: 1),
+                          Expanded(
+                            child: CursorCountRefreshScope(
+                              refresh: refreshCounts,
+                              child: IndexedStack(
+                                index: _selected.index,
+                                children: [
+                                  _visited.contains(HubDestination.sync)
+                                      ? SyncHubView(
+                                          onOpenMcp: () => _selectDestination(
+                                            HubDestination.mcp,
+                                          ),
+                                          onOpenLogs: () => _selectDestination(
+                                            HubDestination.logs,
+                                          ),
+                                          onOpenChanges: (mode) =>
+                                              _selectDestination(
+                                                HubDestination.changes,
+                                                changesMode: mode,
+                                              ),
+                                          onOpenWebDavSettings: () =>
+                                              _selectDestination(
+                                                HubDestination.settings,
+                                                settingsTab: 1,
+                                              ),
+                                        )
+                                      : const SizedBox.shrink(),
+                                  _visited.contains(HubDestination.changes)
+                                      ? ChangeDiffScreen(
+                                          initialMode: _changesInitialMode,
+                                          navToken: _changesNavToken,
+                                        )
+                                      : const SizedBox.shrink(),
+                                  _visited.contains(HubDestination.mcp)
+                                      ? const McpWorkbenchView()
+                                      : const SizedBox.shrink(),
+                                  _visited.contains(HubDestination.logs)
+                                      ? const OperationLogsScreen(
+                                          embedded: true,
+                                        )
+                                      : const SizedBox.shrink(),
+                                  _visited.contains(HubDestination.settings)
+                                      ? SettingsHubView(
+                                          initialTab: _settingsInitialTab,
+                                          navToken: _settingsNavToken,
+                                        )
+                                      : const SizedBox.shrink(),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
               ),
       ),
     );
   }
+}
+
+class _NavIntent extends Intent {
+  const _NavIntent(this.destination);
+
+  final HubDestination destination;
 }

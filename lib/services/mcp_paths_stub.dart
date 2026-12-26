@@ -34,18 +34,6 @@ abstract final class McpPaths {
   static String? get openCodeSkillsPath => null;
   static String? get openCodeRulesPath => null;
   static String? get openCodeCommandsPath => null;
-  static String? get workBuddyConfigDirectory => null;
-  static String? get workBuddyMcpConfigPath => null;
-  static String? get workBuddyAiConfigDirectory => null;
-  static String? get workBuddyAiMcpConfigPath => null;
-  static String? get workBuddySkillsPath => null;
-  static String? get workBuddyRulesPath => null;
-  static String? get workBuddyAiSkillsPath => null;
-  static String? get workBuddyAiRulesPath => null;
-  static String? get deepSeekConfigDirectory => null;
-  static String? get deepSeekMcpConfigPath => null;
-  static String? get deepSeekSkillsPath => null;
-  static String? get deepSeekAgentsMdPath => null;
   static String? get antigravityHomeDirectory => null;
   static String? get antigravityConfigDirectory => null;
   static String? get antigravityMcpConfigPath => null;
@@ -58,7 +46,5 @@ abstract final class McpPaths {
   static String? get antigravitySidecarsPath => null;
   static String? get antigravityPluginDataPath => null;
   static String? get antigravityPluginsCachePath => null;
-  static String? get doubaoWorkspacePath => null;
-  static String? get doubaoSkillsPath => null;
   static bool get isDesktopSupported => false;
 }

@@ -82,27 +82,29 @@ class SidebarRecentLogsPanel extends StatelessWidget {
         ),
         Expanded(
           child: visible.isEmpty
-              ? Align(
-                  alignment: Alignment.topCenter,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(10, 2, 10, 10),
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: AppTheme.subtleBg(context),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: AppTheme.hairline(context)),
-                      ),
-                      child: Text(
-                        tr(
-                          '暂无操作记录\n执行同步、应用或转换后会实时显示在这里',
-                          'No activity yet.\nSync, apply, or convert results appear here.',
+              ? SingleChildScrollView(
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 2, 10, 10),
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: AppTheme.subtleBg(context),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: AppTheme.hairline(context)),
                         ),
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontSize: 11.5,
-                          height: 1.4,
-                          color: scheme.onSurfaceVariant,
+                        child: Text(
+                          tr(
+                            '暂无操作记录\n执行同步、应用或转换后会实时显示在这里',
+                            'No activity yet.\nSync, apply, or convert results appear here.',
+                          ),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontSize: 11.5,
+                            height: 1.4,
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ),

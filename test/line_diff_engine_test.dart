@@ -167,5 +167,18 @@ void main() {
       expect(maskedBrace, isNot(contains('a}b')));
       expect(maskedBrace, isNot(contains('must-hide')));
     });
+
+    test('masks 200+ repeated inline env blocks without losing accuracy', () {
+      final blocks = [
+        for (var i = 0; i < 220; i++)
+          '{"id":"s$i","env":{"TOKEN":"sec_$i","URL":"https://k$i.example"}}',
+      ];
+      final raw = '[${blocks.join(',')}]';
+      final masked = SecretMasker.maskSensitiveText('catalog.json', raw);
+      expect(masked, isNot(contains('sec_0')));
+      expect(masked, isNot(contains('sec_219')));
+      expect(masked, contains('"id":"s0"'));
+      expect(masked, contains('"id":"s219"'));
+    });
   });
 }

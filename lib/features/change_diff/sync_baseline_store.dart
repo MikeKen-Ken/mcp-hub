@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:archive/archive_io.dart';
 
 import '../../common/app_locale.dart';
 import '../../models/mcp_server_entry.dart';
 import '../../services/mcp_paths.dart';
+import '../../webdav/zip_directory_codec.dart';
 import '../config_backup/config_backup.dart';
 
 /// Persists the last-synced baseline archive (`last_sync_baseline.zip`) so
@@ -36,19 +38,10 @@ class SyncBaselineStore {
     final file = File(path);
     if (!await file.exists()) return null;
     try {
-      final bytes = await file.readAsBytes();
-      final archive = ZipDecoder().decodeBytes(bytes);
-      for (final entry in archive) {
-        if (!entry.isFile) continue;
-        final normalized = entry.name.replaceAll('\\', '/');
-        if (normalized == ConfigBackupManifest.fileName ||
-            normalized.endsWith('/${ConfigBackupManifest.fileName}')) {
-          final decoded = jsonDecode(utf8.decode(entry.content as List<int>));
-          if (decoded is Map<String, dynamic>) {
-            final manifest = ConfigBackupManifest.fromJson(decoded);
-            return manifest.exportedAt;
-          }
-        }
+      final iso = await Isolate.run(() => _readBaselineExportedAtIsoSync(path));
+      if (iso != null) {
+        final parsed = DateTime.tryParse(iso);
+        if (parsed != null) return parsed;
       }
     } catch (_) {}
     try {
@@ -139,5 +132,34 @@ class SyncBaselineStore {
         await file.delete();
       }
     } catch (_) {}
+  }
+}
+
+String? _readBaselineExportedAtIsoSync(String zipPath) {
+  final input = InputFileStream(zipPath);
+  try {
+    final archive = decodeZipSafe(input);
+    for (final entry in archive.files) {
+      if (!entry.isFile ||
+          entry.isSymbolicLink ||
+          (entry.mode & 0xf000) == 0xa000) {
+        continue;
+      }
+      final normalized = entry.name.replaceAll('\\', '/');
+      final parts = normalized.split('/');
+      if (normalized == ConfigBackupManifest.fileName ||
+          (parts.length == 2 && parts[1] == ConfigBackupManifest.fileName)) {
+        final manifestBytes = readZipEntryBounded(entry, 1024 * 1024);
+        final decoded = jsonDecode(utf8.decode(manifestBytes));
+        if (decoded is Map<String, dynamic>) {
+          return decoded['exportedAt'] as String?;
+        }
+      }
+    }
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    input.closeSync();
   }
 }

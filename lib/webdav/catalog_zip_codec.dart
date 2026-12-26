@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -37,35 +38,41 @@ class CatalogZipCodec {
 
   Future<CatalogSyncDocument> readDocument(String zipPath) async {
     final bytes = await File(zipPath).readAsBytes();
-    return decodeBytes(bytes);
+    return decodeBytesAsync(bytes);
   }
 
-  CatalogSyncDocument decodeBytes(Uint8List bytes) {
-    final archive = ZipDecoder().decodeBytes(bytes);
-    ArchiveFile? entry;
-    for (final file in archive.files) {
-      if (!file.isFile) continue;
-      final name = file.name.replaceAll('\\', '/');
-      if (name == WebDavZipPaths.catalogEntryName ||
-          name.endsWith('/${WebDavZipPaths.catalogEntryName}')) {
-        entry = file;
-        break;
-      }
+  Future<CatalogSyncDocument> decodeBytesAsync(Uint8List bytes) =>
+      Isolate.run(() => _decodeCatalogZipBytes(bytes));
+
+  CatalogSyncDocument decodeBytes(Uint8List bytes) =>
+      _decodeCatalogZipBytes(bytes);
+}
+
+CatalogSyncDocument _decodeCatalogZipBytes(Uint8List bytes) {
+  final archive = ZipDecoder().decodeBytes(bytes);
+  ArchiveFile? entry;
+  for (final file in archive.files) {
+    if (!file.isFile) continue;
+    final name = file.name.replaceAll('\\', '/');
+    if (name == WebDavZipPaths.catalogEntryName ||
+        name.endsWith('/${WebDavZipPaths.catalogEntryName}')) {
+      entry = file;
+      break;
     }
-    if (entry == null) {
-      throw FormatException(
-        'Archive is missing ${WebDavZipPaths.catalogEntryName}',
-      );
-    }
-    final decoded = jsonDecode(utf8.decode(entry.content as List<int>));
-    if (decoded is Map<String, dynamic>) {
-      return CatalogSyncDocument.fromJson(decoded);
-    }
-    if (decoded is Map) {
-      return CatalogSyncDocument.fromJson(
-        decoded.map((k, v) => MapEntry(k.toString(), v)),
-      );
-    }
-    throw FormatException('catalog.json is not an object');
   }
+  if (entry == null) {
+    throw FormatException(
+      'Archive is missing ${WebDavZipPaths.catalogEntryName}',
+    );
+  }
+  final decoded = jsonDecode(utf8.decode(entry.content as List<int>));
+  if (decoded is Map<String, dynamic>) {
+    return CatalogSyncDocument.fromJson(decoded);
+  }
+  if (decoded is Map) {
+    return CatalogSyncDocument.fromJson(
+      decoded.map((k, v) => MapEntry(k.toString(), v)),
+    );
+  }
+  throw FormatException('catalog.json is not an object');
 }

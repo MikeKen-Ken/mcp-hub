@@ -2,12 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:mcp_hub/features/skill_sync/convert/cursor_to_antigravity_converter.dart';
+import 'package:mcp_hub/features/skill_sync/convert/antigravity_to_cursor_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_skill_converter.dart';
-import 'package:mcp_hub/features/skill_sync/convert/cursor_to_deepseek_converter.dart';
-import 'package:mcp_hub/features/skill_sync/convert/cursor_to_doubao_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_opencode_converter.dart';
-import 'package:mcp_hub/features/skill_sync/convert/cursor_to_workbuddy_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/managed_skills_manifest.dart';
 import 'package:path/path.dart' as p;
 
@@ -171,40 +168,10 @@ void main() {
       );
     }
 
-    test('CursorToAntigravityConverter', () async {
-      const converter = CursorToAntigravityConverter();
+    test('AntigravityToCursorConverter', () async {
+      const converter = AntigravityToCursorConverter();
       await verifyConverterPrune(
-        name: 'antigravity',
-        run: (s, t) async =>
-            (await converter.convertSkills(sourceDir: s, targetDir: t))
-                .removedPackages,
-      );
-    });
-
-    test('CursorToDeepSeekConverter', () async {
-      const converter = CursorToDeepSeekConverter();
-      await verifyConverterPrune(
-        name: 'deepseek',
-        run: (s, t) async =>
-            (await converter.convertSkills(sourceDir: s, targetDir: t))
-                .removedPackages,
-      );
-    });
-
-    test('CursorToWorkBuddyConverter', () async {
-      const converter = CursorToWorkBuddyConverter();
-      await verifyConverterPrune(
-        name: 'workbuddy',
-        run: (s, t) async =>
-            (await converter.convertSkills(sourceDir: s, targetDir: t))
-                .removedPackages,
-      );
-    });
-
-    test('CursorToDoubaoConverter', () async {
-      const converter = CursorToDoubaoConverter();
-      await verifyConverterPrune(
-        name: 'doubao',
+        name: 'cursor',
         run: (s, t) async =>
             (await converter.convertSkills(sourceDir: s, targetDir: t))
                 .removedPackages,

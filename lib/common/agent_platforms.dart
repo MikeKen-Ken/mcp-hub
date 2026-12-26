@@ -10,7 +10,6 @@ enum AgentMcpConfigFormat {
   cursorJson,
   codexToml,
   openCodeJson,
-  cordisPatchYaml,
 
   /// Antigravity `mcp_config.json`：`mcpServers`，远程用 `serverUrl`，
   /// 禁用用 `disabled`（与 Cursor 的 `url` + 移除条目不同）。
@@ -33,7 +32,7 @@ class AgentPlatformDefinition {
   final String wireName;
   final AgentMcpConfigDefinition? mcpConfig;
 
-  /// 是否支持从 Cursor 一键转换 Skill / Rule / Command。
+  /// 是否支持从主源（Antigravity）一键转换 Skill / Rule / Hook。
   final bool skillConversionFromCursor;
 
   /// 是否作为 WebDAV 上下行的权威源（目前仅 Antigravity）。
@@ -63,21 +62,11 @@ class AgentPlatformDefinition {
     }
     return switch (value) {
       'open_code' || 'open code' => AgentPlatformId.openCode,
-      'workbuddy_ai' || 'workbuddy ai' => AgentPlatformId.workBuddyAi,
-      'deepseek' ||
-      'deepseek harness' ||
-      'deepseek-harness' ||
-      'deepseek_harness' ||
-      'dsh' => AgentPlatformId.deepSeekHarness,
       'antigravity' ||
       'antigravity ide' ||
       'antigravity cli' ||
       'agy' ||
       'google antigravity' => AgentPlatformId.antigravity,
-      'doubao' ||
-      'doubao work' ||
-      'doubao-work' ||
-      '豆包' => AgentPlatformId.doubao,
       _ => null,
     };
   }
@@ -133,51 +122,6 @@ abstract final class AgentPlatforms {
     skillConversionFromCursor: true,
   );
 
-  static const workBuddy = AgentPlatformDefinition(
-    id: AgentPlatformId.workBuddy,
-    label: 'WorkBuddy',
-    wireName: 'workBuddy',
-    mcpConfig: AgentMcpConfigDefinition(
-      format: AgentMcpConfigFormat.cursorJson,
-      configFilePath: _workBuddyMcpConfigPath,
-      configDirectoryPath: _workBuddyConfigDirectory,
-    ),
-    skillConversionFromCursor: true,
-  );
-
-  static const workBuddyAi = AgentPlatformDefinition(
-    id: AgentPlatformId.workBuddyAi,
-    label: 'WorkBuddy AI',
-    wireName: 'workBuddyAi',
-    mcpConfig: AgentMcpConfigDefinition(
-      format: AgentMcpConfigFormat.cursorJson,
-      configFilePath: _workBuddyAiMcpConfigPath,
-      configDirectoryPath: _workBuddyAiConfigDirectory,
-    ),
-    skillConversionFromCursor: true,
-  );
-
-  static const deepSeekHarness = AgentPlatformDefinition(
-    id: AgentPlatformId.deepSeekHarness,
-    label: 'DeepSeek Harness',
-    wireName: 'deepSeekHarness',
-    mcpConfig: AgentMcpConfigDefinition(
-      format: AgentMcpConfigFormat.cordisPatchYaml,
-      configFilePath: _deepSeekMcpConfigPath,
-      configDirectoryPath: _deepSeekConfigDirectory,
-    ),
-    skillConversionFromCursor: true,
-  );
-
-  /// 豆包电脑版：连接器（MCP）只在客户端界面里配置，没有用户可写的本地
-  /// MCP 文件，因此只支持 Skill 转换。
-  static const doubao = AgentPlatformDefinition(
-    id: AgentPlatformId.doubao,
-    label: 'Doubao',
-    wireName: 'doubao',
-    skillConversionFromCursor: true,
-  );
-
   /// Google Antigravity：MCP、Skill、Rule、Hook 均有权威本地位置（主源）。
   static const antigravity = AgentPlatformDefinition(
     id: AgentPlatformId.antigravity,
@@ -196,17 +140,13 @@ abstract final class AgentPlatforms {
     cursor,
     codex,
     openCode,
-    workBuddy,
-    workBuddyAi,
-    deepSeekHarness,
-    doubao,
   ];
 
   /// 支持一键写入 MCP 配置的客户端。
   static List<AgentPlatformDefinition> get mcpConfigurable =>
       all.where((p) => p.supportsMcpConfigure).toList();
 
-  /// 支持从 Cursor 转换的客户端。
+  /// 支持从主源转换的客户端。
   static List<AgentPlatformDefinition> get skillConversionTargets =>
       all.where((p) => p.skillConversionFromCursor).toList();
 
@@ -214,11 +154,7 @@ abstract final class AgentPlatforms {
     AgentPlatformId.cursor => cursor,
     AgentPlatformId.codex => codex,
     AgentPlatformId.openCode => openCode,
-    AgentPlatformId.workBuddy => workBuddy,
-    AgentPlatformId.workBuddyAi => workBuddyAi,
-    AgentPlatformId.deepSeekHarness => deepSeekHarness,
     AgentPlatformId.antigravity => antigravity,
-    AgentPlatformId.doubao => doubao,
   };
 
   static String labelOf(AgentPlatformId id) => of(id).label;
@@ -229,53 +165,19 @@ abstract final class AgentPlatforms {
     AgentPlatformId.cursor => McpPaths.cursorSkillsCachePath,
     AgentPlatformId.codex => McpPaths.codexSkillsCachePath,
     AgentPlatformId.openCode => McpPaths.openCodeSkillsPath,
-    AgentPlatformId.workBuddy ||
-    AgentPlatformId.workBuddyAi ||
-    AgentPlatformId.deepSeekHarness ||
-    AgentPlatformId.doubao => null,
   };
 
   static String? localSkillPath(AgentPlatformId id) => switch (id) {
     AgentPlatformId.cursor => McpPaths.cursorSkillsPath,
     AgentPlatformId.codex => McpPaths.codexSkillsPath,
     AgentPlatformId.openCode => McpPaths.openCodeSkillsPath,
-    AgentPlatformId.workBuddy => McpPaths.workBuddySkillsPath,
-    AgentPlatformId.workBuddyAi => McpPaths.workBuddyAiSkillsPath,
-    AgentPlatformId.deepSeekHarness => McpPaths.deepSeekSkillsPath,
     AgentPlatformId.antigravity => McpPaths.antigravitySkillsPath,
-    AgentPlatformId.doubao => McpPaths.doubaoSkillsPath,
   };
 
   static String? localResourcePath(
     AgentResourceKind resource,
     AgentPlatformId id,
   ) => switch ((resource, id)) {
-    (AgentResourceKind.skill, AgentPlatformId.workBuddy) =>
-      McpPaths.workBuddySkillsPath,
-    (AgentResourceKind.skill, AgentPlatformId.workBuddyAi) =>
-      McpPaths.workBuddyAiSkillsPath,
-    (AgentResourceKind.rule, AgentPlatformId.workBuddy) =>
-      McpPaths.workBuddyRulesPath,
-    (AgentResourceKind.rule, AgentPlatformId.workBuddyAi) =>
-      McpPaths.workBuddyAiRulesPath,
-    // WorkBuddy 桌面版的 Command / Hook 位置尚未确认（CodeBuddy CLI 用
-    // ~/.codebuddy/commands 与 settings.json），暂不写入。
-    (
-      AgentResourceKind.command || AgentResourceKind.hook,
-      AgentPlatformId.workBuddy || AgentPlatformId.workBuddyAi,
-    ) =>
-      null,
-    (AgentResourceKind.skill, AgentPlatformId.deepSeekHarness) =>
-      McpPaths.deepSeekSkillsPath,
-    (AgentResourceKind.rule, AgentPlatformId.deepSeekHarness) =>
-      McpPaths.deepSeekAgentsMdPath,
-    // DeepSeek Harness 没有已确认的用户级 Command 目录。Hook 要在
-    // cordis 里显式挂 dsh-hooks 并指定 configPath，不会自动读取 hooks.json。
-    (
-      AgentResourceKind.command || AgentResourceKind.hook,
-      AgentPlatformId.deepSeekHarness,
-    ) =>
-      null,
     (AgentResourceKind.skill, AgentPlatformId.antigravity) =>
       McpPaths.antigravitySkillsPath,
     // Antigravity 的全局 Rule 是单个 ~/.gemini/GEMINI.md。
@@ -286,16 +188,6 @@ abstract final class AgentPlatforms {
       McpPaths.antigravityHooksPath,
     // Antigravity 没有已确认的全局独立 Command 文件位置。
     (AgentResourceKind.command, AgentPlatformId.antigravity) => null,
-    (AgentResourceKind.skill, AgentPlatformId.doubao) =>
-      McpPaths.doubaoSkillsPath,
-    // 豆包工作任务只读取本地技能；Rule / Command / Hook 无对等目录。
-    (
-      AgentResourceKind.rule ||
-      AgentResourceKind.command ||
-      AgentResourceKind.hook,
-      AgentPlatformId.doubao,
-    ) =>
-      null,
     (AgentResourceKind.skill, AgentPlatformId.cursor) =>
       McpPaths.cursorSkillsPath,
     (AgentResourceKind.skill, AgentPlatformId.codex) =>
@@ -310,7 +202,8 @@ abstract final class AgentPlatforms {
       McpPaths.openCodeCommandsPath,
     (AgentResourceKind.rule, AgentPlatformId.cursor) =>
       McpPaths.cursorRulesPath,
-    (AgentResourceKind.rule, AgentPlatformId.codex) => McpPaths.codexRulesPath,
+    (AgentResourceKind.rule, AgentPlatformId.codex) =>
+      McpPaths.codexAgentsMdPath,
     (AgentResourceKind.rule, AgentPlatformId.openCode) =>
       McpPaths.openCodeConfigDirectory,
     (AgentResourceKind.hook, AgentPlatformId.cursor) =>
@@ -330,21 +223,6 @@ abstract final class AgentPlatforms {
   static String? _openCodeMcpConfigPath() => McpPaths.openCodeMcpConfigPath;
 
   static String? _openCodeConfigDirectory() => McpPaths.openCodeConfigDirectory;
-
-  static String? _workBuddyMcpConfigPath() => McpPaths.workBuddyMcpConfigPath;
-
-  static String? _workBuddyConfigDirectory() =>
-      McpPaths.workBuddyConfigDirectory;
-
-  static String? _workBuddyAiMcpConfigPath() =>
-      McpPaths.workBuddyAiMcpConfigPath;
-
-  static String? _workBuddyAiConfigDirectory() =>
-      McpPaths.workBuddyAiConfigDirectory;
-
-  static String? _deepSeekMcpConfigPath() => McpPaths.deepSeekMcpConfigPath;
-
-  static String? _deepSeekConfigDirectory() => McpPaths.deepSeekConfigDirectory;
 
   static String? _antigravityMcpConfigPath() =>
       McpPaths.antigravityMcpConfigPath;

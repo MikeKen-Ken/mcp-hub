@@ -427,4 +427,68 @@ void main() {
       2,
     );
   });
+
+  test('ClientResources.restore prunes old clients-* backup folders to retention cap', () async {
+    final home = p.join(temp.path, 'retention_client');
+    final cmds = Directory(p.join(home, 'commands'))..createSync(recursive: true);
+    final backupDir = Directory(p.join(temp.path, 'retention_backups'));
+    final resources = ClientResources({
+      'cursor/commands': cmds.path,
+    }, backupDir);
+
+    for (var i = 0; i < 5; i++) {
+      final zip = await resources.packAsync({
+        'cursor/commands/a.md': Uint8List.fromList(utf8.encode('v$i')),
+      }, null);
+      expect(await resources.restore(zip), 1);
+    }
+
+    final retained = backupDir
+        .listSync(followLinks: false)
+        .whereType<Directory>()
+        .where((d) => p.basename(d.path).startsWith('clients-'))
+        .toList();
+    expect(retained.length, ClientResources.maxRetainedBackups);
+  });
+
+  test('ClientResources.unpack skips retired platform entries and rejects unknown roots', () {
+    final resources = ClientResources({
+      'cursor/commands': 'cursor',
+      'opencode/commands': 'opencode',
+    }, temp);
+    final legacyArchive = ZipEncoder().encodeBytes(
+      Archive()
+        ..addFile(ArchiveFile('cursor/commands/ok.md', 2, utf8.encode('ok')))
+        ..addFile(
+          ArchiveFile('workbuddy/skills/a/SKILL.md', 2, utf8.encode('wb')),
+        )
+        ..addFile(ArchiveFile('deepseek/AGENTS.md', 3, utf8.encode('dsh')))
+        ..addFile(
+          ArchiveFile('doubao/skills/b/SKILL.md', 2, utf8.encode('db')),
+        ),
+    );
+    final unpacked = resources.unpack(legacyArchive);
+    expect(unpacked.keys, ['cursor/commands/ok.md']);
+
+    final unknownArchive = ZipEncoder().encodeBytes(
+      Archive()
+        ..addFile(ArchiveFile('evil/skills/a.md', 2, utf8.encode('no'))),
+    );
+    expect(() => resources.unpack(unknownArchive), throwsFormatException);
+  });
+
+  test('P1-05 ClientResources.pack produces deterministic bytes across timestamps', () async {
+    final resources = ClientResources({
+      'cursor/commands': 'cursor',
+      'opencode/commands': 'opencode',
+    }, temp);
+    final files = {
+      'cursor/commands/a.md': Uint8List.fromList(utf8.encode('hello')),
+      'opencode/commands/b.md': Uint8List.fromList(utf8.encode('world')),
+    };
+    final first = resources.pack(files, null);
+    await Future<void>.delayed(const Duration(milliseconds: 2100));
+    final second = resources.pack(files, null);
+    expect(second, equals(first));
+  });
 }

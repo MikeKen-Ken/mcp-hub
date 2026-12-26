@@ -22,9 +22,9 @@ Future<bool> confirmHubConfigurationMerge(BuildContext context) {
     title: tr('确认合并 Hub 配置？', 'Merge Hub configuration?'),
     body: tr(
       'MCP 清单合并会立即更新 Hub 列表；文件夹资源合并会写入本地 Hub 缓存。\n\n'
-          'Cursor 正式目录和客户端 MCP 配置暂不会改动。',
+          'Antigravity 正式目录和客户端 MCP 配置暂不会改动。',
       'Catalog merge changes the Hub list now. Folder resource merge writes the Hub cache.\n\n'
-          'Cursor folders and Client MCP config do not change.',
+          'Antigravity folders and Client MCP config do not change.',
     ),
   );
 }

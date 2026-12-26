@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import '../../common/app_locale.dart';
 import 'app_update_constants.dart';
 import 'github_release_models.dart';
@@ -31,6 +33,7 @@ class GithubReleaseClient {
   }) : _httpClient = httpClient ?? HttpClient(),
        _httpGetOverride = httpGet {
     _httpClient.userAgent = AppUpdateConstants.userAgent;
+    _httpClient.connectionTimeout = const Duration(seconds: 15);
   }
 
   final HttpClient _httpClient;
@@ -127,6 +130,19 @@ class GithubReleaseClient {
     return parts.first.toLowerCase();
   }
 
+  Future<String?> optionalChecksum(GithubReleaseAsset asset) async {
+    final result = await _get(Uri.parse('${asset.browserDownloadUrl}.sha256'));
+    if (result.statusCode == 404) return null;
+    _ensureOk(result, label: 'SHA-256');
+    final parts = result.body.trim().split(RegExp(r'\s+'));
+    if (parts.length != 2 ||
+        parts.last != asset.name ||
+        !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(parts.first)) {
+      throw const FormatException('Invalid release checksum');
+    }
+    return parts.first.toLowerCase();
+  }
+
   /// 下载到 [destination]，[onProgress] 为 0.0–1.0（未知总长时可能为 null）。
   Future<void> downloadAsset(
     GithubReleaseAsset asset,
@@ -134,11 +150,14 @@ class GithubReleaseClient {
     void Function(double? progress)? onProgress,
   }) async {
     final uri = Uri.parse(asset.browserDownloadUrl);
-    final request = await _httpClient.getUrl(uri);
+    final request = await _httpClient
+        .getUrl(uri)
+        .timeout(const Duration(seconds: 30));
     _applyHeaders(request, uri);
     request.followRedirects = true;
-    final response = await request.close();
+    final response = await request.close().timeout(const Duration(minutes: 5));
     if (response.statusCode < 200 || response.statusCode >= 300) {
+      await response.drain<void>();
       throw StateError(
         tr(
           '下载失败（HTTP ${response.statusCode}）',
@@ -150,7 +169,7 @@ class GithubReleaseClient {
     var received = 0;
     final sink = destination.openWrite();
     try {
-      await for (final chunk in response) {
+      await for (final chunk in response.timeout(const Duration(seconds: 60))) {
         sink.add(chunk);
         received += chunk.length;
         if (onProgress != null) {
@@ -174,9 +193,10 @@ class GithubReleaseClient {
     required bool windows,
   }) async {
     final version = release.versionLabel;
-    final tag = release.tagName.startsWith('v')
-        ? release.tagName
-        : 'v${release.tagName}';
+    final tags = <String>[
+      release.tagName,
+      if (!release.tagName.startsWith('v')) 'v${release.tagName}',
+    ];
     final candidates = <String>[];
     if (android) {
       candidates.addAll([
@@ -188,17 +208,19 @@ class GithubReleaseClient {
       candidates.add('McpHub-$version-windows-x86-64.zip');
     }
 
-    for (final name in candidates) {
-      final url =
-          'https://github.com/$owner/$repo/releases/download/$tag/$name';
-      final ok = await _headExists(Uri.parse(url));
-      if (!ok) continue;
-      return GithubReleaseAsset(
-        name: name,
-        browserDownloadUrl: url,
-        size: 0,
-        updatedAt: release.publishedAt,
-      );
+    for (final tag in tags) {
+      for (final name in candidates) {
+        final url =
+            'https://github.com/$owner/$repo/releases/download/$tag/$name';
+        final ok = await _headExists(Uri.parse(url));
+        if (!ok) continue;
+        return GithubReleaseAsset(
+          name: name,
+          browserDownloadUrl: url,
+          size: 0,
+          updatedAt: release.publishedAt,
+        );
+      }
     }
 
     // Atom/约定名都失败时，回退到 Release 已带的 assets（API 路径）
@@ -209,27 +231,53 @@ class GithubReleaseClient {
     );
   }
 
+  @visibleForTesting
+  Future<bool> headExistsForTest(Uri uri) => _headExists(uri);
+
   Future<bool> _headExists(Uri uri) async {
     try {
-      final request = await _httpClient.openUrl('HEAD', uri);
+      final request = await _httpClient
+          .openUrl('HEAD', uri)
+          .timeout(const Duration(seconds: 30));
       _applyHeaders(request, uri);
       request.followRedirects = true;
-      final response = await request.close();
+      final response = await request.close().timeout(
+        const Duration(seconds: 30),
+      );
       await response.drain<void>();
-      return response.statusCode >= 200 && response.statusCode < 400;
-    } catch (_) {
-      // 部分环境对 HEAD 不友好，改试 Range GET
-      try {
-        final request = await _httpClient.getUrl(uri);
-        _applyHeaders(request, uri);
-        request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
-        request.followRedirects = true;
-        final response = await request.close();
-        await response.drain<void>();
-        return response.statusCode >= 200 && response.statusCode < 400;
-      } catch (_) {
+      if (response.statusCode >= 200 && response.statusCode < 400) {
+        return true;
+      }
+      if (response.statusCode == 404 || response.statusCode == 410) {
         return false;
       }
+    } catch (_) {
+      // Fall through to Range GET when HEAD fails or is blocked.
+    }
+    try {
+      final request = await _httpClient
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 30));
+      _applyHeaders(request, uri);
+      request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+      request.followRedirects = true;
+      final response = await request.close().timeout(
+        const Duration(seconds: 30),
+      );
+      final ok = response.statusCode >= 200 && response.statusCode < 400;
+      if (response.statusCode == 200 &&
+          (response.contentLength < 0 || response.contentLength > 64 * 1024)) {
+        // Server ignored Range header; detach and destroy socket instead of draining full body.
+        try {
+          final socket = await response.detachSocket();
+          socket.destroy();
+        } catch (_) {}
+        return true;
+      }
+      await response.drain<void>();
+      return ok;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -238,10 +286,15 @@ class GithubReleaseClient {
     if (override != null) {
       return override(uri);
     }
-    final request = await _httpClient.getUrl(uri);
+    final request = await _httpClient
+        .getUrl(uri)
+        .timeout(const Duration(seconds: 30));
     _applyHeaders(request, uri);
-    final response = await request.close();
-    final body = await response.transform(utf8.decoder).join();
+    final response = await request.close().timeout(const Duration(seconds: 30));
+    final body = await response
+        .transform(utf8.decoder)
+        .join()
+        .timeout(const Duration(seconds: 30));
     return ReleaseHttpResult(
       statusCode: response.statusCode,
       body: body,
@@ -307,6 +360,9 @@ List<GithubReleaseInfo> parseReleasesAtom(
         ? ''
         : releaseNotesToPlainText(_decodeBasicXml(rawContent));
 
+    final versionLabel = tagName.startsWith('v') || tagName.startsWith('V')
+        ? tagName.substring(1)
+        : tagName;
     results.add(
       GithubReleaseInfo(
         tagName: tagName,
@@ -314,7 +370,7 @@ List<GithubReleaseInfo> parseReleasesAtom(
         body: body,
         htmlUrl: link,
         draft: false,
-        prerelease: false,
+        prerelease: versionLabel.contains('-'),
         publishedAt: DateTime.tryParse(updated ?? ''),
         assets: const [],
       ),

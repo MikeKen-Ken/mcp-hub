@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../common/process_runner.dart';
 import 'mcp_repo_service.dart';
 
 /// `git pull` 成功后的依赖同步与构建（Node / uv 等）。
@@ -102,15 +104,31 @@ abstract final class McpRepoPostPull {
     required String label,
     String? successMessage,
   }) async {
-    final result = await Process.run(
-      command,
-      args,
-      workingDirectory: localPath,
-      runInShell: true,
-    );
+    final ({int exitCode, String stdout, String stderr}) result;
+    try {
+      result = await ProcessRunner.runWithTimeout(
+        command,
+        args,
+        workingDirectory: localPath,
+        runInShell: Platform.isWindows,
+        timeout: const Duration(minutes: 5),
+      );
+    } on TimeoutException {
+      return McpRepoCloneResult(
+        ok: false,
+        localPath: localPath,
+        message: '$label timed out (5 min)',
+      );
+    } on ProcessException catch (error) {
+      return McpRepoCloneResult(
+        ok: false,
+        localPath: localPath,
+        message: '$label failed to start: $error',
+      );
+    }
     if (result.exitCode != 0) {
-      final err = (result.stderr as String).trim();
-      final out = (result.stdout as String).trim();
+      final err = result.stderr.trim();
+      final out = result.stdout.trim();
       final detail = err.isNotEmpty ? err : out;
       return McpRepoCloneResult(
         ok: false,

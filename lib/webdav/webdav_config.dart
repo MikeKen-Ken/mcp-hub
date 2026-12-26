@@ -127,7 +127,13 @@ class WebDavConfigStore {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_key);
     if (raw == null || raw.isEmpty) return WebDavConfig.empty;
-    return WebDavConfig.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return WebDavConfig.empty;
+      return WebDavConfig.fromJson(decoded);
+    } catch (_) {
+      return WebDavConfig.empty;
+    }
   }
 
   Future<void> save(WebDavConfig config) async {

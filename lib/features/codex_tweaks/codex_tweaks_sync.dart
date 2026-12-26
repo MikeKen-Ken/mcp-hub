@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import '../../common/resilient_file_ops.dart';
 
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
@@ -258,6 +259,16 @@ class CodexTweaksSync {
           await Directory(backup).rename(target.path);
         }
         rethrow;
+      }
+      if (moved) {
+        final exactBackupName = RegExp('^${RegExp.escape(id)}-[^-]+\$');
+        await ResilientFileOps.pruneOldBackupDirs(
+          work,
+          '$id-',
+          3,
+          preservePath: ticket.path,
+          matcher: exactBackupName.hasMatch,
+        );
       }
       return moved ? backup : null;
     } finally {

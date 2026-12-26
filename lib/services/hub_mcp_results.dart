@@ -23,14 +23,19 @@ String? mcpTrimmedString(Object? value) {
   return text.isEmpty ? null : text;
 }
 
-bool mcpBool(Object? value, {bool fallback = false}) {
+bool mcpBool(Object? value, {bool fallback = false}) =>
+    mcpStrictBool(value) ?? fallback;
+
+/// Parses a strict boolean (`bool`, `"true"`/`"false"`, `"1"`/`"0"`), returning
+/// `null` when [value] is present but invalid.
+bool? mcpStrictBool(Object? value) {
   if (value is bool) return value;
   if (value is String) {
-    final lower = value.toLowerCase();
+    final lower = value.trim().toLowerCase();
     if (lower == 'true' || lower == '1') return true;
     if (lower == 'false' || lower == '0') return false;
   }
-  return fallback;
+  return null;
 }
 
 List<String> mcpStringList(Object? value) {

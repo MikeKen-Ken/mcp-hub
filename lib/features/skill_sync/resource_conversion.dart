@@ -111,6 +111,12 @@ class ResourceConversion {
     final flagHint = converted.enabledFeatureFlag
         ? tr('；已写入 features.hooks = true', '; wrote features.hooks = true')
         : '';
+    final trustHint = converted.convertedHooks > 0
+        ? tr(
+            '；若 Codex 首次加载新/变更 Hook，请在 Codex 运行 /hooks 确认信任',
+            '; run /hooks in Codex to trust new or updated hooks',
+          )
+        : '';
     return SkillSyncResult(
       ok: true,
       target: SkillTarget.codex,
@@ -118,17 +124,17 @@ class ResourceConversion {
       packageCount: converted.convertedHooks,
       message: converted.convertedHooks == 0
           ? tr(
-              'Cursor Hook 为空或无可映射事件，已写入 Codex hooks.json'
+              'Antigravity Hook 为空或无可映射事件，已写入 Codex hooks.json'
                   '$skipHint$flagHint → ${codex.hooksJsonPath}',
-              'Cursor Hooks empty or unmapped; wrote Codex hooks.json'
+              'Antigravity Hooks empty or unmapped; wrote Codex hooks.json'
                   '$skipHint$flagHint → ${codex.hooksJsonPath}',
             )
           : tr(
-              '已从 Cursor 转换 ${converted.convertedHooks} 条 Hook 到 Codex'
-                  '（复制 ${converted.copiedFiles} 个文件$skipHint$flagHint）'
+              '已从 Antigravity 转换 ${converted.convertedHooks} 条 Hook 到 Codex'
+                  '（复制 ${converted.copiedFiles} 个文件$skipHint$flagHint$trustHint）'
                   ' → ${codex.hooksJsonPath}',
-              'Converted ${converted.convertedHooks} Hooks from Cursor to Codex'
-                  ' (${converted.copiedFiles} files$skipHint$flagHint)'
+              'Converted ${converted.convertedHooks} Hooks from Antigravity to Codex'
+                  ' (${converted.copiedFiles} files$skipHint$flagHint$trustHint)'
                   ' → ${codex.hooksJsonPath}',
             ),
     );
@@ -144,8 +150,8 @@ class ResourceConversion {
         ok: true,
         target: SkillTarget.openCode,
         message: tr(
-          'Cursor Skill 目录不存在，跳过转换 → $source',
-          'Cursor Skill directory not found, skipped → $source',
+          'Antigravity Skill 目录不存在，跳过转换 → $source',
+          'Antigravity Skill directory not found, skipped → $source',
         ),
       );
     }
@@ -178,13 +184,13 @@ class ResourceConversion {
       packageCount: skills.packages,
       message: skills.packages == 0 && skills.errors.isEmpty
           ? tr(
-              'Cursor Skill 目录为空，未转换任何包$removeHint → $target',
-              'Cursor Skill directory is empty, nothing converted$removeHint → $target',
+              'Antigravity Skill 目录为空，未转换任何包$removeHint → $target',
+              'Antigravity Skill directory is empty, nothing converted$removeHint → $target',
             )
           : tr(
-              '已从 Cursor 批量转换 ${skills.packages} 个 Skill 到 Open Code'
+              '已从 Antigravity 批量转换 ${skills.packages} 个 Skill 到 Open Code'
                   '（复制 ${skills.copiedFiles} 个文件$extraHint$removeHint$errorHint）→ $target',
-              'Converted ${skills.packages} Skills from Cursor to Open Code'
+              'Converted ${skills.packages} Skills from Antigravity to Open Code'
                   ' (${skills.copiedFiles} files$extraHint$removeHint$errorHint) → $target',
             ),
     );
@@ -278,8 +284,8 @@ class ResourceConversion {
         ok: true,
         target: SkillTarget.codex,
         message: tr(
-          'Cursor Skill 目录不存在，跳过转换 → $source',
-          'Cursor Skill directory not found, skipped → $source',
+          'Antigravity Skill 目录不存在，跳过转换 → $source',
+          'Antigravity Skill directory not found, skipped → $source',
         ),
       );
     }
@@ -318,14 +324,14 @@ class ResourceConversion {
       packageCount: converted.items.length,
       message: converted.items.isEmpty && converted.errors.isEmpty
           ? tr(
-              'Cursor Skill 目录为空，未转换任何包$removeHint → $target',
-              'Cursor Skill directory is empty, nothing converted$removeHint → $target',
+              'Antigravity Skill 目录为空，未转换任何包$removeHint → $target',
+              'Antigravity Skill directory is empty, nothing converted$removeHint → $target',
             )
           : tr(
-              '已从 Cursor 批量转换 ${converted.items.length} 个 Skill 到 Codex'
+              '已从 Antigravity 批量转换 ${converted.items.length} 个 Skill 到 Codex'
                   '（复制 $copied 个文件，并写入 agents/openai.yaml'
                   '$extraHint$removeHint$errorHint）→ $target',
-              'Converted ${converted.items.length} Skills from Cursor to Codex'
+              'Converted ${converted.items.length} Skills from Antigravity to Codex'
                   ' ($copied files, wrote agents/openai.yaml'
                   '$extraHint$removeHint$errorHint) → $target',
             ),

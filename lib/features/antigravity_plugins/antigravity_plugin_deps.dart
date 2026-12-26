@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
 import '../../common/app_locale.dart';
+import '../../common/process_runner.dart';
 
 typedef PluginCommandRunner =
     Future<({int exitCode, String stderr})> Function(
@@ -31,7 +33,13 @@ class AntigravityPluginDeps {
     }
 
     final exe = Platform.isWindows ? 'npm.cmd' : 'npm';
-    const args = ['install', '--omit=dev', '--no-audit', '--no-fund'];
+    const args = [
+      'install',
+      '--omit=dev',
+      '--no-audit',
+      '--no-fund',
+      '--ignore-scripts',
+    ];
     try {
       final result = await (runner ?? _defaultRun)(exe, args, pluginDir);
       if (result.exitCode == 0) {
@@ -70,12 +78,13 @@ class AntigravityPluginDeps {
     List<String> arguments,
     String workingDirectory,
   ) async {
-    final res = await Process.run(
+    final res = await ProcessRunner.runWithTimeout(
       executable,
       arguments,
       workingDirectory: workingDirectory,
       runInShell: Platform.isWindows,
+      timeout: const Duration(minutes: 3),
     );
-    return (exitCode: res.exitCode, stderr: '${res.stderr}');
+    return (exitCode: res.exitCode, stderr: res.stderr);
   }
 }

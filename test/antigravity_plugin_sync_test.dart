@@ -241,7 +241,10 @@ void main() {
     expect(Directory(p.join(machineBPlugins.path, 'obsolete-local')).existsSync(), isFalse);
     expect(applyRes.message, contains('清理多余插件 2 个'));
     expect(npmCalls.length, 1);
-    expect(npmCalls.first.$2, containsAll(['install', '--omit=dev']));
+    expect(
+      npmCalls.first.$2,
+      containsAll(['install', '--omit=dev', '--ignore-scripts']),
+    );
   });
 
   test('合并模式保留本机独有的未上传插件', () async {
@@ -973,5 +976,150 @@ void main() {
     expect(staleData.existsSync(), isFalse);
     expect(keepAccounts.existsSync(), isTrue);
     expect(keepExe.existsSync(), isTrue);
+  });
+
+  test('P0-03 .syncignore 在上传/应用全链路生效且支持 ./ 与 ! 取反，复制失败时不执行 npm install', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_syncignore_p003_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final aPlugins = Directory(p.join(temp.path, 'a_plugins'))..createSync();
+    final aCache = Directory(p.join(temp.path, 'a_cache'))..createSync();
+    final bPlugins = Directory(p.join(temp.path, 'b_plugins'))..createSync();
+    final bCache = Directory(p.join(temp.path, 'b_cache'))..createSync();
+
+    final aDemo = Directory(p.join(aPlugins.path, 'demo'))..createSync();
+    File(p.join(aDemo.path, 'plugin.json')).writeAsStringSync('{"name":"demo"}');
+    File(p.join(aDemo.path, 'package.json')).writeAsStringSync('{"name":"demo"}');
+    File(p.join(aDemo.path, '.syncignore')).writeAsStringSync(
+      './local-only.txt\n*.tmpnote\n!keep.tmpnote\n',
+    );
+    File(p.join(aDemo.path, 'local-only.txt')).writeAsStringSync('secret-local');
+    File(p.join(aDemo.path, 'drop.tmpnote')).writeAsStringSync('ignore-me');
+    File(p.join(aDemo.path, 'keep.tmpnote')).writeAsStringSync('sync-me');
+
+    final transfer = _InMemoryZipTransfer();
+    final svcA = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => aPlugins.path,
+      cacheDirProvider: () => aCache.path,
+      zipTransfer: transfer,
+    );
+    await svcA.initialize();
+    final pushRes = await svcA.pushToWebDav();
+    expect(pushRes.ok, isTrue, reason: pushRes.message);
+
+    // Pre-create ignored local-only file on B and ensure apply does not delete it
+    final bDemo = Directory(p.join(bPlugins.path, 'demo'))..createSync();
+    File(p.join(bDemo.path, 'local-only.txt')).writeAsStringSync('b-keep');
+    File(p.join(bDemo.path, 'drop.tmpnote')).writeAsStringSync('b-keep-tmp');
+
+    var npmCalls = 0;
+    final svcB = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => bPlugins.path,
+      cacheDirProvider: () => bCache.path,
+      zipTransfer: transfer,
+      depsInstaller: AntigravityPluginDeps(
+        runner: (exe, args, cwd) async {
+          npmCalls += 1;
+          return (exitCode: 0, stderr: '');
+        },
+      ),
+    );
+    await svcB.initialize();
+    expect((await svcB.pullFromWebDav()).ok, isTrue);
+    expect(
+      File(p.join(bCache.path, 'demo', 'local-only.txt')).existsSync(),
+      isFalse,
+    );
+    expect(
+      File(p.join(bCache.path, 'demo', 'drop.tmpnote')).existsSync(),
+      isFalse,
+    );
+    expect(
+      File(p.join(bCache.path, 'demo', 'keep.tmpnote')).existsSync(),
+      isTrue,
+    );
+
+    expect((await svcB.applyFromCache()).ok, isTrue);
+    expect(File(p.join(bDemo.path, 'local-only.txt')).readAsStringSync(), 'b-keep');
+    expect(File(p.join(bDemo.path, 'drop.tmpnote')).readAsStringSync(), 'b-keep-tmp');
+    expect(File(p.join(bDemo.path, 'keep.tmpnote')).readAsStringSync(), 'sync-me');
+    expect(npmCalls, 1);
+
+    // Failure during file apply must skip npm install.
+    final failTarget = Directory(p.join(temp.path, 'fail_plugins'))..createSync();
+    final failDemo = Directory(p.join(failTarget.path, 'demo'))..createSync();
+    final outside = Directory(p.join(temp.path, 'outside_p003'))..createSync();
+    final linkPath = p.join(failDemo.path, 'plugin.json');
+    if (Platform.isWindows) {
+      await Process.run('cmd', ['/c', 'mklink', '/J', linkPath, outside.path]);
+    } else {
+      await Link(linkPath).create(outside.path);
+    }
+    var failNpmCalls = 0;
+    final svcFail = AntigravityPluginSyncService(
+      loadConfig: () async => configured,
+      pluginsDirProvider: () => failTarget.path,
+      cacheDirProvider: () => bCache.path,
+      zipTransfer: transfer,
+      depsInstaller: AntigravityPluginDeps(
+        runner: (exe, args, cwd) async {
+          failNpmCalls += 1;
+          return (exitCode: 0, stderr: '');
+        },
+      ),
+    );
+    await svcFail.initialize();
+    final failRes = await svcFail.applyFromCache();
+    expect(failRes.ok, isFalse);
+    expect(failNpmCalls, 0);
+  });
+
+  test('P1-03 computePluginDirectoryDiffAndCold 与 scanExtraPluginsAndCold 单遍完成差异与冷热判定', () async {
+    final temp = await Directory.systemTemp.createTemp('ag_plugin_iso_diff_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    final src = Directory(p.join(temp.path, 'src_plugin'))..createSync();
+    final dst = Directory(p.join(temp.path, 'dst_plugin'))..createSync();
+    File(p.join(src.path, 'index.js')).writeAsStringSync('console.log(2);');
+    File(p.join(src.path, 'sidecars', 'worker.js'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('// worker');
+    File(p.join(dst.path, 'index.js')).writeAsStringSync('console.log(1);');
+    File(p.join(dst.path, 'stale.js')).writeAsStringSync('// stale');
+
+    final res = await AntigravityDiffSync.computePluginDirectoryDiffAndCold(
+      sourceDir: src.path,
+      targetDir: dst.path,
+      useSyncIgnore: true,
+    );
+    expect(res.isCold, isTrue);
+    expect(res.diff.toWrite, contains('index.js'));
+    expect(res.diff.toWrite, contains('sidecars/worker.js'));
+    expect(res.diff.toDelete, ['stale.js']);
+
+    final pluginsRoot = Directory(p.join(temp.path, 'plugins_root'))
+      ..createSync();
+    File(p.join(pluginsRoot.path, 'kept', 'plugin.json'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    File(p.join(pluginsRoot.path, 'extra-hot', 'plugin.json'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('{}');
+    File(p.join(pluginsRoot.path, 'extra-cold', 'native.dll'))
+      ..createSync(recursive: true)
+      ..writeAsBytesSync([1, 2, 3]);
+
+    final extras = await AntigravityDiffSync.scanExtraPluginsAndCold(
+      pluginsDir: pluginsRoot.path,
+      cachedDirNames: {'kept'},
+      titlesByDir: {'extra-hot': 'Hot Extra'},
+    );
+    expect(extras.length, 2);
+    final byDir = {for (final e in extras) e.dirName: e};
+    expect(byDir['extra-hot']!.title, 'Hot Extra');
+    expect(byDir['extra-hot']!.isCold, isFalse);
+    expect(byDir['extra-cold']!.isCold, isTrue);
   });
 }

@@ -125,13 +125,19 @@ class CursorToCodexSkillConverter {
 
     final skillMdPath = p.join(targetDir, 'SKILL.md');
     final doc = await SkillMdDocument.parseFile(skillMdPath);
-    // 以 Cursor 为准：每次覆盖 Codex 隐式调用开关，不保留旧 yaml。
+    // 保留源目录手写的 agents/openai.yaml 元数据，但始终以 SKILL.md 同步 allow_implicit_invocation。
     final allowImplicit = doc.allowImplicitInvocationFromFrontmatter ?? true;
-    final yaml = buildOpenAiYaml(
-      packageName: packageName,
-      document: doc,
-      allowImplicitInvocation: allowImplicit,
-    );
+    final srcYamlFile = File(p.join(cursorSkillDir, 'agents', 'openai.yaml'));
+    final srcYamlRaw = await srcYamlFile.exists()
+        ? (await srcYamlFile.readAsString())
+        : '';
+    final yaml = srcYamlRaw.trim().isNotEmpty
+        ? syncPolicyInOpenAiYaml(srcYamlRaw, allowImplicit)
+        : buildOpenAiYaml(
+            packageName: packageName,
+            document: doc,
+            allowImplicitInvocation: allowImplicit,
+          );
 
     final yamlPath = p.join(targetDir, 'agents', 'openai.yaml');
     await ResilientFileOps.writeStringIfChanged(File(yamlPath), yaml);
@@ -143,6 +149,46 @@ class CursorToCodexSkillConverter {
       deletedEntries: copy.deletedEntries,
       wroteOpenAiYaml: true,
     );
+  }
+
+  /// 保留源 `agents/openai.yaml` 的 `interface` 字段，仅把 `policy.allow_implicit_invocation` 同步为期望值。
+  static String syncPolicyInOpenAiYaml(String rawYaml, bool allowImplicit) {
+    var normalized = rawYaml.replaceAll('\r\n', '\n').trimRight();
+    if (normalized.startsWith('\uFEFF')) {
+      normalized = normalized.substring(1);
+    }
+    final allowPattern = RegExp(
+      r'^([ \t]*allow_implicit_invocation:[ \t]*)[^\n]*?([ \t]+#.*)?$',
+      multiLine: true,
+    );
+    if (allowPattern.hasMatch(normalized)) {
+      var replacedFirst = false;
+      final updatedLines = <String>[];
+      for (final line in normalized.split('\n')) {
+        final m = allowPattern.firstMatch(line);
+        if (m != null && line.trimLeft().startsWith('allow_implicit_invocation:')) {
+          if (!replacedFirst) {
+            replacedFirst = true;
+            updatedLines.add('${m[1]}$allowImplicit${m[2] ?? ''}');
+          }
+        } else {
+          updatedLines.add(line);
+        }
+      }
+      return '${updatedLines.join('\n')}\n';
+    }
+    final policyPattern = RegExp(
+      r'^([ \t]*)policy:[ \t]*(?:\{\})?([ \t]+#.*)?$',
+      multiLine: true,
+    );
+    if (policyPattern.hasMatch(normalized)) {
+      final updated = normalized.replaceFirstMapped(
+        policyPattern,
+        (m) => '${m[1]}policy:${m[2] ?? ''}\n${m[1]}  allow_implicit_invocation: $allowImplicit',
+      );
+      return '$updated\n';
+    }
+    return '$normalized\n\npolicy:\n  allow_implicit_invocation: $allowImplicit\n';
   }
 
   /// 生成 Codex `agents/openai.yaml` 内容。

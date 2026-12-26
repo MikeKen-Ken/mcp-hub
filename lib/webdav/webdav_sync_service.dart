@@ -33,6 +33,7 @@ class WebDavSyncService extends ChangeNotifier {
     PackageVersionStore? versionStore,
     PackageSyncStateStore? syncStateStore,
     this._attemptStore,
+    this.isExternalSyncBusy,
     this.onAutoSyncLogged,
   }) : _baseStore = baseStore ?? CatalogSyncBaseStore(),
        _catalogZip = catalogZip ?? CatalogZipCodec(),
@@ -49,6 +50,7 @@ class WebDavSyncService extends ChangeNotifier {
   final PackageVersionStore _versionStore;
   final PackageSyncStateStore _syncStateStore;
   final LastSyncAttemptStore? _attemptStore;
+  final bool Function()? isExternalSyncBusy;
   final void Function({
     required String action,
     required bool ok,
@@ -70,7 +72,19 @@ class WebDavSyncService extends ChangeNotifier {
   Timer? _debounceTimer;
   Timer? _pollTimer;
   bool _inFlight = false;
+  Completer<void>? _activeOp;
+  bool _currentPullAutomatic = false;
+  bool _disposed = false;
+  bool _pendingAutoSync = false;
   Map<String, int> _tombstones = {};
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  bool get isAutomaticPullInFlight => _currentPullAutomatic;
 
   Map<String, int> get tombstones => Map.unmodifiable(_tombstones);
 
@@ -78,8 +92,24 @@ class WebDavSyncService extends ChangeNotifier {
     _tombstones = Map<String, int>.from(value);
   }
 
+  Future<void> loadPendingTombstones() async {
+    final pending = await _baseStore.loadPendingTombstones();
+    for (final entry in pending.entries) {
+      final prev = _tombstones[entry.key] ?? 0;
+      if (entry.value > prev) {
+        _tombstones[entry.key] = entry.value;
+      }
+    }
+  }
+
   void rememberTombstone(String id) {
     _tombstones[id] = DateTime.now().millisecondsSinceEpoch;
+    unawaited(_baseStore.savePendingTombstones(_tombstones));
+  }
+
+  Future<void> rememberTombstoneAndPersist(String id) async {
+    _tombstones[id] = DateTime.now().millisecondsSinceEpoch;
+    await _baseStore.savePendingTombstones(_tombstones);
   }
 
   Client? _client(WebDavConfig config) => _zipTransfer.clientFor(config);
@@ -120,9 +150,12 @@ class WebDavSyncService extends ChangeNotifier {
   }
 
   void schedulePush() {
+    if (_disposed) return;
     unawaited(() async {
       final config = await _loadConfig();
-      if (!config.enabled || !config.autoSync || !config.isConfigured) return;
+      if (_disposed || !config.enabled || !config.autoSync || !config.isConfigured) {
+        return;
+      }
       _debounceTimer?.cancel();
       _debounceTimer = Timer(
         Duration(seconds: config.pushDebounceSeconds),
@@ -135,8 +168,11 @@ class WebDavSyncService extends ChangeNotifier {
 
   Future<void> startPolling() async {
     _pollTimer?.cancel();
+    if (_disposed) return;
     final config = await _loadConfig();
-    if (!config.enabled || !config.autoPull || !config.isConfigured) return;
+    if (_disposed || !config.enabled || !config.autoPull || !config.isConfigured) {
+      return;
+    }
     _pollTimer = Timer.periodic(
       Duration(seconds: config.pollIntervalSeconds),
       (_) => unawaited(mergeNow(automatic: true)),
@@ -151,6 +187,7 @@ class WebDavSyncService extends ChangeNotifier {
   /// 合并远端清单后再覆盖上传压缩包。
   Future<void> syncNow() async {
     await mergeNow();
+    if (status != CatalogSyncStatus.success) return;
     await pushNow();
   }
 
@@ -159,150 +196,206 @@ class WebDavSyncService extends ChangeNotifier {
     bool force = false,
     bool skipEmpty = false,
   }) async {
-    if (_inFlight) return;
-    final config = await _loadConfig();
-    if (!config.enabled || !config.isConfigured) return;
-    final client = _client(config);
-    if (client == null) return;
-
-    _inFlight = true;
-    lastOpSkipped = false;
-    final sw = Stopwatch()..start();
-    lastAction = tr('上传', 'Upload');
-    progress = SyncProgress(
-      label: tr('正在检查 MCP 清单变更', 'Checking MCP catalog changes'),
-      current: 0,
-      total: 2,
-    );
-    _setStatus(CatalogSyncStatus.syncing);
-    try {
-      final local = await _loadLocalDocument();
-      if (skipEmpty && local.servers.isEmpty) {
-        lastOpSkipped = true;
-        lastError = null;
-        _setStatus(CatalogSyncStatus.success);
+    if (_disposed) return;
+    if (automatic) {
+      if (_inFlight || (isExternalSyncBusy?.call() ?? false)) {
+        _pendingAutoSync = true;
         return;
       }
-      final doc = CatalogSyncDocument(
-        servers: local.servers,
-        updatedAt: DateTime.now().millisecondsSinceEpoch,
-        tombstones: {...local.tombstones, ..._tombstones},
+    } else {
+      while (_inFlight || _activeOp != null) {
+        final active = _activeOp;
+        if (active == null) break;
+        await active.future;
+      }
+      if (_disposed) return;
+    }
+
+    final op = Completer<void>();
+    _activeOp = op;
+    _inFlight = true;
+    var shouldRerunAuto = false;
+    try {
+      final config = await _loadConfig();
+      if (_disposed || !config.enabled || !config.isConfigured) return;
+      final client = _client(config);
+      if (client == null) return;
+
+      lastOpSkipped = false;
+      final sw = Stopwatch()..start();
+      lastAction = tr('上传', 'Upload');
+      progress = SyncProgress(
+        label: tr('正在检查 MCP 清单变更', 'Checking MCP catalog changes'),
+        current: 0,
+        total: 2,
       );
-      final scope = PackageSyncStateStore.scopeFor(config);
-      final localHash = _catalogContentHash(doc);
-      final zipRemote = WebDavZipPaths.catalogZip(config);
-      if (!force) {
-        final saved = _syncStateStore.get(PackageVersionStore.catalogKey);
-        if (saved != null &&
-            saved.configScope == scope &&
-            saved.lastUploadedHash == localHash &&
-            saved.remoteFingerprint != null) {
-          final remoteStat = await _safeReadRemoteStat(client, zipRemote);
-          if (remoteStat?.fingerprint != null &&
-              remoteStat!.fingerprint == saved.remoteFingerprint) {
-            lastOpSkipped = true;
-            lastError = null;
-            progress = SyncProgress(
-              label: tr(
-                'MCP 清单无变动，已跳过上传',
-                'MCP catalog unchanged; upload skipped',
-              ),
-              current: 2,
-              total: 2,
-            );
-            await _rememberAttempt(
-              ok: true,
-              shouldRecord: shouldRecordWebDavAttempt(
+      _setStatus(CatalogSyncStatus.syncing);
+      try {
+        final local = await _loadLocalDocument();
+        final sentTombstones = {...local.tombstones, ..._tombstones};
+        if (skipEmpty && local.servers.isEmpty && sentTombstones.isEmpty) {
+          lastOpSkipped = true;
+          lastError = null;
+          _setStatus(CatalogSyncStatus.success);
+          return;
+        }
+        final doc = CatalogSyncDocument(
+          servers: local.servers,
+          updatedAt: DateTime.now().millisecondsSinceEpoch,
+          tombstones: sentTombstones,
+        );
+        final scope = PackageSyncStateStore.scopeFor(config);
+        final localHash = _catalogContentHash(doc);
+        final zipRemote = WebDavZipPaths.catalogZip(config);
+        if (!force) {
+          final saved = _syncStateStore.get(PackageVersionStore.catalogKey);
+          if (saved != null &&
+              saved.configScope == scope &&
+              saved.lastUploadedHash == localHash &&
+              saved.remoteFingerprint != null) {
+            final remoteStat = await _safeReadRemoteStat(client, zipRemote);
+            if (remoteStat?.fingerprint != null &&
+                remoteStat!.fingerprint == saved.remoteFingerprint) {
+              lastOpSkipped = true;
+              lastError = null;
+              progress = SyncProgress(
+                label: tr(
+                  'MCP 清单无变动，已跳过上传',
+                  'MCP catalog unchanged; upload skipped',
+                ),
+                current: 2,
+                total: 2,
+              );
+              await _rememberAttempt(
                 ok: true,
-                isWebDavActivity: true,
-                automatic: automatic,
-                noOpSuccess: true,
-                dataChanged: false,
-              ),
-            );
-            _setStatus(CatalogSyncStatus.success);
-            return;
+                shouldRecord: shouldRecordWebDavAttempt(
+                  ok: true,
+                  isWebDavActivity: true,
+                  automatic: automatic,
+                  noOpSuccess: true,
+                  dataChanged: false,
+                ),
+              );
+              _setStatus(CatalogSyncStatus.success);
+              return;
+            }
           }
         }
-      }
 
-      progress = SyncProgress(
-        label: tr('正在上传压缩包', 'Uploading archive'),
-        current: 1,
-        total: 2,
-      );
-      notifyListeners();
-      await _writeCatalogZip(client, config, doc);
-      await _baseStore.save(doc);
-      _tombstones = Map<String, int>.from(doc.tombstones);
-      final afterStat = await _safeReadRemoteStat(
-        client,
-        zipRemote,
-        forceRefresh: true,
-      );
-      await _syncStateStore.save(
-        PackageVersionStore.catalogKey,
-        PackageSyncState(
-          configScope: scope,
-          lastUploadedHash: localHash,
-          remoteFingerprint: afterStat?.fingerprint,
-          localCacheHash: localHash,
-        ),
-      );
-      await _rememberCatalogUploadedAt(
-        dateTimeFromEpochMs(doc.updatedAt) ?? DateTime.now(),
-      );
-      lastError = null;
-      progress = SyncProgress(
-        label: tr('上传完成', 'Upload complete'),
-        current: 2,
-        total: 2,
-      );
-      await _rememberAttempt(
-        ok: true,
-        shouldRecord: shouldRecordWebDavAttempt(
-          ok: true,
-          isWebDavActivity: true,
-          automatic: automatic,
-          noOpSuccess: false,
-          dataChanged: true,
-        ),
-      );
-      _setStatus(CatalogSyncStatus.success);
-      if (automatic) {
-        onAutoSyncLogged?.call(
-          action: tr('自动上传 MCP 清单', 'Auto upload MCP catalog'),
-          ok: true,
-          message: tr(
-            '后台防抖自动上传成功（共 ${doc.servers.length} 个 MCP）',
-            'Background debounced auto upload succeeded (${doc.servers.length} MCPs)',
-          ),
-          dataChanged: true,
-          duration: sw.elapsed,
+        progress = SyncProgress(
+          label: tr('正在上传压缩包', 'Uploading archive'),
+          current: 1,
+          total: 2,
         );
-      }
-    } catch (error) {
-      lastError = '$error';
-      await _rememberAttempt(ok: false, shouldRecord: true);
-      _setStatus(CatalogSyncStatus.error);
-      debugPrint('WebDAV push failed: $error');
-      if (automatic) {
-        onAutoSyncLogged?.call(
-          action: tr('自动上传 MCP 清单', 'Auto upload MCP catalog'),
-          ok: false,
-          message: tr(
-            '后台自动上传失败：$error',
-            'Background auto upload failed: $error',
-          ),
-          dataChanged: false,
-          duration: sw.elapsed,
-          error: '$error',
+        _notify();
+        await _writeCatalogZip(client, config, doc);
+        await _baseStore.save(doc);
+        final remainingBeforeSave = <String, int>{};
+        for (final entry in _tombstones.entries) {
+          final sentTs = sentTombstones[entry.key];
+          if (sentTs == null || entry.value > sentTs) {
+            remainingBeforeSave[entry.key] = entry.value;
+          }
+        }
+        await _baseStore.savePendingTombstones(remainingBeforeSave);
+        final mergedTombstones = Map<String, int>.from(doc.tombstones);
+        var hasNewerPending = remainingBeforeSave.isNotEmpty;
+        for (final entry in _tombstones.entries) {
+          final sentTs = sentTombstones[entry.key];
+          if (sentTs == null || entry.value > sentTs) {
+            hasNewerPending = true;
+          }
+          final prev = mergedTombstones[entry.key] ?? 0;
+          if (entry.value > prev) {
+            mergedTombstones[entry.key] = entry.value;
+          }
+        }
+        _tombstones = mergedTombstones;
+        if (hasNewerPending && config.autoSync) {
+          _pendingAutoSync = true;
+        }
+        final afterStat = await _safeReadRemoteStat(
+          client,
+          zipRemote,
+          forceRefresh: true,
         );
+        await _syncStateStore.save(
+          PackageVersionStore.catalogKey,
+          PackageSyncState(
+            configScope: scope,
+            lastUploadedHash: localHash,
+            remoteFingerprint: afterStat?.fingerprint,
+            localCacheHash: localHash,
+          ),
+        );
+        await _rememberCatalogUploadedAt(
+          dateTimeFromEpochMs(doc.updatedAt) ?? DateTime.now(),
+        );
+        lastError = null;
+        progress = SyncProgress(
+          label: tr('上传完成', 'Upload complete'),
+          current: 2,
+          total: 2,
+        );
+        await _rememberAttempt(
+          ok: true,
+          shouldRecord: shouldRecordWebDavAttempt(
+            ok: true,
+            isWebDavActivity: true,
+            automatic: automatic,
+            noOpSuccess: false,
+            dataChanged: true,
+          ),
+        );
+        _setStatus(CatalogSyncStatus.success);
+        if (automatic) {
+          onAutoSyncLogged?.call(
+            action: tr('自动上传 MCP 清单', 'Auto upload MCP catalog'),
+            ok: true,
+            message: tr(
+              '后台防抖自动上传成功（共 ${doc.servers.length} 个 MCP）',
+              'Background debounced auto upload succeeded (${doc.servers.length} MCPs)',
+            ),
+            dataChanged: true,
+            duration: sw.elapsed,
+          );
+        }
+      } catch (error) {
+        lastError = '$error';
+        await _rememberAttempt(ok: false, shouldRecord: true);
+        _setStatus(CatalogSyncStatus.error);
+        debugPrint('WebDAV push failed: $error');
+        if (automatic) {
+          onAutoSyncLogged?.call(
+            action: tr('自动上传 MCP 清单', 'Auto upload MCP catalog'),
+            ok: false,
+            message: tr(
+              '后台自动上传失败：$error',
+              'Background auto upload failed: $error',
+            ),
+            dataChanged: false,
+            duration: sw.elapsed,
+            error: '$error',
+          );
+        }
       }
     } finally {
+      shouldRerunAuto =
+          _pendingAutoSync &&
+          !_disposed &&
+          status == CatalogSyncStatus.success &&
+          !(isExternalSyncBusy?.call() ?? false);
+      if (shouldRerunAuto) {
+        _pendingAutoSync = false;
+      }
       progress = null;
       _inFlight = false;
-      notifyListeners();
+      _activeOp = null;
+      if (!op.isCompleted) op.complete();
+      _notify();
+    }
+    if (shouldRerunAuto) {
+      unawaited(mergeNow(automatic: true));
     }
   }
 
@@ -321,182 +414,245 @@ class WebDavSyncService extends ChangeNotifier {
     bool automatic = false,
     bool force = false,
   }) async {
-    if (_inFlight) return;
-    final config = await _loadConfig();
-    if (!config.enabled || !config.isConfigured) return;
-    final client = _client(config);
-    if (client == null) return;
+    if (_disposed) return;
+    if (automatic) {
+      if (_inFlight || (isExternalSyncBusy?.call() ?? false)) {
+        _pendingAutoSync = true;
+        return;
+      }
+    } else {
+      while (_inFlight || _activeOp != null) {
+        final active = _activeOp;
+        if (active == null) break;
+        await active.future;
+      }
+      if (_disposed) return;
+    }
 
+    final op = Completer<void>();
+    _activeOp = op;
     _inFlight = true;
-    lastOpSkipped = false;
-    final sw = Stopwatch()..start();
-    lastAction = merge ? tr('合并', 'Merge') : tr('下载', 'Download');
-    progress = SyncProgress(
-      label: merge
-          ? tr('正在检查并合并 MCP 清单', 'Checking and merging MCP catalog')
-          : tr('正在检查并下载 MCP 清单', 'Checking and downloading MCP catalog'),
-      current: 0,
-      total: 3,
-    );
-    _setStatus(CatalogSyncStatus.syncing);
+    _currentPullAutomatic = automatic;
+    var shouldRerunAuto = false;
     try {
-      final zipRemote = WebDavZipPaths.catalogZip(config);
-      final scope = PackageSyncStateStore.scopeFor(config);
-      final remoteStat = await _safeReadRemoteStat(client, zipRemote);
-      final localRaw = await _loadLocalDocument();
-      final local = localRaw.copyWith(
-        tombstones: {...localRaw.tombstones, ..._tombstones},
-      );
-      final localHash = _catalogContentHash(local);
-      final saved = _syncStateStore.get(PackageVersionStore.catalogKey);
+      final config = await _loadConfig();
+      if (_disposed || !config.enabled || !config.isConfigured) return;
+      final client = _client(config);
+      if (client == null) return;
 
-      if (!force &&
-          remoteStat?.fingerprint != null &&
-          saved != null &&
-          saved.configScope == scope &&
-          saved.remoteFingerprint == remoteStat!.fingerprint) {
-        final canSkipMerge = merge && saved.lastUploadedHash == localHash;
-        final canSkipPull =
-            !merge &&
-            (saved.localCacheHash == localHash ||
-                saved.lastUploadedHash == localHash) &&
-            local.servers.isNotEmpty;
-        if (canSkipMerge || canSkipPull) {
-          lastOpSkipped = true;
-          lastError = null;
-          if (remoteStat.modifiedAt != null) {
-            await _rememberCatalogUploadedAt(remoteStat.modifiedAt);
+      lastOpSkipped = false;
+      final sw = Stopwatch()..start();
+      lastAction = merge ? tr('合并', 'Merge') : tr('下载', 'Download');
+      progress = SyncProgress(
+        label: merge
+            ? tr('正在检查并合并 MCP 清单', 'Checking and merging MCP catalog')
+            : tr('正在检查并下载 MCP 清单', 'Checking and downloading MCP catalog'),
+        current: 0,
+        total: 3,
+      );
+      _setStatus(CatalogSyncStatus.syncing);
+      try {
+        final zipRemote = WebDavZipPaths.catalogZip(config);
+        final scope = PackageSyncStateStore.scopeFor(config);
+        final remoteStat = await _safeReadRemoteStat(client, zipRemote);
+        final localRaw = await _loadLocalDocument();
+        final usedTombstones = {...localRaw.tombstones, ..._tombstones};
+        final local = localRaw.copyWith(tombstones: usedTombstones);
+        final localHash = _catalogContentHash(local);
+        final saved = _syncStateStore.get(PackageVersionStore.catalogKey);
+
+        if (!force &&
+            remoteStat?.fingerprint != null &&
+            saved != null &&
+            saved.configScope == scope &&
+            saved.remoteFingerprint == remoteStat!.fingerprint) {
+          final canSkipMerge = merge && saved.lastUploadedHash == localHash;
+          final canSkipPull =
+              !merge &&
+              (saved.localCacheHash == localHash ||
+                  saved.lastUploadedHash == localHash) &&
+              local.servers.isNotEmpty;
+          if (canSkipMerge || canSkipPull) {
+            lastOpSkipped = true;
+            lastError = null;
+            if (remoteStat.modifiedAt != null) {
+              await _rememberCatalogUploadedAt(remoteStat.modifiedAt);
+            }
+            progress = SyncProgress(
+              label: tr('MCP 清单无变动，已跳过', 'MCP catalog unchanged; skipped'),
+              current: 3,
+              total: 3,
+            );
+            await _rememberAttempt(
+              ok: true,
+              shouldRecord: shouldRecordWebDavAttempt(
+                ok: true,
+                isWebDavActivity: true,
+                automatic: automatic,
+                noOpSuccess: true,
+                dataChanged: false,
+              ),
+            );
+            _setStatus(CatalogSyncStatus.success);
+            return;
           }
+        }
+
+        final remote = await _readRemoteCatalog(client, config);
+        if (!merge && remote == null) {
+          lastError = null;
           progress = SyncProgress(
-            label: tr('MCP 清单无变动，已跳过', 'MCP catalog unchanged; skipped'),
+            label: tr('远端暂无清单', 'No remote catalog'),
             current: 3,
             total: 3,
-          );
-          await _rememberAttempt(
-            ok: true,
-            shouldRecord: shouldRecordWebDavAttempt(
-              ok: true,
-              isWebDavActivity: true,
-              automatic: automatic,
-              noOpSuccess: true,
-              dataChanged: false,
-            ),
           );
           _setStatus(CatalogSyncStatus.success);
           return;
         }
-      }
-
-      final remote = await _readRemoteCatalog(client, config);
-      if (!merge && remote == null) {
+        final remoteDoc = remote ?? CatalogSyncDocument.empty;
+        progress = SyncProgress(
+          label: merge
+              ? tr('正在合并清单', 'Merging catalog')
+              : tr('正在覆盖本机清单', 'Replacing local catalog'),
+          current: 1,
+          total: 3,
+        );
+        _notify();
+        final CatalogSyncDocument next;
+        if (merge) {
+          final base = await _baseStore.load();
+          next = CatalogMerge.merge(local: local, remote: remoteDoc, base: base);
+        } else {
+          next = remoteDoc;
+        }
+        progress = SyncProgress(
+          label: tr('正在写入本地', 'Writing locally'),
+          current: 2,
+          total: 3,
+        );
+        _notify();
+        await _applyDocument(next);
+        final uploadedBack = merge && !_sameDoc(next, remoteDoc);
+        if (uploadedBack) {
+          await _writeCatalogZip(client, config, next);
+        }
+        await _baseStore.save(next);
+        final remainingBeforeSave = <String, int>{};
+        for (final entry in _tombstones.entries) {
+          final usedTs = usedTombstones[entry.key];
+          final nextTs = next.tombstones[entry.key];
+          if ((usedTs == null || entry.value > usedTs) &&
+              (nextTs == null || entry.value > nextTs)) {
+            remainingBeforeSave[entry.key] = entry.value;
+          }
+        }
+        await _baseStore.savePendingTombstones(remainingBeforeSave);
+        final mergedTombstones = Map<String, int>.from(next.tombstones);
+        var hasNewerPending = remainingBeforeSave.isNotEmpty;
+        for (final entry in _tombstones.entries) {
+          final usedTs = usedTombstones[entry.key];
+          final nextTs = next.tombstones[entry.key];
+          if ((usedTs == null || entry.value > usedTs) &&
+              (nextTs == null || entry.value > nextTs)) {
+            hasNewerPending = true;
+          }
+          final prev = mergedTombstones[entry.key] ?? 0;
+          if (entry.value > prev) {
+            mergedTombstones[entry.key] = entry.value;
+          }
+        }
+        _tombstones = mergedTombstones;
+        if (merge && hasNewerPending && config.autoSync) {
+          _pendingAutoSync = true;
+        }
+        final finalStat = uploadedBack
+            ? await _safeReadRemoteStat(client, zipRemote, forceRefresh: true)
+            : (remoteStat ?? await _safeReadRemoteStat(client, zipRemote));
+        final nextHash = _catalogContentHash(next);
+        await _syncStateStore.save(
+          PackageVersionStore.catalogKey,
+          PackageSyncState(
+            configScope: scope,
+            lastUploadedHash: nextHash,
+            remoteFingerprint: finalStat?.fingerprint,
+            localCacheHash: nextHash,
+          ),
+        );
+        await _rememberCatalogUploadedAt(
+          uploadedBack
+              ? (dateTimeFromEpochMs(next.updatedAt) ?? finalStat?.modifiedAt)
+              : (dateTimeFromEpochMs(remoteDoc.updatedAt) ??
+                    finalStat?.modifiedAt),
+        );
         lastError = null;
         progress = SyncProgress(
-          label: tr('远端暂无清单', 'No remote catalog'),
+          label: merge
+              ? tr('合并完成', 'Merge complete')
+              : tr('下载完成', 'Download complete'),
           current: 3,
           total: 3,
         );
+        final dataChanged = !_sameDoc(next, local) || uploadedBack;
+        await _rememberAttempt(
+          ok: true,
+          shouldRecord: shouldRecordWebDavAttempt(
+            ok: true,
+            isWebDavActivity: true,
+            automatic: automatic,
+            noOpSuccess: false,
+            dataChanged: dataChanged,
+          ),
+        );
         _setStatus(CatalogSyncStatus.success);
-        return;
-      }
-      final remoteDoc = remote ?? CatalogSyncDocument.empty;
-      progress = SyncProgress(
-        label: merge
-            ? tr('正在合并清单', 'Merging catalog')
-            : tr('正在覆盖本机清单', 'Replacing local catalog'),
-        current: 1,
-        total: 3,
-      );
-      notifyListeners();
-      final CatalogSyncDocument next;
-      if (merge) {
-        final base = await _baseStore.load();
-        next = CatalogMerge.merge(local: local, remote: remoteDoc, base: base);
-      } else {
-        next = remoteDoc;
-      }
-      progress = SyncProgress(
-        label: tr('正在写入本地', 'Writing locally'),
-        current: 2,
-        total: 3,
-      );
-      notifyListeners();
-      await _applyDocument(next);
-      _tombstones = Map<String, int>.from(next.tombstones);
-      final uploadedBack = merge && !_sameDoc(next, remoteDoc);
-      if (uploadedBack) {
-        await _writeCatalogZip(client, config, next);
-      }
-      await _baseStore.save(next);
-      final finalStat = uploadedBack
-          ? await _safeReadRemoteStat(client, zipRemote, forceRefresh: true)
-          : (remoteStat ?? await _safeReadRemoteStat(client, zipRemote));
-      final nextHash = _catalogContentHash(next);
-      await _syncStateStore.save(
-        PackageVersionStore.catalogKey,
-        PackageSyncState(
-          configScope: scope,
-          lastUploadedHash: nextHash,
-          remoteFingerprint: finalStat?.fingerprint,
-          localCacheHash: nextHash,
-        ),
-      );
-      await _rememberCatalogUploadedAt(
-        dateTimeFromEpochMs(remoteDoc.updatedAt) ?? finalStat?.modifiedAt,
-      );
-      lastError = null;
-      progress = SyncProgress(
-        label: merge
-            ? tr('合并完成', 'Merge complete')
-            : tr('下载完成', 'Download complete'),
-        current: 3,
-        total: 3,
-      );
-      final dataChanged = !_sameDoc(next, local) || uploadedBack;
-      await _rememberAttempt(
-        ok: true,
-        shouldRecord: shouldRecordWebDavAttempt(
-          ok: true,
-          isWebDavActivity: true,
-          automatic: automatic,
-          noOpSuccess: false,
-          dataChanged: dataChanged,
-        ),
-      );
-      _setStatus(CatalogSyncStatus.success);
-      if (automatic && dataChanged) {
-        onAutoSyncLogged?.call(
-          action: tr('自动合并 MCP 清单', 'Auto merge MCP catalog'),
-          ok: true,
-          message: tr(
-            '后台轮询合并完成并检测到变更（当前共 ${next.servers.length} 个 MCP）',
-            'Background polling merge detected changes (${next.servers.length} MCPs)',
-          ),
-          dataChanged: true,
-          duration: sw.elapsed,
-        );
-      }
-    } catch (error) {
-      lastError = '$error';
-      await _rememberAttempt(ok: false, shouldRecord: true);
-      _setStatus(CatalogSyncStatus.error);
-      debugPrint('WebDAV pull failed: $error');
-      if (automatic) {
-        onAutoSyncLogged?.call(
-          action: tr('自动合并 MCP 清单', 'Auto merge MCP catalog'),
-          ok: false,
-          message: tr(
-            '后台自动合并失败：$error',
-            'Background auto merge failed: $error',
-          ),
-          dataChanged: false,
-          duration: sw.elapsed,
-          error: '$error',
-        );
+        if (automatic && dataChanged) {
+          onAutoSyncLogged?.call(
+            action: tr('自动合并 MCP 清单', 'Auto merge MCP catalog'),
+            ok: true,
+            message: tr(
+              '后台轮询合并完成并检测到变更（当前共 ${next.servers.length} 个 MCP）',
+              'Background polling merge detected changes (${next.servers.length} MCPs)',
+            ),
+            dataChanged: true,
+            duration: sw.elapsed,
+          );
+        }
+      } catch (error) {
+        lastError = '$error';
+        await _rememberAttempt(ok: false, shouldRecord: true);
+        _setStatus(CatalogSyncStatus.error);
+        debugPrint('WebDAV pull failed: $error');
+        if (automatic) {
+          onAutoSyncLogged?.call(
+            action: tr('自动合并 MCP 清单', 'Auto merge MCP catalog'),
+            ok: false,
+            message: tr(
+              '后台自动合并失败：$error',
+              'Background auto merge failed: $error',
+            ),
+            dataChanged: false,
+            duration: sw.elapsed,
+            error: '$error',
+          );
+        }
       }
     } finally {
+      shouldRerunAuto =
+          _pendingAutoSync &&
+          !_disposed &&
+          status == CatalogSyncStatus.success &&
+          !(isExternalSyncBusy?.call() ?? false);
+      if (shouldRerunAuto) {
+        _pendingAutoSync = false;
+      }
       progress = null;
+      _currentPullAutomatic = false;
       _inFlight = false;
-      notifyListeners();
+      _activeOp = null;
+      if (!op.isCompleted) op.complete();
+      _notify();
+    }
+    if (shouldRerunAuto) {
+      unawaited(mergeNow(automatic: true));
     }
   }
 
@@ -571,7 +727,7 @@ class WebDavSyncService extends ChangeNotifier {
       remotePath: zipPath,
     );
     if (bytes != null) {
-      return _catalogZip.decodeBytes(bytes);
+      return _catalogZip.decodeBytesAsync(bytes);
     }
 
     final legacy = await _readLegacyJson(
@@ -617,12 +773,14 @@ class WebDavSyncService extends ChangeNotifier {
 
   void _setStatus(CatalogSyncStatus value) {
     status = value;
-    notifyListeners();
+    _notify();
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _debounceTimer?.cancel();
+    _debounceTimer = null;
     stopPolling();
     super.dispose();
   }

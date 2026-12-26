@@ -139,6 +139,13 @@ SkillFolderCopyResult _copyContentsSync({
     throw StateError('源目录不存在：$sourceDir');
   }
   final target = Directory(targetDir);
+  if (FileSystemEntity.isLinkSync(target.path)) {
+    throw FormatException('Linked destination: ${target.path}');
+  }
+  final targetType = FileSystemEntity.typeSync(target.path, followLinks: false);
+  if (targetType == FileSystemEntityType.file) {
+    ResilientFileOps.deleteEntityResilientSync(File(target.path));
+  }
   target.createSync(recursive: true);
 
   final rootScope = applySyncPackFilter
@@ -169,6 +176,9 @@ SkillFolderCopyResult _mirrorContentsSync({
   final source = Directory(sourceDir);
   if (!source.existsSync()) {
     source.createSync(recursive: true);
+  }
+  if (FileSystemEntity.isLinkSync(targetDir)) {
+    throw FormatException('Linked destination: $targetDir');
   }
   final copied = _copyContentsSync(
     sourceDir: source.path,
@@ -228,7 +238,18 @@ SkillFolderCopyResult _copyDirSync({
         if (ignoreScope.matches(relPosix, isDirectory: true)) continue;
       }
       dirs += 1;
-      final childTarget = Directory(p.join(target.path, name));
+      final childTargetPath = p.join(target.path, name);
+      final childTargetType = FileSystemEntity.typeSync(
+        childTargetPath,
+        followLinks: false,
+      );
+      if (childTargetType == FileSystemEntityType.link) {
+        throw FormatException('Linked destination: $childTargetPath');
+      }
+      if (childTargetType == FileSystemEntityType.file) {
+        ResilientFileOps.deleteEntityResilientSync(File(childTargetPath));
+      }
+      final childTarget = Directory(childTargetPath);
       childTarget.createSync(recursive: true);
       final childScope = applySyncPackFilter
           ? ignoreScope.enterDirectorySync(entity, relPosix)
@@ -257,6 +278,13 @@ SkillFolderCopyResult _copyDirSync({
         if (ignoreScope.matches(relPosix, isDirectory: false)) continue;
       }
       final destFile = File(p.join(target.path, name));
+      final destType = FileSystemEntity.typeSync(
+        destFile.path,
+        followLinks: false,
+      );
+      if (destType == FileSystemEntityType.link) {
+        throw FormatException('Linked destination: ${destFile.path}');
+      }
       final wrote = ResilientFileOps.copyFileIfChangedSync(entity, destFile);
       files += 1;
       if (!wrote) unchanged += 1;
