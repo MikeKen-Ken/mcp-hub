@@ -7,10 +7,10 @@ on:
 
 concurrency:
   group: push-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   FLUTTER_VERSION: "3.44.0"
@@ -181,6 +181,8 @@ jobs:
     needs: [version, build_windows, build_linux]
     if: ${{ needs.build_windows.result == 'success' && needs.build_linux.result == 'success' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v6
@@ -218,6 +220,8 @@ jobs:
     needs: [version, upload_release]
     if: ${{ needs.upload_release.result == 'success' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
         with:
