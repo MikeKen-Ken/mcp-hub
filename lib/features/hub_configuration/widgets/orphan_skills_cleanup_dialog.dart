@@ -10,10 +10,15 @@ import '../../../widgets/hub_notice/hub_notice.dart';
 import '../../skill_sync/orphan_skills_cleaner.dart';
 
 /// 扫描并让用户勾选清理目标端多余 Skill（及旧版废弃 Codex 缓存）的弹窗。
-Future<void> showOrphanSkillsCleanupDialog(BuildContext context) async {
+Future<void> showOrphanSkillsCleanupDialog(
+  BuildContext context, {
+  Future<OrphanSkillScanResult> Function()? scanFn,
+  OrphanSkillsCleaner cleaner = const OrphanSkillsCleaner(),
+}) async {
   final result = await showDialog<OrphanSkillDeleteResult>(
     context: context,
-    builder: (_) => const _OrphanSkillsCleanupDialog(),
+    builder: (_) =>
+        _OrphanSkillsCleanupDialog(scanFn: scanFn, cleaner: cleaner),
   );
   if (result == null || !context.mounted) return;
   if (!result.ok) {
@@ -35,7 +40,13 @@ Future<void> showOrphanSkillsCleanupDialog(BuildContext context) async {
 }
 
 class _OrphanSkillsCleanupDialog extends StatefulWidget {
-  const _OrphanSkillsCleanupDialog();
+  const _OrphanSkillsCleanupDialog({
+    this.scanFn,
+    this.cleaner = const OrphanSkillsCleaner(),
+  });
+
+  final Future<OrphanSkillScanResult> Function()? scanFn;
+  final OrphanSkillsCleaner cleaner;
 
   @override
   State<_OrphanSkillsCleanupDialog> createState() =>
@@ -44,7 +55,7 @@ class _OrphanSkillsCleanupDialog extends StatefulWidget {
 
 class _OrphanSkillsCleanupDialogState
     extends State<_OrphanSkillsCleanupDialog> {
-  final _cleaner = const OrphanSkillsCleaner();
+  OrphanSkillsCleaner get _cleaner => widget.cleaner;
 
   OrphanSkillScanResult? _scan;
   Object? _scanError;
@@ -60,7 +71,7 @@ class _OrphanSkillsCleanupDialogState
 
   Future<void> _load() async {
     try {
-      final scan = await _cleaner.scan();
+      final scan = await (widget.scanFn?.call() ?? _cleaner.scan());
       if (!mounted) return;
       setState(() {
         _scan = scan;
@@ -80,12 +91,79 @@ class _OrphanSkillsCleanupDialogState
         .toList();
     if (selectedEntries.isEmpty && !_deleteObsoleteCache) return;
 
+    final cachePath = _deleteObsoleteCache ? scan.obsoleteCodexCachePath : null;
+    final pathsToDelete = <String>[
+      for (final entry in selectedEntries)
+        for (final loc in entry.locations) loc.path,
+      if (cachePath != null && cachePath.trim().isNotEmpty) cachePath,
+    ];
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (confirmCtx) {
+        final confirmTheme = Theme.of(confirmCtx);
+        return AlertDialog(
+          title: Text(
+            tr(
+              '确认永久删除以下目录？',
+              'Confirm permanent directory deletion?',
+            ),
+          ),
+          content: SizedBox(
+            width: 540,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  tr(
+                    '即将从磁盘永久删除以下 ${pathsToDelete.length} 个目录，此操作不可撤销：',
+                    'The following ${pathsToDelete.length} directory(s) will be permanently deleted from disk and cannot be undone:',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 240),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final path in pathsToDelete)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: SelectableText(
+                              '• $path',
+                              style: confirmTheme.textTheme.bodySmall,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(confirmCtx).pop(false),
+              child: Text(tr('返回修改', 'Back')),
+            ),
+            FilledButton(
+              style: AppTheme.destructiveButtonStyle(confirmCtx),
+              onPressed: () => Navigator.of(confirmCtx).pop(true),
+              child: Text(tr('确认删除', 'Confirm Delete')),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true || !mounted) return;
+
     setState(() => _deleting = true);
     HubController? hub;
     try {
       hub = context.read<HubController>();
     } catch (_) {}
-    final cachePath = _deleteObsoleteCache ? scan.obsoleteCodexCachePath : null;
     final result = hub != null
         ? await hub.cleanOrphanSkills(
             selectedEntries: selectedEntries,
@@ -132,10 +210,7 @@ class _OrphanSkillsCleanupDialogState
         ),
         if (scan != null && !scan.isEmpty)
           FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: scheme.error,
-              foregroundColor: scheme.onError,
-            ),
+            style: AppTheme.destructiveButtonStyle(context),
             onPressed: canDelete ? _confirmDelete : null,
             child: _deleting
                 ? const SizedBox(
@@ -223,7 +298,9 @@ class _OrphanSkillsCleanupDialogState
                   '共 ${scan.entries.length} 项',
                   '${scan.entries.length} found',
                 ),
-                style: theme.textTheme.labelMedium,
+                style: AppTypography.tabularFigures(
+                  theme.textTheme.labelMedium!,
+                ),
               ),
               const Spacer(),
               TextButton(
@@ -250,11 +327,12 @@ class _OrphanSkillsCleanupDialogState
           ),
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 320),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: AppTheme.subtleBg(context),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: AppTheme.hairline(context)),
+            child: Material(
+              color: AppSemanticColors.of(context).subtleBg,
+              clipBehavior: Clip.antiAlias,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(AppRadius.md),
+                side: BorderSide(color: AppSemanticColors.of(context).hairline),
               ),
               child: ListView.separated(
                 shrinkWrap: true,

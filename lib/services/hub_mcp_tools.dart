@@ -6,6 +6,8 @@ import '../features/skill_sync/skill_sync.dart';
 import '../models/mcp_transport.dart';
 import 'hub_mcp_constants.dart';
 import 'hub_mcp_results.dart';
+import 'mcp_repo_post_pull.dart';
+import 'repo_name.dart';
 
 /// Register tools so Cursor/Codex can operate Agent Hub itself.
 void registerHubMcpTools(McpServer server, HubController hub) {
@@ -48,11 +50,13 @@ void registerHubMcpTools(McpServer server, HubController hub) {
   server.registerTool(
     'add_server',
     description:
-        '添加一个 MCP：可传 GitHub URL（名称可省略，自动取仓库名），'
+        '添加一个 MCP（仅注册，默认禁用且不自动拉起/构建）：可传 Git URL（https://、ssh:// 或 git@host:path，名称可省略，自动取仓库名），'
         'stdio 填 command/args/env/cwd，HTTP 填 url',
     inputSchema: JsonSchema.object(
       properties: {
-        'repoUrl': JsonSchema.string(description: 'Git 仓库 URL'),
+        'repoUrl': JsonSchema.string(
+          description: 'Git 仓库 URL（仅允许 https://、ssh:// 或 git@host:path）',
+        ),
         'name': JsonSchema.string(description: '可选；默认取 URL 仓库名'),
         'transport': JsonSchema.string(description: 'stdio 或 http，默认 stdio'),
         'command': JsonSchema.string(),
@@ -63,10 +67,12 @@ void registerHubMcpTools(McpServer server, HubController hub) {
         ),
         'cwd': JsonSchema.string(description: 'stdio 工作目录（本机路径）'),
         'url': JsonSchema.string(description: 'HTTP 端点'),
-        'enabled': JsonSchema.boolean(description: '默认 true'),
+        'enabled': JsonSchema.boolean(
+          description: '经 MCP 添加时出于安全考虑强制为 false（需在 Hub UI 启用）',
+        ),
         'cloneRepo': JsonSchema.boolean(description: '是否 git clone，默认 true'),
         'autoStart': JsonSchema.boolean(
-          description: '仅 HTTP：Hub 启动时是否拉起进程；省略时对可拉起的 HTTP 默认 true',
+          description: '经 MCP 添加时出于安全考虑强制为 false（不会自动拉起进程）',
         ),
       },
     ),
@@ -89,11 +95,17 @@ void registerHubMcpTools(McpServer server, HubController hub) {
             '未知 transport：$transportRaw（仅支持 stdio | http）',
           );
         }
-        final autoStartExplicit = args.containsKey('autoStart');
-        final enabled = args.containsKey('enabled')
+
+        final rawRepoUrl = mcpTrimmedString(args['repoUrl']);
+        final String? validatedRepoUrl = rawRepoUrl == null
+            ? null
+            : RepoUrlValidator.validate(rawRepoUrl);
+
+        final enabledExplicit = args.containsKey('enabled');
+        final parsedEnabled = enabledExplicit
             ? mcpStrictBool(args['enabled'])
-            : true;
-        if (enabled == null) {
+            : false;
+        if (enabledExplicit && parsedEnabled == null) {
           return mcpErrorResult('enabled 参数必须为布尔值');
         }
         final cloneRepo = args.containsKey('cloneRepo')
@@ -102,28 +114,62 @@ void registerHubMcpTools(McpServer server, HubController hub) {
         if (cloneRepo == null) {
           return mcpErrorResult('cloneRepo 参数必须为布尔值');
         }
-        final autoStart = autoStartExplicit
+        final autoStartExplicit = args.containsKey('autoStart');
+        final parsedAutoStart = autoStartExplicit
             ? mcpStrictBool(args['autoStart'])
-            : null;
-        if (autoStartExplicit && autoStart == null) {
+            : false;
+        if (autoStartExplicit && parsedAutoStart == null) {
           return mcpErrorResult('autoStart 参数必须为布尔值');
         }
-        final id = await hub.addServer(
-          name: mcpTrimmedString(args['name']) ?? '',
-          transport: transport,
-          repoUrl: mcpTrimmedString(args['repoUrl']),
-          command: mcpTrimmedString(args['command']),
-          args: mcpStringList(args['args']),
-          env: mcpStringMap(args['env']),
-          cwd: mcpTrimmedString(args['cwd']),
-          url: mcpTrimmedString(args['url']),
-          enabled: enabled,
-          autoStart: autoStart,
-          cloneRepo: cloneRepo,
+
+        final rawName = mcpTrimmedString(args['name']) ?? '';
+        final fromUrl = RepoName.fromGitUrl(validatedRepoUrl);
+        final resolvedName = rawName.isNotEmpty ? rawName : (fromUrl ?? '');
+        final candidateId = RepoName.slug(
+          resolvedName.isNotEmpty ? resolvedName : (fromUrl ?? ''),
+        );
+        if (rawName.toLowerCase() == HubMcpConstants.serverKey.toLowerCase() ||
+            candidateId.toLowerCase() ==
+                HubMcpConstants.serverKey.toLowerCase()) {
+          return mcpErrorResult(
+            '不可使用保留名称：${HubMcpConstants.serverKey}',
+          );
+        }
+        final duplicateExists =
+            (rawName.isNotEmpty && hub.serverById(rawName) != null) ||
+            (candidateId.isNotEmpty &&
+                (hub.serverById(candidateId) != null ||
+                    hub.servers.any(
+                      (s) => s.id.toLowerCase() == candidateId.toLowerCase(),
+                    )));
+        if (duplicateExists) {
+          return mcpErrorResult(
+            '已存在同名 MCP：${candidateId.isNotEmpty ? candidateId : rawName}',
+          );
+        }
+
+        // Security invariant: MCP callers cannot immediately spawn processes or
+        // execute npm/uv build scripts via add_server.
+        final id = await McpRepoPostPull.withoutAutoBuild(
+          () => hub.addServer(
+            name: rawName,
+            transport: transport,
+            repoUrl: validatedRepoUrl,
+            command: mcpTrimmedString(args['command']),
+            args: mcpStringList(args['args']),
+            env: mcpStringMap(args['env']),
+            cwd: mcpTrimmedString(args['cwd']),
+            url: mcpTrimmedString(args['url']),
+            enabled: false,
+            autoStart: false,
+            cloneRepo: cloneRepo,
+          ),
         );
         return mcpJsonResult({
           'ok': true,
           'id': id,
+          'enabled': false,
+          'autoStart': false,
           'message': hub.lastMessage,
         });
       } catch (error) {
@@ -135,7 +181,7 @@ void registerHubMcpTools(McpServer server, HubController hub) {
   server.registerTool(
     'set_enabled',
     description:
-        '启用或禁用某个 MCP：同步 Hub 进程，并立即写入已登记的客户端配置（Antigravity / Cursor / Codex / Open Code）',
+        '启用或禁用某个 MCP：同步 Hub 进程，并立即写入已登记的客户端配置（Antigravity / Cursor / Codex / OpenCode）',
     inputSchema: JsonSchema.object(
       properties: {'id': JsonSchema.string(), 'enabled': JsonSchema.boolean()},
       required: ['id', 'enabled'],
@@ -248,7 +294,7 @@ void registerHubMcpTools(McpServer server, HubController hub) {
   server.registerTool(
     'configure_clients',
     description:
-        '一键把全部 MCP 写入已登记的客户端（Antigravity / Cursor / Codex / Open Code）。'
+        '一键把全部 MCP 写入已登记的客户端（Antigravity / Cursor / Codex / OpenCode）。'
         '会从各客户端移除 Hub 已删除的 MCP；导入未登记 MCP 请使用 import_from_clients。',
     inputSchema: JsonSchema.object(
       properties: {
@@ -293,7 +339,7 @@ void registerHubMcpTools(McpServer server, HubController hub) {
   server.registerTool(
     'import_from_clients',
     description:
-        '从 Antigravity / Cursor / Codex / Open Code 配置文件导入 Hub 未登记的 MCP（不覆盖已有条目）',
+        '从 Antigravity / Cursor / Codex / OpenCode 配置文件导入 Hub 未登记的 MCP（不覆盖已有条目）',
     inputSchema: JsonSchema.object(properties: const {}),
     annotations: const ToolAnnotations(
       readOnlyHint: false,

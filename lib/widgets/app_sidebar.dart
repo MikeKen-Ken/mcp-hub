@@ -69,25 +69,24 @@ class AppSidebar extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     final themePref = AppThemeMode.current;
 
     return Container(
       width: compact ? 64 : 248,
-      color: AppTheme.sidebarBg(context),
+      color: semantic.sidebarBg,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
             padding: EdgeInsets.fromLTRB(
               compact ? 12 : 16,
-              16,
               compact ? 12 : 16,
-              12,
+              compact ? 12 : 16,
+              compact ? 10 : 12,
             ),
             child: compact
-                ? Center(
-                    child: _BrandMark(scheme: scheme),
-                  )
+                ? Center(child: _BrandMark(scheme: scheme))
                 : Row(
                     children: [
                       _BrandMark(scheme: scheme),
@@ -187,22 +186,49 @@ class AppSidebar extends StatelessWidget {
           const Divider(),
           if (compact)
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
+              padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
               child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
+                  _CompactWebDavButton(
+                    webDavReady: webDavReady,
+                    onTap: onOpenWebDavSettings,
+                  ),
+                  const SizedBox(height: 4),
+                  _CompactLocaleButton(
+                    onTap: () {
+                      final next = AppLocale.isZh
+                          ? AppLanguage.en
+                          : AppLanguage.zh;
+                      AppLocale.setLanguage(next);
+                    },
+                  ),
+                  const SizedBox(height: 2),
                   IconButton(
                     tooltip: tr(
                       '主题：${themePref.label}（点击切换）',
                       'Theme: ${themePref.label}',
                     ),
+                    constraints: const BoxConstraints.tightFor(
+                      width: 36,
+                      height: 32,
+                    ),
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
                     onPressed: AppThemeMode.cycle,
-                    icon: Icon(themePref.icon, size: 19),
+                    icon: Icon(themePref.icon, size: 18),
                   ),
                   IconButton(
                     tooltip: tr('检查更新', 'Check for updates'),
+                    constraints: const BoxConstraints.tightFor(
+                      width: 36,
+                      height: 32,
+                    ),
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
                     onPressed: () =>
                         pushAppPage<void>(context, const AppUpdateScreen()),
-                    icon: const Icon(Icons.upgrade, size: 19),
+                    icon: const Icon(Icons.upgrade, size: 18),
                   ),
                 ],
               ),
@@ -214,7 +240,7 @@ class AppSidebar extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   InkWell(
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(AppRadius.md),
                     onTap: onOpenWebDavSettings,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -222,9 +248,9 @@ class AppSidebar extends StatelessWidget {
                         vertical: 7,
                       ),
                       decoration: BoxDecoration(
-                        color: AppTheme.subtleBg(context),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: AppTheme.hairline(context)),
+                        color: semantic.subtleBg,
+                        borderRadius: BorderRadius.circular(AppRadius.md),
+                        border: Border.all(color: semantic.hairline),
                       ),
                       child: Row(
                         children: [
@@ -234,7 +260,7 @@ class AppSidebar extends StatelessWidget {
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
                               color: webDavReady
-                                  ? AppTheme.success(context)
+                                  ? semantic.success
                                   : scheme.onSurfaceVariant.withValues(
                                       alpha: 0.45,
                                     ),
@@ -273,7 +299,7 @@ class AppSidebar extends StatelessWidget {
                       ),
                       const SizedBox(width: 4),
                       InkWell(
-                        borderRadius: BorderRadius.circular(6),
+                        borderRadius: BorderRadius.circular(AppRadius.sm),
                         onTap: () {
                           final next = AppLocale.isZh
                               ? AppLanguage.en
@@ -286,10 +312,8 @@ class AppSidebar extends StatelessWidget {
                             vertical: 4,
                           ),
                           decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: AppTheme.hairline(context),
-                            ),
+                            borderRadius: BorderRadius.circular(AppRadius.sm),
+                            border: Border.all(color: semantic.hairline),
                           ),
                           child: Text(
                             AppLocale.isZh ? '中文' : 'EN',
@@ -323,15 +347,120 @@ class _BrandMark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: 30,
-      height: 30,
-      decoration: BoxDecoration(
-        color: scheme.primaryContainer,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: scheme.primary.withValues(alpha: 0.3)),
+    return SizedBox.square(
+      dimension: 28,
+      child: Image.asset(
+        'assets/app_icon_256.png',
+        width: 28,
+        height: 28,
+        fit: BoxFit.contain,
+        filterQuality: FilterQuality.medium,
+        errorBuilder: (context, error, stackTrace) => Container(
+          width: 28,
+          height: 28,
+          decoration: BoxDecoration(
+            color: scheme.primaryContainer,
+            borderRadius: BorderRadius.circular(AppRadius.md),
+            border: Border.all(color: scheme.primary.withValues(alpha: 0.3)),
+          ),
+          child: Icon(Icons.hub_outlined, size: 16, color: scheme.primary),
+        ),
       ),
-      child: Icon(Icons.hub_outlined, size: 17, color: scheme.primary),
+    );
+  }
+}
+
+class _CompactWebDavButton extends StatelessWidget {
+  const _CompactWebDavButton({
+    required this.webDavReady,
+    required this.onTap,
+  });
+
+  final bool webDavReady;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = AppSemanticColors.of(context);
+    final label = webDavReady
+        ? tr('WebDAV 已配置', 'WebDAV Ready')
+        : tr('WebDAV 未启用', 'WebDAV Off');
+    final dotColor = webDavReady
+        ? semantic.success
+        : scheme.onSurfaceVariant.withValues(alpha: 0.55);
+
+    return Tooltip(
+      message: label,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        onTap: onTap,
+        child: Container(
+          width: 40,
+          height: 28,
+          decoration: BoxDecoration(
+            color: semantic.subtleBg,
+            borderRadius: BorderRadius.circular(AppRadius.md),
+            border: Border.all(color: semantic.hairline),
+          ),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Icon(
+                webDavReady
+                    ? Icons.cloud_done_outlined
+                    : Icons.cloud_off_outlined,
+                size: 16,
+                color: webDavReady ? semantic.success : scheme.onSurfaceVariant,
+              ),
+              Positioned(
+                right: 5,
+                top: 5,
+                child: Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: dotColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CompactLocaleButton extends StatelessWidget {
+  const _CompactLocaleButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final semantic = AppSemanticColors.of(context);
+    return Tooltip(
+      message: tr('切换语言（当前：中文）', 'Switch language (Current: EN)'),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        onTap: onTap,
+        child: Container(
+          width: 40,
+          height: 24,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppRadius.sm),
+            border: Border.all(color: semantic.hairline),
+          ),
+          child: Text(
+            AppLocale.isZh ? '中文' : 'EN',
+            style: theme.textTheme.labelSmall,
+          ),
+        ),
+      ),
     );
   }
 }
@@ -357,24 +486,68 @@ class _SidebarNavItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     final fg = selected ? scheme.onPrimaryContainer : scheme.onSurfaceVariant;
-    final bg = selected ? scheme.primaryContainer : Colors.transparent;
+    final bg = selected ? scheme.primaryContainer : scheme.surface.withValues(alpha: 0);
+    final badgeStyle = AppTypography.tabularFigures(
+      (theme.textTheme.labelSmall ?? const TextStyle(fontSize: 11)).copyWith(
+        color: badgeAlert ? scheme.onErrorContainer : scheme.onSurfaceVariant,
+      ),
+    );
 
     final item = Material(
       color: bg,
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(AppRadius.md),
       child: InkWell(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(AppRadius.md),
         onTap: onTap,
         child: Container(
           height: 38,
           padding: EdgeInsets.symmetric(horizontal: compact ? 0 : 10),
           alignment: Alignment.center,
           child: compact
-              ? Icon(
-                  selected ? destination.activeIcon : destination.icon,
-                  size: 19,
-                  color: selected ? scheme.primary : fg,
+              ? SizedBox(
+                  width: 48,
+                  height: 38,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Icon(
+                        selected ? destination.activeIcon : destination.icon,
+                        size: 19,
+                        color: selected ? scheme.primary : fg,
+                      ),
+                      if (badgeText != null)
+                        Positioned(
+                          right: 2,
+                          top: 2,
+                          child: Container(
+                            constraints: const BoxConstraints(
+                              minWidth: 16,
+                              maxWidth: 32,
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            decoration: BoxDecoration(
+                              color: badgeAlert
+                                  ? scheme.errorContainer
+                                  : semantic.subtleBg,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: badgeAlert
+                                    ? scheme.error.withValues(alpha: 0.4)
+                                    : semantic.hairline,
+                              ),
+                            ),
+                            child: Text(
+                              badgeText!,
+                              textAlign: TextAlign.center,
+                              overflow: TextOverflow.ellipsis,
+                              style: badgeStyle.copyWith(height: 1.2),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 )
               : Row(
                   children: [
@@ -405,17 +578,12 @@ class _SidebarNavItem extends StatelessWidget {
                         decoration: BoxDecoration(
                           color: badgeAlert
                               ? scheme.errorContainer
-                              : AppTheme.subtleBg(context),
+                              : semantic.subtleBg,
                           borderRadius: BorderRadius.circular(999),
                         ),
                         child: Text(
                           badgeText!,
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            fontSize: 10.5,
-                            color: badgeAlert
-                                ? scheme.onErrorContainer
-                                : scheme.onSurfaceVariant,
-                          ),
+                          style: badgeStyle,
                         ),
                       ),
                   ],
@@ -424,7 +592,10 @@ class _SidebarNavItem extends StatelessWidget {
       ),
     );
 
-    return compact ? Tooltip(message: destination.label, child: item) : item;
+    final tooltipMessage = badgeText != null
+        ? '${destination.label} ($badgeText)'
+        : destination.label;
+    return compact ? Tooltip(message: tooltipMessage, child: item) : item;
   }
 }
 
@@ -440,6 +611,7 @@ class _CompactLatestLogIndicator extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final semantic = AppSemanticColors.of(context);
     return ListenableBuilder(
       listenable: operationLogs,
       builder: (context, _) {
@@ -447,19 +619,24 @@ class _CompactLatestLogIndicator extends StatelessWidget {
         final color = latest == null
             ? scheme.onSurfaceVariant.withValues(alpha: 0.45)
             : switch (latest.status) {
-                OperationLogStatus.success => AppTheme.success(context),
-                OperationLogStatus.partial => AppTheme.warning(context),
+                OperationLogStatus.success => semantic.success,
+                OperationLogStatus.partial => semantic.warning,
                 OperationLogStatus.failure => scheme.error,
               };
         final tooltip = latest == null
             ? tr('暂无操作日志', 'No operation logs yet')
             : '${latest.status.label} · ${latest.action}\n${latest.summary}';
         return Padding(
-          padding: const EdgeInsets.only(bottom: 6),
+          padding: const EdgeInsets.only(bottom: 4),
           child: Center(
             child: Tooltip(
               message: tooltip,
               child: IconButton(
+                constraints: const BoxConstraints.tightFor(
+                  width: 36,
+                  height: 30,
+                ),
+                padding: EdgeInsets.zero,
                 onPressed: onTap,
                 icon: Container(
                   width: 10,

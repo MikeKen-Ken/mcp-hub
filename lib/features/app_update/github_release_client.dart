@@ -36,6 +36,8 @@ class GithubReleaseClient {
     _httpClient.connectionTimeout = const Duration(seconds: 15);
   }
 
+  static const int maxRedirects = 5;
+
   final HttpClient _httpClient;
   final Future<ReleaseHttpResult> Function(Uri uri)? _httpGetOverride;
   final String owner;
@@ -103,9 +105,17 @@ class GithubReleaseClient {
     final result = await _get(_apiUri);
     if (result.statusCode < 200 || result.statusCode >= 300) {
       final hint = result.statusCode == 403 && result.rateLimitRemaining == '0'
-          ? '（GitHub API 未认证限额已用尽；请稍后重试，或检查网络能否访问 github.com / data.jsdelivr.com）'
+          ? tr(
+              '（GitHub API 未认证限额已用尽；请稍后重试，或检查网络能否访问 github.com / data.jsdelivr.com）',
+              ' (GitHub API unauthenticated rate limit exceeded; retry later or verify access to github.com / data.jsdelivr.com)',
+            )
           : '';
-      throw StateError('读取 GitHub Release 失败（HTTP ${result.statusCode}）$hint');
+      throw StateError(
+        tr(
+          '读取 GitHub Release 失败（HTTP ${result.statusCode}）$hint',
+          'Failed to read GitHub Release (HTTP ${result.statusCode})$hint',
+        ),
+      );
     }
     final decoded = jsonDecode(result.body);
     if (decoded is! List) {
@@ -149,13 +159,12 @@ class GithubReleaseClient {
     File destination, {
     void Function(double? progress)? onProgress,
   }) async {
-    final uri = Uri.parse(asset.browserDownloadUrl);
-    final request = await _httpClient
-        .getUrl(uri)
-        .timeout(const Duration(seconds: 30));
-    _applyHeaders(request, uri);
-    request.followRedirects = true;
-    final response = await request.close().timeout(const Duration(minutes: 5));
+    final response = await _openWithHttpsRedirects(
+      'GET',
+      Uri.parse(asset.browserDownloadUrl),
+      connectTimeout: const Duration(seconds: 30),
+      responseTimeout: const Duration(minutes: 5),
+    );
     if (response.statusCode < 200 || response.statusCode >= 300) {
       await response.drain<void>();
       throw StateError(
@@ -236,14 +245,7 @@ class GithubReleaseClient {
 
   Future<bool> _headExists(Uri uri) async {
     try {
-      final request = await _httpClient
-          .openUrl('HEAD', uri)
-          .timeout(const Duration(seconds: 30));
-      _applyHeaders(request, uri);
-      request.followRedirects = true;
-      final response = await request.close().timeout(
-        const Duration(seconds: 30),
-      );
+      final response = await _openWithHttpsRedirects('HEAD', uri);
       await response.drain<void>();
       if (response.statusCode >= 200 && response.statusCode < 400) {
         return true;
@@ -251,18 +253,16 @@ class GithubReleaseClient {
       if (response.statusCode == 404 || response.statusCode == 410) {
         return false;
       }
+    } on StateError {
+      rethrow;
     } catch (_) {
       // Fall through to Range GET when HEAD fails or is blocked.
     }
     try {
-      final request = await _httpClient
-          .getUrl(uri)
-          .timeout(const Duration(seconds: 30));
-      _applyHeaders(request, uri);
-      request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
-      request.followRedirects = true;
-      final response = await request.close().timeout(
-        const Duration(seconds: 30),
+      final response = await _openWithHttpsRedirects(
+        'GET',
+        uri,
+        rangeZero: true,
       );
       final ok = response.statusCode >= 200 && response.statusCode < 400;
       if (response.statusCode == 200 &&
@@ -276,8 +276,86 @@ class GithubReleaseClient {
       }
       await response.drain<void>();
       return ok;
+    } on StateError {
+      rethrow;
     } catch (_) {
       return false;
+    }
+  }
+
+  static bool _isAllowedInitialUri(Uri uri) {
+    if (uri.isScheme('https')) return true;
+    if (uri.isScheme('http')) {
+      final host = uri.host.toLowerCase();
+      return host == '127.0.0.1' || host == 'localhost' || host == '::1';
+    }
+    return false;
+  }
+
+  Future<HttpClientResponse> _openWithHttpsRedirects(
+    String method,
+    Uri initialUri, {
+    bool rangeZero = false,
+    Duration connectTimeout = const Duration(seconds: 30),
+    Duration responseTimeout = const Duration(seconds: 30),
+  }) async {
+    if (!_isAllowedInitialUri(initialUri)) {
+      throw StateError(
+        tr(
+          '已拦截非 HTTPS 请求地址：$initialUri',
+          'Blocked non-HTTPS request URL: $initialUri',
+        ),
+      );
+    }
+    var currentUri = initialUri;
+    for (var redirectCount = 0; ; redirectCount++) {
+      final request = await _httpClient
+          .openUrl(method, currentUri)
+          .timeout(connectTimeout);
+      _applyHeaders(request, currentUri);
+      if (rangeZero) {
+        request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+      }
+      request.followRedirects = false;
+      final response = await request.close().timeout(responseTimeout);
+      final status = response.statusCode;
+      final isRedirect =
+          status == 301 ||
+          status == 302 ||
+          status == 303 ||
+          status == 307 ||
+          status == 308;
+      if (!isRedirect) {
+        return response;
+      }
+      await response.drain<void>();
+      final location = response.headers.value(HttpHeaders.locationHeader);
+      if (location == null || location.trim().isEmpty) {
+        throw StateError(
+          tr(
+            '重定向响应缺少 Location 头（HTTP $status）',
+            'Redirect response missing Location header (HTTP $status)',
+          ),
+        );
+      }
+      final nextUri = currentUri.resolve(location.trim());
+      if (!nextUri.isScheme('https')) {
+        throw StateError(
+          tr(
+            '已拦截非 HTTPS 重定向目标：$nextUri',
+            'Blocked non-HTTPS redirect target: $nextUri',
+          ),
+        );
+      }
+      if (redirectCount >= maxRedirects) {
+        throw StateError(
+          tr(
+            '重定向次数过多（超过 $maxRedirects 次）',
+            'Too many redirects (exceeded $maxRedirects)',
+          ),
+        );
+      }
+      currentUri = nextUri;
     }
   }
 
@@ -286,11 +364,7 @@ class GithubReleaseClient {
     if (override != null) {
       return override(uri);
     }
-    final request = await _httpClient
-        .getUrl(uri)
-        .timeout(const Duration(seconds: 30));
-    _applyHeaders(request, uri);
-    final response = await request.close().timeout(const Duration(seconds: 30));
+    final response = await _openWithHttpsRedirects('GET', uri);
     final body = await response
         .transform(utf8.decoder)
         .join()
@@ -417,7 +491,9 @@ List<GithubReleaseInfo> parseJsdelivrGhPackage(
     );
   }
   if (results.isEmpty) {
-    throw StateError('jsDelivr 中没有可用版本');
+    throw StateError(
+      tr('jsDelivr 中没有可用版本', 'jsDelivr contains no available versions'),
+    );
   }
   return results;
 }

@@ -11,6 +11,7 @@ import '../../controllers/hub_controller.dart';
 import '../../widgets/hub_notice/hub_notice.dart';
 import '../../widgets/status_badge.dart';
 import 'operation_log_entry.dart';
+import 'operation_log_store.dart';
 
 enum _StatusFilter { all, success, failed }
 
@@ -134,6 +135,7 @@ class _OperationLogsScreenState extends State<OperationLogsScreen> {
             child: Text(tr('取消', 'Cancel')),
           ),
           FilledButton(
+            style: AppTheme.destructiveButtonStyle(dialogContext),
             onPressed: () => Navigator.of(dialogContext).pop(true),
             child: Text(tr('确认清空', 'Clear')),
           ),
@@ -148,41 +150,51 @@ class _OperationLogsScreenState extends State<OperationLogsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final hub = context.watch<HubController>();
-    final all = hub.operationLogs.entries;
-    final filtered = _filter(all);
-    final successCount = filtered
-        .where((e) => e.status == OperationLogStatus.success)
-        .length;
-    final partialCount = filtered
-        .where((e) => e.status == OperationLogStatus.partial)
-        .length;
-    final failureCount = filtered
-        .where((e) => e.status == OperationLogStatus.failure)
-        .length;
+    final supported = context.select<HubController, bool>(
+      (h) => h.isDesktopSupported,
+    );
+    final operationLogs = context.select<HubController, OperationLogStore>(
+      (h) => h.operationLogs,
+    );
+    final hub = context.read<HubController>();
 
-    final actions = <Widget>[
-      IconButton(
-        tooltip: tr('复制当前筛选日志', 'Copy filtered logs'),
-        onPressed: filtered.isEmpty
-            ? null
-            : () => _copyFiltered(context, hub, filtered),
-        icon: const Icon(Icons.copy_all_outlined, size: 19),
-      ),
-      if (hub.isDesktopSupported)
-        IconButton(
-          tooltip: tr('导出为文本文件', 'Export to text file'),
-          onPressed: filtered.isEmpty
-              ? null
-              : () => _exportFiltered(context, hub, filtered),
-          icon: const Icon(Icons.download_outlined, size: 19),
-        ),
-      IconButton(
-        tooltip: tr('清空日志', 'Clear logs'),
-        onPressed: all.isEmpty ? null : () => _confirmClear(context, hub),
-        icon: const Icon(Icons.delete_sweep_outlined, size: 19),
-      ),
-    ];
+    return ListenableBuilder(
+      listenable: operationLogs,
+      builder: (context, _) {
+        final all = operationLogs.entries;
+        final filtered = _filter(all);
+        final successCount = filtered
+            .where((e) => e.status == OperationLogStatus.success)
+            .length;
+        final partialCount = filtered
+            .where((e) => e.status == OperationLogStatus.partial)
+            .length;
+        final failureCount = filtered
+            .where((e) => e.status == OperationLogStatus.failure)
+            .length;
+
+        final actions = <Widget>[
+          IconButton(
+            tooltip: tr('复制当前筛选日志', 'Copy filtered logs'),
+            onPressed: filtered.isEmpty
+                ? null
+                : () => _copyFiltered(context, hub, filtered),
+            icon: const Icon(Icons.copy_all_outlined, size: 19),
+          ),
+          if (supported)
+            IconButton(
+              tooltip: tr('导出为文本文件', 'Export to text file'),
+              onPressed: filtered.isEmpty
+                  ? null
+                  : () => _exportFiltered(context, hub, filtered),
+              icon: const Icon(Icons.download_outlined, size: 19),
+            ),
+          IconButton(
+            tooltip: tr('清空日志', 'Clear logs'),
+            onPressed: all.isEmpty ? null : () => _confirmClear(context, hub),
+            icon: const Icon(Icons.delete_sweep_outlined, size: 19),
+          ),
+        ];
 
     final bodyContent = Column(
       children: [
@@ -234,7 +246,6 @@ class _OperationLogsScreenState extends State<OperationLogsScreen> {
                       'Search action, target, result, or error…',
                     ),
                     isDense: true,
-                    border: const OutlineInputBorder(),
                     suffixIcon: _query.isEmpty
                         ? null
                         : IconButton(
@@ -303,7 +314,9 @@ class _OperationLogsScreenState extends State<OperationLogsScreen> {
                           '共 ${filtered.length} 条（成功 $successCount · 部分失败 $partialCount · 失败 $failureCount）',
                           '${filtered.length} total ($successCount ok · $partialCount partial · $failureCount failed)',
                         ),
-                        style: Theme.of(context).textTheme.labelSmall,
+                        style: AppTypography.tabularFigures(
+                          Theme.of(context).textTheme.labelSmall!,
+                        ),
                       ),
                     ),
                   ],
@@ -366,6 +379,8 @@ class _OperationLogsScreenState extends State<OperationLogsScreen> {
       ),
       body: bodyContent,
     );
+      },
+    );
   }
 }
 
@@ -378,19 +393,19 @@ class _OperationLogTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final warningColor = AppTheme.warning(context);
+    final semantic = AppSemanticColors.of(context);
     final (icon, iconColor, badgeBg, badgeFg) = switch (entry.status) {
       OperationLogStatus.success => (
         Icons.check_circle_outline,
-        scheme.primary,
-        scheme.primaryContainer,
-        scheme.onPrimaryContainer,
+        semantic.success,
+        semantic.successContainer,
+        semantic.onSuccessContainer,
       ),
       OperationLogStatus.partial => (
         Icons.warning_amber_rounded,
-        warningColor,
-        warningColor.withValues(alpha: 0.14),
-        warningColor,
+        semantic.warning,
+        semantic.warningContainer,
+        semantic.onWarningContainer,
       ),
       OperationLogStatus.failure => (
         Icons.error_outline,
@@ -430,7 +445,7 @@ class _OperationLogTile extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(
                 color: badgeBg,
-                borderRadius: BorderRadius.circular(4),
+                borderRadius: BorderRadius.circular(AppRadius.xs),
               ),
               child: Text(
                 entry.status.label,
@@ -457,9 +472,9 @@ class _OperationLogTile extends StatelessWidget {
               const SizedBox(height: 4),
               Text(
                 metaParts.join(' · '),
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
+                style: AppTypography.tabularFigures(
+                  theme.textTheme.labelSmall!,
+                ).copyWith(color: scheme.onSurfaceVariant),
               ),
             ],
           ),
@@ -469,12 +484,18 @@ class _OperationLogTile extends StatelessWidget {
             width: double.infinity,
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
-              borderRadius: BorderRadius.circular(8),
+              color: semantic.subtleBg,
+              borderRadius: BorderRadius.circular(AppRadius.md),
+              border: Border.all(color: semantic.hairline),
             ),
             child: SelectableText(
               entry.detail.trim().isEmpty ? entry.summary : entry.detail,
-              style: theme.textTheme.bodySmall,
+              style: AppTypography.monoOf(
+                context,
+                fontSize: 12,
+                height: 1.45,
+                color: scheme.onSurface,
+              ),
             ),
           ),
           const SizedBox(height: 8),

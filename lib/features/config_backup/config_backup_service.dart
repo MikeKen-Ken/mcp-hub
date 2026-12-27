@@ -3,12 +3,14 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:archive/archive_io.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
 import '../../app_brand.dart';
 import '../../common/app_locale.dart';
 import '../../common/resilient_file_ops.dart';
+import '../../common/writable_temp.dart';
 import '../../features/antigravity_plugins/antigravity_plugins.dart';
 import '../../features/skill_sync/agent_resource_kind.dart';
 import '../../features/skill_sync/cursor_hooks_bundle.dart';
@@ -103,12 +105,48 @@ class ConfigBackupService {
         '${two(t.hour)}${two(t.minute)}${two(t.second)}.zip';
   }
 
+  /// Deterministically hashes an MCP environment variable value so baselines
+  /// and diffs never store plaintext secrets while remaining symmetrically
+  /// comparable.
+  static String maskEnvValueDeterministic(String key, String value) {
+    final digest = sha256.convert(utf8.encode('$key=$value')).toString();
+    return 'sha256:$digest';
+  }
+
+  /// Returns a copy of [server] with all `env` map values deterministically
+  /// masked while preserving every key name.
+  static McpServerEntry maskServerEntryEnv(McpServerEntry server) {
+    if (server.env.isEmpty) return server;
+    return server.copyWith(
+      env: {
+        for (final entry in server.env.entries)
+          entry.key: maskEnvValueDeterministic(entry.key, entry.value),
+      },
+    );
+  }
+
+  /// Serializes `catalog.json` bytes with optional deterministic `env` masking.
+  static Uint8List serializeCatalogJsonBytes(
+    List<McpServerEntry> servers, {
+    bool maskServerEnvSecrets = false,
+  }) {
+    final encoded = const JsonEncoder.withIndent('  ').convert({
+      'version': 1,
+      'servers': [
+        for (final server in servers)
+          (maskServerEnvSecrets ? maskServerEntryEnv(server) : server).toJson(),
+      ],
+    });
+    return Uint8List.fromList(utf8.encode(encoded));
+  }
+
   /// 将当前配置导出到 [zipPath]。
   Future<ConfigBackupResult> exportToZip({
     required String zipPath,
     required List<McpServerEntry> servers,
     String? contentFingerprint,
     List<ZipSourceEntry>? precollectedEntries,
+    bool maskServerEnvSecrets = false,
   }) async {
     if (!McpPaths.isDesktopSupported) {
       return ConfigBackupResult(
@@ -122,7 +160,11 @@ class ConfigBackupService {
 
     try {
       final entries =
-          precollectedEntries ?? await _collectBackupEntries(servers: servers);
+          precollectedEntries ??
+          await _collectBackupEntries(
+            servers: servers,
+            maskServerEnvSecrets: maskServerEnvSecrets,
+          );
       final manifest = ConfigBackupManifest(
         formatVersion: ConfigBackupManifest.currentFormatVersion,
         exportedAt: DateTime.now().toUtc(),
@@ -166,8 +208,12 @@ class ConfigBackupService {
   Future<({List<ZipSourceEntry> entries, String fingerprint})>
   collectEntriesAndFingerprint({
     required List<McpServerEntry> servers,
+    bool maskServerEnvSecrets = false,
   }) async {
-    final entries = await _collectBackupEntries(servers: servers);
+    final entries = await _collectBackupEntries(
+      servers: servers,
+      maskServerEnvSecrets: maskServerEnvSecrets,
+    );
     final fingerprint = await const ZipDirectoryCodec().computeEntriesHash(
       entries,
     );
@@ -180,21 +226,23 @@ class ConfigBackupService {
   /// 自动备份只在该指纹变化时创建 zip；手动导出不依赖此方法。
   Future<String> contentFingerprint({
     required List<McpServerEntry> servers,
-  }) async => (await collectEntriesAndFingerprint(servers: servers)).fingerprint;
+    bool maskServerEnvSecrets = false,
+  }) async =>
+      (await collectEntriesAndFingerprint(
+        servers: servers,
+        maskServerEnvSecrets: maskServerEnvSecrets,
+      )).fingerprint;
 
   Future<List<ZipSourceEntry>> _collectBackupEntries({
     required List<McpServerEntry> servers,
+    bool maskServerEnvSecrets = false,
   }) async {
     final entries = <ZipSourceEntry>[
       ZipSourceEntry(
         relativePath: ConfigBackupPaths.catalogFile,
-        bytes: Uint8List.fromList(
-          utf8.encode(
-            const JsonEncoder.withIndent('  ').convert({
-              'version': 1,
-              'servers': servers.map((server) => server.toJson()).toList(),
-            }),
-          ),
+        bytes: serializeCatalogJsonBytes(
+          servers,
+          maskServerEnvSecrets: maskServerEnvSecrets,
         ),
       ),
     ];
@@ -617,19 +665,8 @@ class ConfigBackupService {
     return extracted;
   }
 
-  Future<Directory> _createStagingDir(String kind) async {
-    final dir = Directory(
-      p.join(
-        Directory.systemTemp.path,
-        'mcp_hub_backup_${kind}_${DateTime.now().microsecondsSinceEpoch}',
-      ),
-    );
-    if (await dir.exists()) {
-      await dir.delete(recursive: true);
-    }
-    await dir.create(recursive: true);
-    return dir;
-  }
+  Future<Directory> _createStagingDir(String kind) =>
+      WritableTemp.createDir('mcp_hub_backup_$kind');
 
   Future<void> _safeDeleteDir(Directory dir) async {
     try {

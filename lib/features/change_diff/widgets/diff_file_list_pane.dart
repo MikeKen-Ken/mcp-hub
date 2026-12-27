@@ -15,6 +15,7 @@ class DiffFileListPane extends StatefulWidget {
     required this.onStatusFilterChanged,
     required this.onSelect,
     this.searchController,
+    this.searchFocusNode,
   });
 
   final DiffSummary summary;
@@ -25,6 +26,45 @@ class DiffFileListPane extends StatefulWidget {
   final ValueChanged<FileChangeStatus?> onStatusFilterChanged;
   final ValueChanged<FileDiffItem> onSelect;
   final TextEditingController? searchController;
+  final FocusNode? searchFocusNode;
+
+  static List<FileDiffItem> visibleFileOrder(
+    DiffSummary summary, {
+    required String searchQuery,
+    required FileChangeStatus? statusFilter,
+  }) {
+    final grouped = _groupFilteredItems(
+      summary,
+      searchQuery: searchQuery,
+      statusFilter: statusFilter,
+    );
+    final sections = grouped.keys.toList()
+      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    return [
+      for (final section in sections) ...grouped[section]!,
+    ];
+  }
+
+  static Map<DiffSection, List<FileDiffItem>> _groupFilteredItems(
+    DiffSummary summary, {
+    required String searchQuery,
+    required FileChangeStatus? statusFilter,
+  }) {
+    final q = searchQuery.trim().toLowerCase();
+    final grouped = <DiffSection, List<FileDiffItem>>{};
+    for (final item in summary.items) {
+      if (statusFilter != null && item.status != statusFilter) {
+        continue;
+      }
+      if (q.isNotEmpty &&
+          !item.displayPath.toLowerCase().contains(q) &&
+          !item.section.label.toLowerCase().contains(q)) {
+        continue;
+      }
+      grouped.putIfAbsent(item.section, () => []).add(item);
+    }
+    return grouped;
+  }
 
   @override
   State<DiffFileListPane> createState() => _DiffFileListPaneState();
@@ -54,12 +94,19 @@ class _DiffFileRowEntry extends _DiffListEntry {
 
 class _DiffFileListPaneState extends State<DiffFileListPane> {
   final Set<DiffSection> _collapsed = {};
+  final ScrollController _listController = ScrollController();
   List<_DiffListEntry> _entries = const [];
 
   @override
   void initState() {
     super.initState();
     _rebuildEntries();
+  }
+
+  @override
+  void dispose() {
+    _listController.dispose();
+    super.dispose();
   }
 
   @override
@@ -70,22 +117,39 @@ class _DiffFileListPaneState extends State<DiffFileListPane> {
         oldWidget.statusFilter != widget.statusFilter) {
       _rebuildEntries();
     }
+    if (oldWidget.selectedKey != widget.selectedKey &&
+        widget.selectedKey != null) {
+      _scrollToSelected(widget.selectedKey!);
+    }
+  }
+
+  void _scrollToSelected(String key) {
+    final idx = _entries.indexWhere(
+      (e) => e is _DiffFileRowEntry && e.item.key == key,
+    );
+    if (idx < 0 || !_listController.hasClients) return;
+    const approxRowHeight = 44.0;
+    final target = idx * approxRowHeight;
+    final offset = _listController.offset;
+    final viewport = _listController.position.viewportDimension;
+    if (target < offset) {
+      _listController.jumpTo(target);
+    } else if (target + approxRowHeight > offset + viewport) {
+      _listController.jumpTo(
+        (target + approxRowHeight - viewport).clamp(
+          0.0,
+          _listController.position.maxScrollExtent,
+        ),
+      );
+    }
   }
 
   void _rebuildEntries() {
-    final q = widget.searchQuery.trim().toLowerCase();
-    final grouped = <DiffSection, List<FileDiffItem>>{};
-    for (final item in widget.summary.items) {
-      if (widget.statusFilter != null && item.status != widget.statusFilter) {
-        continue;
-      }
-      if (q.isNotEmpty &&
-          !item.displayPath.toLowerCase().contains(q) &&
-          !item.section.label.toLowerCase().contains(q)) {
-        continue;
-      }
-      grouped.putIfAbsent(item.section, () => []).add(item);
-    }
+    final grouped = DiffFileListPane._groupFilteredItems(
+      widget.summary,
+      searchQuery: widget.searchQuery,
+      statusFilter: widget.statusFilter,
+    );
     final sections = grouped.keys.toList()
       ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
     final flat = <_DiffListEntry>[];
@@ -121,6 +185,7 @@ class _DiffFileListPaneState extends State<DiffFileListPane> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     final summary = widget.summary;
     final searchController = widget.searchController;
     final searchQuery = widget.searchQuery;
@@ -131,7 +196,7 @@ class _DiffFileListPaneState extends State<DiffFileListPane> {
     final onSelect = widget.onSelect;
 
     return Container(
-      color: AppTheme.cardBg(context),
+      color: semantic.cardBg,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -148,7 +213,9 @@ class _DiffFileListPaneState extends State<DiffFileListPane> {
                           '共 ${summary.totalChanges} 个文件变更',
                           '${summary.totalChanges} changed files',
                         ),
-                        style: theme.textTheme.titleSmall,
+                        style: AppTypography.tabularFigures(
+                          theme.textTheme.titleSmall!,
+                        ),
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
@@ -156,14 +223,16 @@ class _DiffFileListPaneState extends State<DiffFileListPane> {
                       _CountPill(
                         code: 'A',
                         count: summary.addedCount,
-                        color: AppTheme.success(context),
+                        bgColor: semantic.successContainer,
+                        fgColor: semantic.onSuccessContainer,
                       ),
                     if (summary.modifiedCount > 0) ...[
                       const SizedBox(width: 4),
                       _CountPill(
                         code: 'M',
                         count: summary.modifiedCount,
-                        color: AppTheme.warning(context),
+                        bgColor: semantic.warningContainer,
+                        fgColor: semantic.onWarningContainer,
                       ),
                     ],
                     if (summary.deletedCount > 0) ...[
@@ -171,7 +240,8 @@ class _DiffFileListPaneState extends State<DiffFileListPane> {
                       _CountPill(
                         code: 'D',
                         count: summary.deletedCount,
-                        color: scheme.error,
+                        bgColor: scheme.errorContainer,
+                        fgColor: scheme.onErrorContainer,
                       ),
                     ],
                   ],
@@ -179,6 +249,7 @@ class _DiffFileListPaneState extends State<DiffFileListPane> {
                 const SizedBox(height: 8),
                 TextField(
                   controller: searchController,
+                  focusNode: widget.searchFocusNode,
                   onChanged: onSearchChanged,
                   decoration: InputDecoration(
                     hintText: tr('按路径筛选文件…', 'Filter files by path…'),
@@ -250,6 +321,7 @@ class _DiffFileListPaneState extends State<DiffFileListPane> {
                     ),
                   )
                 : ListView.builder(
+                    controller: _listController,
                     padding: const EdgeInsets.symmetric(vertical: 6),
                     itemCount: _entries.length,
                     itemBuilder: (context, index) {
@@ -286,12 +358,16 @@ class _DiffFileListPaneState extends State<DiffFileListPane> {
                                     vertical: 1,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: AppTheme.subtleBg(context),
-                                    borderRadius: BorderRadius.circular(10),
+                                    color: semantic.subtleBg,
+                                    borderRadius: BorderRadius.circular(
+                                      AppRadius.lg,
+                                    ),
                                   ),
                                   child: Text(
                                     '${entry.count}',
-                                    style: theme.textTheme.labelSmall,
+                                    style: AppTypography.tabularFigures(
+                                      theme.textTheme.labelSmall!,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -328,26 +404,35 @@ class _FileRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final statusColor = switch (item.status) {
-      FileChangeStatus.added => AppTheme.success(context),
-      FileChangeStatus.modified => AppTheme.warning(context),
-      FileChangeStatus.deleted => scheme.error,
+    final semantic = AppSemanticColors.of(context);
+    final (badgeBg, badgeFg) = switch (item.status) {
+      FileChangeStatus.added => (
+        semantic.successContainer,
+        semantic.onSuccessContainer,
+      ),
+      FileChangeStatus.modified => (
+        semantic.warningContainer,
+        semantic.onWarningContainer,
+      ),
+      FileChangeStatus.deleted => (
+        scheme.errorContainer,
+        scheme.onErrorContainer,
+      ),
     };
 
     return InkWell(
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(14, 7, 10, 7),
+        padding: EdgeInsets.fromLTRB(selected ? 11 : 14, 7, 10, 7),
         decoration: BoxDecoration(
           color: selected
               ? scheme.primaryContainer.withValues(alpha: 0.7)
               : null,
-          border: Border(
-            left: BorderSide(
-              width: 3,
-              color: selected ? scheme.primary : Colors.transparent,
-            ),
-          ),
+          border: selected
+              ? Border(
+                  left: BorderSide(width: 3, color: scheme.primary),
+                )
+              : null,
         ),
         child: Row(
           children: [
@@ -356,15 +441,14 @@ class _FileRow extends StatelessWidget {
               height: 18,
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                color: statusColor.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(4),
+                color: badgeBg,
+                borderRadius: BorderRadius.circular(AppRadius.xs),
               ),
               child: Text(
                 item.status.code,
                 style: theme.textTheme.labelSmall?.copyWith(
-                  color: statusColor,
+                  color: badgeFg,
                   fontWeight: FontWeight.w700,
-                  fontSize: 10.5,
                 ),
               ),
             ),
@@ -388,7 +472,9 @@ class _FileRow extends StatelessWidget {
                     _sizeSummary(item),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.labelSmall?.copyWith(fontSize: 10.5),
+                    style: AppTypography.tabularFigures(
+                      theme.textTheme.labelSmall!,
+                    ),
                   ),
                 ],
               ),
@@ -419,27 +505,30 @@ class _CountPill extends StatelessWidget {
   const _CountPill({
     required this.code,
     required this.count,
-    required this.color,
+    required this.bgColor,
+    required this.fgColor,
   });
 
   final String code;
   final int count;
-  final Color color;
+  final Color bgColor;
+  final Color fgColor;
 
   @override
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(5),
+        color: bgColor,
+        borderRadius: BorderRadius.circular(AppRadius.xs),
       ),
       child: Text(
         '$code $count',
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: color,
+        style: AppTypography.tabularFigures(
+          Theme.of(context).textTheme.labelSmall!,
+        ).copyWith(
+          color: fgColor,
           fontWeight: FontWeight.w700,
-          fontSize: 10.5,
         ),
       ),
     );
@@ -460,18 +549,19 @@ class _FilterChipButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final semantic = AppSemanticColors.of(context);
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
+      borderRadius: BorderRadius.circular(AppRadius.sm),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
         decoration: BoxDecoration(
-          color: selected ? scheme.primaryContainer : AppTheme.subtleBg(context),
-          borderRadius: BorderRadius.circular(6),
+          color: selected ? scheme.primaryContainer : semantic.subtleBg,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
           border: Border.all(
             color: selected
                 ? scheme.primary.withValues(alpha: 0.5)
-                : AppTheme.hairline(context),
+                : semantic.hairline,
           ),
         ),
         child: Text(

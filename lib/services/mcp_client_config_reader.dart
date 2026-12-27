@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../models/mcp_server_entry.dart';
 import '../models/mcp_transport.dart';
+import 'codex_mcp_toml_rewriter.dart';
 import 'hub_mcp_constants.dart';
 import 'mcp_client_config.dart';
 
@@ -34,16 +35,13 @@ abstract final class McpClientConfigReader {
   static List<McpServerEntry> parseCodexServers(String? text) {
     if (text == null || text.trim().isEmpty) return const [];
     final ids = <String>{};
-    for (final match in RegExp(
-      r'^\[mcp_servers\.(?:"((?:\\.|[^"\\])+)"|([^.\]]+))\]\s*$',
-      multiLine: true,
-    ).allMatches(text)) {
-      final quoted = match.group(1);
-      final bare = match.group(2);
-      final id = quoted != null
-          ? quoted.replaceAll(r'\"', '"').replaceAll(r'\\', r'\')
-          : bare!.trim();
-      if (id.isNotEmpty && id != HubMcpConstants.serverKey) ids.add(id);
+    for (final section in CodexMcpTomlRewriter.scanTables(text)) {
+      if (section.isArrayTable || section.suffixSegments.isNotEmpty) continue;
+      final id = section.serverId;
+      if (id == null || id.trim().isEmpty || id == HubMcpConstants.serverKey) {
+        continue;
+      }
+      ids.add(id);
     }
     final result = <McpServerEntry>[];
     for (final id in ids) {

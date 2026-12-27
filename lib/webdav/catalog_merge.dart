@@ -2,24 +2,60 @@ import 'catalog_sync_document.dart';
 
 /// Entry-level three-way merge for MCP catalog sync.
 abstract final class CatalogMerge {
+  static const int defaultTombstoneTtlMs = 90 * 24 * 60 * 60 * 1000;
+  static const int defaultMaxTombstones = 2000;
+  static const int _minEpochMsForDefaultGc = 1000000000000;
+
   static CatalogSyncDocument merge({
     required CatalogSyncDocument local,
     required CatalogSyncDocument remote,
     required CatalogSyncDocument base,
+    int? nowMs,
+    int tombstoneTtlMs = defaultTombstoneTtlMs,
+    int maxTombstones = defaultMaxTombstones,
   }) {
-    if (_docsEqual(local, remote)) return local;
-    if (_docsEqual(remote, base)) return local;
-    if (_docsEqual(local, base)) return remote;
+    if (_docsEqual(local, remote)) {
+      return _applyTombstoneGc(
+        local,
+        nowMs: nowMs,
+        tombstoneTtlMs: tombstoneTtlMs,
+        maxTombstones: maxTombstones,
+      );
+    }
+    if (_docsEqual(remote, base)) {
+      return _applyTombstoneGc(
+        local,
+        nowMs: nowMs,
+        tombstoneTtlMs: tombstoneTtlMs,
+        maxTombstones: maxTombstones,
+      );
+    }
+    if (_docsEqual(local, base)) {
+      return _applyTombstoneGc(
+        remote,
+        nowMs: nowMs,
+        tombstoneTtlMs: tombstoneTtlMs,
+        maxTombstones: maxTombstones,
+      );
+    }
 
     final localMap = {for (final s in local.servers) s.id: s};
     final remoteMap = {for (final s in remote.servers) s.id: s};
     final baseMap = {for (final s in base.servers) s.id: s};
 
-    final tombstones = <String, int>{
-      ...base.tombstones,
-      ...local.tombstones,
-      ...remote.tombstones,
-    };
+    final tombstones = <String, int>{};
+    void mergeTombstones(Map<String, int> source) {
+      for (final entry in source.entries) {
+        final prev = tombstones[entry.key];
+        if (prev == null || entry.value > prev) {
+          tombstones[entry.key] = entry.value;
+        }
+      }
+    }
+
+    mergeTombstones(base.tombstones);
+    mergeTombstones(local.tombstones);
+    mergeTombstones(remote.tombstones);
 
     final ids = <String>{
       ...localMap.keys,
@@ -38,11 +74,11 @@ abstract final class CatalogMerge {
         continue;
       }
 
-      // Deletion wins if tombstone is newer than surviving copy.
+      // Deletion wins if tombstone is newer than surviving copy,
+      // or if the other side has not modified the entry since base (clock-skew safe).
       if (l == null && r != null) {
         if (tombAt > r.updatedAt) continue;
-        // Local deleted after base, remote unchanged -> keep deletion.
-        if (b != null && r.sameContent(b) && tombAt >= b.updatedAt) {
+        if (b != null && r.sameContent(b)) {
           continue;
         }
         merged.add(r);
@@ -50,7 +86,7 @@ abstract final class CatalogMerge {
       }
       if (r == null && l != null) {
         if (tombAt > l.updatedAt) continue;
-        if (b != null && l.sameContent(b) && tombAt >= b.updatedAt) {
+        if (b != null && l.sameContent(b)) {
           continue;
         }
         merged.add(l);
@@ -76,9 +112,15 @@ abstract final class CatalogMerge {
       merged.add(left.updatedAt >= right.updatedAt ? left : right);
     }
 
-    // Drop tombstones for live ids.
+    // Drop tombstones for live ids and apply TTL + max-count GC.
     final live = {for (final s in merged) s.id};
     tombstones.removeWhere((id, _) => live.contains(id));
+    _pruneTombstonesInPlace(
+      tombstones,
+      nowMs: nowMs,
+      tombstoneTtlMs: tombstoneTtlMs,
+      maxTombstones: maxTombstones,
+    );
 
     final updatedAt = [
       local.updatedAt,
@@ -92,6 +134,61 @@ abstract final class CatalogMerge {
       updatedAt: updatedAt,
       tombstones: tombstones,
     );
+  }
+
+  static CatalogSyncDocument _applyTombstoneGc(
+    CatalogSyncDocument doc, {
+    int? nowMs,
+    int tombstoneTtlMs = defaultTombstoneTtlMs,
+    int maxTombstones = defaultMaxTombstones,
+  }) {
+    if (doc.tombstones.isEmpty) return doc;
+    final live = {for (final s in doc.servers) s.id};
+    final pruned = Map<String, int>.from(doc.tombstones)
+      ..removeWhere((id, _) => live.contains(id));
+    _pruneTombstonesInPlace(
+      pruned,
+      nowMs: nowMs,
+      tombstoneTtlMs: tombstoneTtlMs,
+      maxTombstones: maxTombstones,
+    );
+    if (pruned.length == doc.tombstones.length &&
+        pruned.entries.every((e) => doc.tombstones[e.key] == e.value)) {
+      return doc;
+    }
+    return doc.copyWith(tombstones: pruned);
+  }
+
+  static void _pruneTombstonesInPlace(
+    Map<String, int> tombstones, {
+    int? nowMs,
+    int tombstoneTtlMs = defaultTombstoneTtlMs,
+    int maxTombstones = defaultMaxTombstones,
+  }) {
+    if (tombstones.isEmpty) return;
+    if (tombstoneTtlMs > 0) {
+      if (nowMs != null) {
+        tombstones.removeWhere((_, ts) => nowMs - ts > tombstoneTtlMs);
+      } else {
+        final effectiveNow = DateTime.now().millisecondsSinceEpoch;
+        tombstones.removeWhere(
+          (_, ts) =>
+              ts >= _minEpochMsForDefaultGc &&
+              effectiveNow - ts > tombstoneTtlMs,
+        );
+      }
+    }
+    if (maxTombstones >= 0 && tombstones.length > maxTombstones) {
+      final entries = tombstones.entries.toList()
+        ..sort((a, b) {
+          final byTime = a.value.compareTo(b.value);
+          return byTime != 0 ? byTime : a.key.compareTo(b.key);
+        });
+      final excess = entries.length - maxTombstones;
+      for (var i = 0; i < excess; i++) {
+        tombstones.remove(entries[i].key);
+      }
+    }
   }
 
   static bool _docsEqual(CatalogSyncDocument a, CatalogSyncDocument b) {

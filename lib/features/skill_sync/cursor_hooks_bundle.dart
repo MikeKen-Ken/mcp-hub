@@ -132,8 +132,7 @@ class CursorHooksBundle {
         await srcJson.readAsBytes(),
         await destJson.exists() ? await destJson.readAsBytes() : null,
       );
-      await destJson.parent.create(recursive: true);
-      await destJson.writeAsBytes(bytes, flush: true);
+      await ResilientFileOps.writeBytesAtomic(destJson, bytes);
       files += 1;
     } else if (await destJson.exists()) {
       final local = await destJson.readAsBytes();

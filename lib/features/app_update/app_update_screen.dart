@@ -1,11 +1,14 @@
-import 'dart:io';
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:provider/provider.dart';
 
 import '../../common/app_locale.dart';
 import '../../common/app_motion.dart';
+import '../../common/app_theme.dart';
+import '../../controllers/hub_controller.dart';
 import '../../widgets/hub_notice/hub_notice.dart';
 import '../../widgets/settings_section.dart';
 import 'app_update_service.dart';
@@ -73,6 +76,42 @@ class _AppUpdateScreenState extends State<AppUpdateScreen> {
     }
   }
 
+  Future<void> _confirmAndRepair() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: Text(tr('确认检测并修复？', 'Confirm Check and Repair?')),
+        content: Text(
+          tr(
+            '将下载同版本正式安装包并核对本地安装文件。若发现缺失或损坏的文件，将自动替换并重启应用（您的本地配置与 MCP 数据会保留）。',
+            'This will download the matching official release and verify installed files. If any differences are found, files will be repaired and the app will restart automatically (your local settings and MCP data are preserved).',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: Text(tr('取消', 'Cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: Text(tr('开始检测并修复', 'Check and Repair')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _install(repair: true);
+  }
+
+  Future<void> _shutdownHubIfMounted() async {
+    if (!mounted) return;
+    try {
+      await context.read<HubController>().shutdown();
+    } catch (_) {
+      // Standalone tests may mount AppUpdateScreen without a HubController provider.
+    }
+  }
+
   Future<void> _install({bool repair = false}) async {
     final check = _check;
     if (check == null || (!repair && !check.updateAvailable)) return;
@@ -90,6 +129,7 @@ class _AppUpdateScreenState extends State<AppUpdateScreen> {
         final changed = await _service.repairWindows(
           check,
           onProgress: progress,
+          onBeforeExit: _shutdownHubIfMounted,
         );
         if (!mounted) return;
         if (!changed) {
@@ -108,7 +148,11 @@ class _AppUpdateScreenState extends State<AppUpdateScreen> {
           return;
         }
       } else {
-        await _service.downloadAndInstall(check, onProgress: progress);
+        await _service.downloadAndInstall(
+          check,
+          onProgress: progress,
+          onBeforeExit: _shutdownHubIfMounted,
+        );
       }
       if (!mounted) return;
       setState(() => _busy = false);
@@ -133,133 +177,145 @@ class _AppUpdateScreenState extends State<AppUpdateScreen> {
   Widget build(BuildContext context) {
     final info = _info;
     final check = _check;
+    final theme = Theme.of(context);
     final versionLabel = info == null
         ? tr('加载中…', 'Loading…')
         : '${info.version}（${info.buildNumber}）';
 
     return Scaffold(
       appBar: AppBar(title: Text(tr('检查更新', 'Check for Updates'))),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-        children: [
-          SettingsSection(
-            icon: Icons.system_update_alt_outlined,
-            title: tr('软件更新', 'Software Updates'),
-            subtitle: tr(
-              '从 GitHub Releases 获取安装包',
-              'Get installers from GitHub Releases',
-            ),
+      body: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
             children: [
-              ListTile(
-                leading: const Icon(Icons.info_outline),
-                title: Text(tr('当前版本', 'Current version')),
-                subtitle: Text(versionLabel),
-              ),
-              if (Platform.isWindows &&
-                  check?.asset != null &&
-                  check!.release?.versionLabel == check.currentVersion)
-                ListTile(
-                  leading: const Icon(Icons.build_outlined),
-                  title: Text(tr('检测并修复', 'Check and repair')),
-                  subtitle: Text(
-                    tr(
-                      '下载同版本正式包核对文件。发现差异时会自动修复并重启，保留用户配置。',
-                      'Download the matching release. Repair differences and restart automatically, keeping your settings.',
+              SettingsSection(
+                icon: Icons.system_update_alt_outlined,
+                title: tr('软件更新', 'Software Updates'),
+                subtitle: tr(
+                  '从 GitHub Releases 获取安装包',
+                  'Get installers from GitHub Releases',
+                ),
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.info_outline),
+                    title: Text(tr('当前版本', 'Current version')),
+                    subtitle: Text(
+                      versionLabel,
+                      style: AppTypography.tabularFigures(
+                        theme.textTheme.bodySmall!,
+                      ),
                     ),
                   ),
-                  onTap: _busy ? null : () => _install(repair: true),
-                ),
-              if (check?.release != null)
-                ListTile(
-                  leading: const Icon(Icons.new_releases_outlined),
-                  title: Text(
-                    tr(
-                      '最新版本 ${check!.release!.versionLabel}',
-                      'Latest ${check.release!.versionLabel}',
-                    ),
-                  ),
-                  subtitle: Text(
-                    check.message ??
-                        (check.updateAvailable
-                            ? tr('发现可用更新', 'An update is available')
-                            : tr('已是最新版本', 'You are up to date')),
-                  ),
-                ),
-              if (_progress != null) ...[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      LinearProgressIndicator(value: _progress),
-                      const SizedBox(height: 6),
-                      Text(
+                  if (Platform.isWindows &&
+                      check?.asset != null &&
+                      check!.release?.versionLabel == check.currentVersion)
+                    ListTile(
+                      leading: const Icon(Icons.build_outlined),
+                      title: Text(tr('检测并修复', 'Check and repair')),
+                      subtitle: Text(
                         tr(
-                          '已下载 ${((_progress ?? 0) * 100).toStringAsFixed(0)}%',
-                          'Download ${((_progress ?? 0) * 100).toStringAsFixed(0)}%',
+                          '下载同版本正式包核对文件。发现差异时会自动修复并重启，保留用户配置。',
+                          'Download the matching release. Repair differences and restart automatically, keeping your settings.',
                         ),
-                        style: Theme.of(context).textTheme.bodySmall,
                       ),
-                    ],
-                  ),
-                ),
-              ],
-              if (_error != null)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: Text(
-                    _error!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
+                      onTap: _busy ? null : _confirmAndRepair,
                     ),
-                  ),
-                ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: _busy ? null : _checkUpdate,
-                        child: Text(tr('重新检查', 'Check again')),
+                  if (check?.release != null)
+                    ListTile(
+                      leading: const Icon(Icons.new_releases_outlined),
+                      title: Text(
+                        tr(
+                          '最新版本 ${check!.release!.versionLabel}',
+                          'Latest ${check.release!.versionLabel}',
+                        ),
+                      ),
+                      subtitle: Text(
+                        check.message ??
+                            (check.updateAvailable
+                                ? tr('发现可用更新', 'An update is available')
+                                : tr('已是最新版本', 'You are up to date')),
                       ),
                     ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: FilledButton(
-                        onPressed:
-                            _busy ||
-                                check == null ||
-                                !check.updateAvailable ||
-                                !_service.isSupported
-                            ? null
-                            : _install,
-                        child: Text(
-                          check?.updateAvailable == true
-                              ? tr('下载并安装', 'Download and install')
-                              : tr('无需更新', 'No update needed'),
-                        ),
+                  if (_progress != null) ...[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          LinearProgressIndicator(value: _progress),
+                          const SizedBox(height: 6),
+                          Text(
+                            tr(
+                              '已下载 ${((_progress ?? 0) * 100).toStringAsFixed(0)}%',
+                              'Download ${((_progress ?? 0) * 100).toStringAsFixed(0)}%',
+                            ),
+                            style: AppTypography.tabularFigures(
+                              theme.textTheme.bodySmall!,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
-                ),
+                  if (_error != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                      child: Text(
+                        _error!,
+                        style: TextStyle(color: theme.colorScheme.error),
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: _busy ? null : _checkUpdate,
+                            child: Text(tr('重新检查', 'Check again')),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: FilledButton(
+                            onPressed:
+                                _busy ||
+                                    check == null ||
+                                    !check.updateAvailable ||
+                                    !_service.isSupported
+                                ? null
+                                : _install,
+                            child: Text(
+                              check?.updateAvailable == true
+                                  ? tr('下载并安装', 'Download and install')
+                                  : tr('无需更新', 'No update needed'),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-            ],
-          ),
-          if (check?.release?.body.trim().isNotEmpty == true) ...[
-            const SizedBox(height: 16),
-            SettingsSection(
-              icon: Icons.notes_outlined,
-              title: tr('更新说明', 'Release Notes'),
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                  child: SelectableText(check!.release!.body.trim()),
+              if (check?.release?.body.trim().isNotEmpty == true) ...[
+                const SizedBox(height: 16),
+                SettingsSection(
+                  icon: Icons.notes_outlined,
+                  title: tr('更新说明', 'Release Notes'),
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                      child: SelectableText(check!.release!.body.trim()),
+                    ),
+                  ],
                 ),
               ],
-            ),
-          ],
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }

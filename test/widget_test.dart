@@ -68,7 +68,7 @@ void main() {
     expect(find.text('客户端配置对齐'), findsOneWidget);
   });
 
-  testWidgets('桌面工作台侧边栏切换、三步同步流、一体化 MCP 页与设置中心', (tester) async {
+  testWidgets('桌面工作台侧边栏切换、两区同步流、一体化 MCP 页与设置中心', (tester) async {
     final hub = HubController(initiallyLoading: false);
     hub.webDavConfig = const WebDavConfig(
       enabled: true,
@@ -97,20 +97,21 @@ void main() {
     expect(find.text('操作日志'), findsWidgets);
     expect(find.text('设置与备份'), findsWidgets);
 
-    // 2. 验证三步同步流与资源卡片
-    expect(find.text('三步批量同步流程'), findsOneWidget);
+    // 2. 验证 ADR 0004 两区同步流、紧凑概览条、MCP 清单与折叠资源明细
+    expect(find.text('三步批量同步流程'), findsNothing);
+    expect(find.text('Command'), findsNothing);
+    expect(find.text('批量同步与分发'), findsOneWidget);
+    expect(find.text('云端同步'), findsOneWidget);
+    expect(find.text('本机落地与分发'), findsOneWidget);
     expect(find.text('应用文件夹资源'), findsOneWidget);
     expect(find.text('转换文件夹资源'), findsOneWidget);
     expect(find.text('MCP 清单'), findsOneWidget);
-    expect(find.text('Skill'), findsOneWidget);
-    expect(find.text('Command'), findsOneWidget);
-    expect(find.text('Rule'), findsOneWidget);
-    expect(find.text('Hook'), findsOneWidget);
     expect(find.text('管理 MCP 服务'), findsOneWidget);
-    // 4 张资源卡中 Command 为只读占位，不应有 4 个「应用到 Antigravity」按钮
-    expect(find.text('应用到 Antigravity'), findsNWidgets(3));
+    // 单项资源默认折叠；先验证确认弹窗，再展开检查 Skill / Rule / Hook（Command 已隐藏）
+    expect(find.text('单项资源与插件明细'), findsOneWidget);
+    expect(find.text('应用到 Antigravity'), findsNothing);
 
-    // 3. 验证三步流主要确认弹窗
+    // 3. 验证批量同步主要确认弹窗
     await tester.tap(find.text('应用文件夹资源'));
     await tester.pumpAndSettle();
     expect(find.text('确认应用文件夹资源？'), findsOneWidget);
@@ -128,6 +129,22 @@ void main() {
     expect(find.text('确认合并 Hub 配置？'), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('单项资源与插件明细'));
+    await tester.tap(find.text('单项资源与插件明细'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Skill'), findsOneWidget);
+    expect(find.text('Rule'), findsOneWidget);
+    expect(find.text('Hook'), findsOneWidget);
+    expect(find.text('Command'), findsNothing);
+    // 3 张活跃资源卡 + Antigravity 插件卡，共 4 个「应用到 Antigravity」按钮
+    expect(find.text('应用到 Antigravity'), findsNWidgets(4));
+    // 折叠明细区，避免 CodexTweaksCard 异步探测影响后续 Tab 的 pumpAndSettle
+    await tester.ensureVisible(find.text('单项资源与插件明细'));
+    await tester.tap(find.text('单项资源与插件明细'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
 
     // 4. 切换到「MCP 服务」一级视图：客户端对齐与本地列表同页直达
     await tester.tap(find.text('MCP 服务').first);
@@ -181,7 +198,7 @@ void main() {
     // 8. 验证字体家族与标题/正文层级
     final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
     final theme = app.theme!;
-    expect(theme.textTheme.titleLarge?.fontFamily, 'Noto Sans SC');
+    expect(theme.textTheme.titleLarge?.fontFamily, 'Inter');
     expect(theme.textTheme.titleLarge?.fontWeight, FontWeight.w600);
     expect(theme.textTheme.bodyMedium?.fontWeight, FontWeight.w400);
     expect(app.darkTheme?.brightness, Brightness.dark);

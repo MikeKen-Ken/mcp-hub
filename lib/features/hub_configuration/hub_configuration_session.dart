@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../../common/app_locale.dart';
+import '../../common/sync_progress.dart';
 import '../../webdav/webdav_sync_service.dart';
 import '../antigravity_plugins/antigravity_plugins.dart';
 import '../operation_logs/operation_log_entry.dart';
@@ -42,6 +43,8 @@ class HubConfigurationSession extends ChangeNotifier {
   portable;
   bool busy = false;
   bool downloading = false;
+  SyncCancellationToken? _activeCancellationToken;
+  SyncCancellationToken? get activeCancellationToken => _activeCancellationToken;
 
   Future<HubConfigurationResult> download() async {
     final result = await _run(
@@ -55,6 +58,7 @@ class HubConfigurationSession extends ChangeNotifier {
             antigravityPlugins: _antigravityPlugins,
             beforeSync: _prefetchRemoteIndex,
           );
+          activeCancellationToken?.throwIfCancelled();
           return portable == null ? base : await portable!(false, base);
         } finally {
           downloading = false;
@@ -93,6 +97,7 @@ class HubConfigurationSession extends ChangeNotifier {
           antigravityPlugins: _antigravityPlugins,
           beforeSync: _prefetchRemoteIndex,
         );
+        activeCancellationToken?.throwIfCancelled();
         return portable == null ? base : await portable!(true, base);
       },
     );
@@ -135,12 +140,27 @@ class HubConfigurationSession extends ChangeNotifier {
       );
       return result;
     }
+    final token = SyncCancellationToken();
+    _activeCancellationToken = token;
     busy = true;
     notifyListeners();
     final sw = Stopwatch()..start();
     try {
-      final result = await action();
+      final result = await SyncCancellationToken.runWith(token, action);
       sw.stop();
+      if (token.isCancelled) {
+        final msg = SyncCancelledException().message;
+        _setMessage(msg);
+        await _logRecorder?.record(
+          category: OperationLogCategory.sync,
+          action: actionName,
+          target: targetLabel,
+          ok: false,
+          message: msg,
+          durationMs: sw.elapsedMilliseconds,
+        );
+        return HubConfigurationResult(ok: false, message: msg);
+      }
       _setMessage(result.message);
       await _logRecorder?.record(
         category: OperationLogCategory.sync,
@@ -155,6 +175,18 @@ class HubConfigurationSession extends ChangeNotifier {
         packageCount: result.packageCount,
       );
       return result;
+    } on SyncCancelledException catch (error) {
+      sw.stop();
+      _setMessage(error.message);
+      await _logRecorder?.record(
+        category: OperationLogCategory.sync,
+        action: actionName,
+        target: targetLabel,
+        ok: false,
+        message: error.message,
+        durationMs: sw.elapsedMilliseconds,
+      );
+      return HubConfigurationResult(ok: false, message: error.message);
     } catch (error) {
       sw.stop();
       final msg = '$error';
@@ -169,6 +201,7 @@ class HubConfigurationSession extends ChangeNotifier {
       );
       rethrow;
     } finally {
+      _activeCancellationToken = null;
       busy = false;
       notifyListeners();
     }

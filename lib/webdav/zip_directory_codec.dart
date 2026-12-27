@@ -133,6 +133,21 @@ class ZipDirectoryCodec {
     }
   }
 
+  Future<String> computeDirectoryHash({
+    required String sourceDir,
+    bool skipDotEntries = true,
+    bool useSyncPackFilter = false,
+    bool Function(String relativePosixPath)? shouldSkip,
+  }) async {
+    final entries = await collectDirectoryEntries(
+      sourceDir: sourceDir,
+      skipDotEntries: skipDotEntries,
+      useSyncPackFilter: useSyncPackFilter,
+      shouldSkip: shouldSkip,
+    );
+    return computeEntriesHash(entries);
+  }
+
   Future<String> computeEntriesHash(List<ZipSourceEntry> entries) {
     final sorted = List<ZipSourceEntry>.from(entries)
       ..sort((a, b) => a.relativePath.compareTo(b.relativePath));
@@ -193,23 +208,41 @@ class ZipDirectoryCodec {
     bool Function(String relativePosixPath)? shouldSkip,
     Map<String, List<int>> extraEntries = const {},
   }) async {
-    final packed = await packDirectoryToBytes(
+    final entries = await collectDirectoryEntries(
       sourceDir: sourceDir,
       skipDotEntries: skipDotEntries,
       useSyncPackFilter: useSyncPackFilter,
       shouldSkip: shouldSkip,
-      extraEntries: extraEntries,
     );
-    final out = File(zipPath);
-    await out.parent.create(recursive: true);
-    if (await out.exists()) await out.delete();
-    await out.writeAsBytes(packed.bytes, flush: false);
+    final payload = [
+      for (final entry in entries)
+        (
+          rel: entry.relativePath,
+          filePath: entry.filePath,
+          bytes: entry.bytes,
+        ),
+    ];
+    final extras = [
+      for (final extra in extraEntries.entries)
+        (rel: extra.key, bytes: Uint8List.fromList(extra.value)),
+    ];
+    await Directory(zipPath).parent.create(recursive: true);
+    await Isolate.run(
+      () => _packEntriesToFileIsolate(payload, extras, zipPath),
+    );
   }
 
   Future<ZipPackageMeta?> readPackageMeta(String zipPath) async {
     final zipFile = File(zipPath);
     if (!await zipFile.exists()) return null;
-    return ZipPackageMeta.fromArchiveBytes(await zipFile.readAsBytes());
+    return Isolate.run(() {
+      final input = InputFileStream(zipPath);
+      try {
+        return ZipPackageMeta.fromInputStream(input);
+      } finally {
+        input.closeSync();
+      }
+    });
   }
 
   Future<int> extractTo({
@@ -217,17 +250,30 @@ class ZipDirectoryCodec {
     required String targetDir,
     bool wipeTarget = false,
     bool skipDotEntries = true,
+    @visibleForTesting int maxEntries = maxExtractEntries,
+    @visibleForTesting int maxTotalBytes = maxExtractTotalBytes,
   }) async {
     final zipFile = File(zipPath);
     if (!await zipFile.exists()) {
       throw StateError('Archive does not exist: $zipPath');
     }
-    return extractBytes(
-      zipBytes: await zipFile.readAsBytes(),
+    final result = await _extractWithStaging(
       targetDir: targetDir,
       wipeTarget: wipeTarget,
-      skipDotEntries: skipDotEntries,
+      runExtract: (destDir, {required bool atomicPerFile}) => Isolate.run(
+        () => _decodeAndWriteZipFromFileIsolate(
+          zipPath,
+          destDir,
+          skipDotEntries,
+          maxEntries: maxEntries,
+          maxTotalBytes: maxTotalBytes,
+          computeDirHash: false,
+          useSyncPackFilterForHash: false,
+          atomicPerFile: atomicPerFile,
+        ),
+      ),
     );
+    return result.fileCount;
   }
 
   /// 单次解码 zip 字节并同时提取 [ZipPackageMeta] 与文件内容。
@@ -248,7 +294,31 @@ class ZipDirectoryCodec {
       throw StateError('Archive is empty and cannot be extracted');
     }
     final raw = zipBytes is Uint8List ? zipBytes : Uint8List.fromList(zipBytes);
+    return _extractWithStaging(
+      targetDir: targetDir,
+      wipeTarget: wipeTarget,
+      runExtract: (destDir, {required bool atomicPerFile}) => Isolate.run(
+        () => _decodeAndWriteZipIsolate(
+          raw,
+          destDir,
+          skipDotEntries,
+          maxEntries: maxEntries,
+          maxTotalBytes: maxTotalBytes,
+          computeDirHash: computeDirHash,
+          useSyncPackFilterForHash: useSyncPackFilterForHash,
+          atomicPerFile: atomicPerFile,
+        ),
+      ),
+    );
+  }
 
+  Future<ZipExtractResult> _extractWithStaging({
+    required String targetDir,
+    required bool wipeTarget,
+    required Future<({int fileCount, String? uploadedAtIso, String? dirHash})>
+    Function(String destDir, {required bool atomicPerFile})
+    runExtract,
+  }) async {
     if (wipeTarget) {
       final target = Directory(targetDir);
       if (FileSystemEntity.isLinkSync(target.path)) {
@@ -266,17 +336,7 @@ class ZipDirectoryCodec {
       }
       Directory? bak;
       try {
-        final result = await Isolate.run(
-          () => _decodeAndWriteZipIsolate(
-            raw,
-            staging.path,
-            skipDotEntries,
-            maxEntries: maxEntries,
-            maxTotalBytes: maxTotalBytes,
-            computeDirHash: computeDirHash,
-            useSyncPackFilterForHash: useSyncPackFilterForHash,
-          ),
-        );
+        final result = await runExtract(staging.path, atomicPerFile: false);
         final targetExists = await target.exists();
         if (targetExists) {
           bak = Directory(p.join(target.parent.path, '.mcp_hub_bak_$suffix'));
@@ -336,17 +396,7 @@ class ZipDirectoryCodec {
     }
 
     await Directory(targetDir).create(recursive: true);
-    final result = await Isolate.run(
-      () => _decodeAndWriteZipIsolate(
-        raw,
-        targetDir,
-        skipDotEntries,
-        maxEntries: maxEntries,
-        maxTotalBytes: maxTotalBytes,
-        computeDirHash: computeDirHash,
-        useSyncPackFilterForHash: useSyncPackFilterForHash,
-      ),
-    );
+    final result = await runExtract(targetDir, atomicPerFile: true);
     return ZipExtractResult(
       fileCount: result.fileCount,
       meta: _metaFromIso(result.uploadedAtIso),
@@ -433,13 +483,34 @@ String _computeEntriesHashIsolate(
 ) {
   final out = AccumulatorSink<Digest>();
   final input = sha256.startChunkedConversion(out);
+  final chunkBuf = Uint8List(64 * 1024);
   for (final entry in entries) {
     final pathBytes = utf8.encode(entry.rel);
     input.add(_int32Be(pathBytes.length));
     input.add(pathBytes);
-    final content = entry.bytes ?? File(entry.filePath!).readAsBytesSync();
-    input.add(_int32Be(content.length));
-    input.add(content);
+    final inMemory = entry.bytes;
+    if (inMemory != null) {
+      input.add(_int32Be(inMemory.length));
+      input.add(inMemory);
+    } else {
+      final file = File(entry.filePath!);
+      final length = file.lengthSync();
+      input.add(_int32Be(length));
+      final raf = file.openSync();
+      try {
+        while (true) {
+          final read = raf.readIntoSync(chunkBuf);
+          if (read <= 0) break;
+          input.add(
+            read == chunkBuf.length
+                ? chunkBuf
+                : Uint8List.sublistView(chunkBuf, 0, read),
+          );
+        }
+      } finally {
+        raf.closeSync();
+      }
+    }
   }
   input.close();
   return out.events.single.toString();
@@ -450,14 +521,20 @@ Uint8List _int32Be(int value) {
   return data.buffer.asUint8List();
 }
 
-Uint8List _packEntriesIsolate(
+Archive _buildStreamingArchive(
   List<({String rel, String? filePath, Uint8List? bytes})> entries,
   List<({String rel, Uint8List bytes})> extras,
 ) {
   final archive = Archive();
   for (final entry in entries) {
-    final data = entry.bytes ?? File(entry.filePath!).readAsBytesSync();
-    archive.addFile(ArchiveFile(entry.rel, data.length, data));
+    final inMemory = entry.bytes;
+    if (inMemory != null) {
+      archive.addFile(ArchiveFile(entry.rel, inMemory.length, inMemory));
+    } else {
+      archive.addFile(
+        ArchiveFile.stream(entry.rel, InputFileStream(entry.filePath!)),
+      );
+    }
   }
   for (final extra in extras) {
     archive.addFile(ArchiveFile(extra.rel, extra.bytes.length, extra.bytes));
@@ -465,8 +542,105 @@ Uint8List _packEntriesIsolate(
   if (archive.files.isEmpty) {
     archive.addFile(ArchiveFile('.keep', 0, <int>[]));
   }
-  return ZipEncoder().encodeBytes(archive, level: DeflateLevel.bestSpeed);
+  return archive;
 }
+
+void _closeArchiveEntriesSync(Archive archive) {
+  for (final file in archive.files) {
+    try {
+      file.closeSync();
+    } catch (_) {}
+  }
+}
+
+Uint8List _packEntriesIsolate(
+  List<({String rel, String? filePath, Uint8List? bytes})> entries,
+  List<({String rel, Uint8List bytes})> extras,
+) {
+  final archive = _buildStreamingArchive(entries, extras);
+  try {
+    return ZipEncoder().encodeBytes(
+      archive,
+      level: DeflateLevel.bestSpeed,
+      autoClose: true,
+    );
+  } finally {
+    _closeArchiveEntriesSync(archive);
+  }
+}
+
+void _packEntriesToFileIsolate(
+  List<({String rel, String? filePath, Uint8List? bytes})> entries,
+  List<({String rel, Uint8List bytes})> extras,
+  String zipPath,
+) {
+  final out = File(zipPath);
+  final suffix =
+      '${DateTime.now().microsecondsSinceEpoch}_${Random().nextInt(1 << 30)}';
+  final tmp = File('${out.path}.$suffix.tmp');
+  final archive = _buildStreamingArchive(entries, extras);
+  final output = OutputFileStream(tmp.path, bufferSize: 64 * 1024);
+  try {
+    ZipEncoder().encodeStream(
+      archive,
+      output,
+      level: DeflateLevel.bestSpeed,
+      autoClose: true,
+    );
+    output.closeSync();
+    _replaceFileAtomicSync(tmp, out);
+  } catch (_) {
+    try {
+      output.closeSync();
+    } catch (_) {}
+    try {
+      if (tmp.existsSync()) tmp.deleteSync();
+    } catch (_) {}
+    rethrow;
+  } finally {
+    _closeArchiveEntriesSync(archive);
+  }
+}
+
+void _replaceFileAtomicSync(File tmp, File dest) {
+  ResilientFileOps.withLockRetrySync(() {
+    final curType = FileSystemEntity.typeSync(dest.path, followLinks: false);
+    if (curType == FileSystemEntityType.directory) {
+      ResilientFileOps.deleteEntityResilientSync(Directory(dest.path));
+    } else if (curType == FileSystemEntityType.link) {
+      Link(dest.path).deleteSync();
+    }
+    try {
+      tmp.renameSync(dest.path);
+    } on FileSystemException {
+      final afterType = FileSystemEntity.typeSync(
+        dest.path,
+        followLinks: false,
+      );
+      if (afterType != FileSystemEntityType.file) rethrow;
+      final suffix =
+          '${DateTime.now().microsecondsSinceEpoch}_${Random().nextInt(1 << 30)}';
+      final old = File('${dest.path}.$suffix.old');
+      dest.renameSync(old.path);
+      try {
+        tmp.renameSync(dest.path);
+      } catch (_) {
+        try {
+          old.renameSync(dest.path);
+        } catch (_) {}
+        rethrow;
+      }
+      try {
+        old.deleteSync();
+      } catch (_) {}
+    }
+  }, delaysMs: ResilientFileOps.fastLockRetryDelaysMs);
+}
+
+final RegExp _windowsReservedZipSegmentPattern = RegExp(
+  r'^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\s*(?:\..*)?$',
+  caseSensitive: false,
+);
 
 List<String>? safeZipRelativeSegments(String rawName) =>
     _safeZipRelativeSegments(rawName);
@@ -480,7 +654,13 @@ List<String>? _safeZipRelativeSegments(String rawName) {
   final segments = normalized.split('/');
   if (segments.isEmpty) return null;
   for (final seg in segments) {
-    if (seg.isEmpty || seg == '.' || seg == '..' || seg.contains(':')) {
+    if (seg.isEmpty ||
+        seg == '.' ||
+        seg == '..' ||
+        seg.contains(':') ||
+        seg.endsWith('.') ||
+        seg.endsWith(' ') ||
+        _windowsReservedZipSegmentPattern.hasMatch(seg)) {
       return null;
     }
   }
@@ -580,6 +760,71 @@ class BoundedOutputStream extends OutputMemoryStream {
   }
 }
 
+class _BoundedOutputFileStream extends OutputStream {
+  _BoundedOutputFileStream(String path, {required this.maxBytes})
+    : _inner = OutputFileStream(path, bufferSize: 64 * 1024),
+      super(byteOrder: ByteOrder.littleEndian);
+
+  final OutputFileStream _inner;
+  final int maxBytes;
+
+  void _ensureCapacity(int incoming) {
+    if (incoming < 0 || _inner.length + incoming > maxBytes) {
+      throw const FormatException('Archive exceeds extraction safety limits');
+    }
+  }
+
+  @override
+  bool get isOpen => _inner.isOpen;
+
+  @override
+  int get length => _inner.length;
+
+  @override
+  void clear() => _inner.clear();
+
+  @override
+  void flush() => _inner.flush();
+
+  @override
+  Future<void> close() => _inner.close();
+
+  @override
+  void closeSync() => _inner.closeSync();
+
+  @override
+  void writeByte(int value) {
+    _ensureCapacity(1);
+    _inner.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    final count = length ?? bytes.length;
+    _ensureCapacity(count);
+    _inner.writeBytes(bytes, length: count);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    _ensureCapacity(stream.length);
+    var remaining = stream.length;
+    const chunkSize = 64 * 1024;
+    while (remaining > chunkSize) {
+      final bytes = stream.readBytes(chunkSize).toUint8List();
+      writeBytes(bytes);
+      remaining -= chunkSize;
+    }
+    if (remaining > 0) {
+      final bytes = stream.readBytes(remaining).toUint8List();
+      writeBytes(bytes);
+    }
+  }
+
+  @override
+  Uint8List subset(int start, [int? end]) => _inner.subset(start, end);
+}
+
 ({int fileCount, String? uploadedAtIso, String? dirHash})
 _decodeAndWriteZipIsolate(
   Uint8List zipBytes,
@@ -589,116 +834,197 @@ _decodeAndWriteZipIsolate(
   required int maxTotalBytes,
   required bool computeDirHash,
   required bool useSyncPackFilterForHash,
+  required bool atomicPerFile,
+}) {
+  final input = InputMemoryStream(zipBytes);
+  return _decodeAndWriteZipStreamIsolate(
+    input,
+    destinationDir,
+    skipDotEntries,
+    maxEntries: maxEntries,
+    maxTotalBytes: maxTotalBytes,
+    computeDirHash: computeDirHash,
+    useSyncPackFilterForHash: useSyncPackFilterForHash,
+    atomicPerFile: atomicPerFile,
+  );
+}
+
+({int fileCount, String? uploadedAtIso, String? dirHash})
+_decodeAndWriteZipFromFileIsolate(
+  String zipPath,
+  String destinationDir,
+  bool skipDotEntries, {
+  required int maxEntries,
+  required int maxTotalBytes,
+  required bool computeDirHash,
+  required bool useSyncPackFilterForHash,
+  required bool atomicPerFile,
+}) {
+  final input = InputFileStream(zipPath);
+  try {
+    return _decodeAndWriteZipStreamIsolate(
+      input,
+      destinationDir,
+      skipDotEntries,
+      maxEntries: maxEntries,
+      maxTotalBytes: maxTotalBytes,
+      computeDirHash: computeDirHash,
+      useSyncPackFilterForHash: useSyncPackFilterForHash,
+      atomicPerFile: atomicPerFile,
+    );
+  } finally {
+    input.closeSync();
+  }
+}
+
+({int fileCount, String? uploadedAtIso, String? dirHash})
+_decodeAndWriteZipStreamIsolate(
+  InputStream input,
+  String destinationDir,
+  bool skipDotEntries, {
+  required int maxEntries,
+  required int maxTotalBytes,
+  required bool computeDirHash,
+  required bool useSyncPackFilterForHash,
+  required bool atomicPerFile,
 }) {
   if (FileSystemEntity.isLinkSync(destinationDir)) {
     throw FormatException('Linked destination: $destinationDir');
   }
-  final input = InputMemoryStream(zipBytes);
   final archive = decodeZipSafe(
     input,
     maxEntries: maxEntries * 2,
     maxTotalBytes: maxTotalBytes + 64 * 1024,
     rejectSymlinks: false,
   );
-  if (archive.files.length > maxEntries * 2) {
-    throw const FormatException('Archive exceeds extraction safety limits');
-  }
-  final hasAnyFile = archive.files.any((entry) => entry.isFile);
-  if (!hasAnyFile) {
-    throw StateError('Invalid or empty zip archive (no file entries found)');
-  }
-
-  final canonicalRoot = p.canonicalize(destinationDir);
-  String? uploadedAtIso;
-  var files = 0;
-  var totalBytes = 0;
-  final createdDirs = <String>{};
-  final hashByRel = computeDirHash ? <String, Uint8List>{} : null;
-
-  for (final entry in archive.files) {
-    if (!entry.isFile || entry.isSymbolicLink || (entry.mode & 0xf000) == 0xa000) {
-      continue;
+  try {
+    if (archive.files.length > maxEntries * 2) {
+      throw const FormatException('Archive exceeds extraction safety limits');
     }
-    final rawRel = entry.name.replaceAll('\\', '/');
-    if (rawRel == ZipPackageMeta.entryName ||
-        rawRel.endsWith('/${ZipPackageMeta.entryName}')) {
+    final hasAnyFile = archive.files.any((entry) => entry.isFile);
+    if (!hasAnyFile) {
+      throw StateError('Invalid or empty zip archive (no file entries found)');
+    }
+
+    final canonicalRoot = p.canonicalize(destinationDir);
+    String? uploadedAtIso;
+    var files = 0;
+    var totalBytes = 0;
+    final createdDirs = <String>{};
+    final extractedPaths = computeDirHash
+        ? <({String rel, String filePath})>[]
+        : null;
+    final rand = atomicPerFile ? Random() : null;
+
+    for (final entry in archive.files) {
+      if (!entry.isFile ||
+          entry.isSymbolicLink ||
+          (entry.mode & 0xf000) == 0xa000) {
+        continue;
+      }
+      final rawRel = entry.name.replaceAll('\\', '/');
+      if (rawRel == ZipPackageMeta.entryName ||
+          rawRel.endsWith('/${ZipPackageMeta.entryName}')) {
+        try {
+          final metaBytes = readZipEntryBounded(entry, 64 * 1024);
+          final decoded = jsonDecode(utf8.decode(metaBytes));
+          if (decoded is Map) {
+            uploadedAtIso = decoded['uploadedAt'] as String? ?? '';
+          }
+        } catch (_) {}
+        continue;
+      }
+      final segments = _safeZipRelativeSegments(entry.name);
+      if (segments == null) continue;
+      final rel = segments.join('/');
+      if (ZipPackageMeta.isReservedEntry(rel)) continue;
+      if (skipDotEntries && ZipDirectoryCodec._hasDotSegment(rel)) continue;
+
+      final dest = File(p.joinAll([destinationDir, ...segments]));
+      ResilientFileOps.assertNoSymlinkBetweenSync(
+        rootDir: destinationDir,
+        targetPath: dest.path,
+      );
+      if (!p.isWithin(canonicalRoot, p.canonicalize(dest.path))) continue;
+      if (entry.size < 0 ||
+          files + 1 > maxEntries ||
+          totalBytes + entry.size > maxTotalBytes) {
+        throw const FormatException('Archive exceeds extraction safety limits');
+      }
+
+      final destType = FileSystemEntity.typeSync(dest.path, followLinks: false);
+      if (destType == FileSystemEntityType.directory) {
+        ResilientFileOps.deleteEntityResilientSync(Directory(dest.path));
+      }
+      final parentPath = dest.parent.path;
+      if (createdDirs.add(parentPath)) {
+        dest.parent.createSync(recursive: true);
+      }
+
+      final remaining = maxTotalBytes - totalBytes;
+      final writeFile = atomicPerFile
+          ? File(
+              '${dest.path}.${DateTime.now().microsecondsSinceEpoch}_${rand!.nextInt(1 << 30)}.tmp',
+            )
+          : dest;
+      final outStream = _BoundedOutputFileStream(
+        writeFile.path,
+        maxBytes: remaining,
+      );
       try {
-        final metaBytes = readZipEntryBounded(entry, 64 * 1024);
-        final decoded = jsonDecode(utf8.decode(metaBytes));
-        if (decoded is Map) {
-          uploadedAtIso = decoded['uploadedAt'] as String? ?? '';
+        entry.writeContent(outStream, freeMemory: true);
+        final written = outStream.length;
+        outStream.closeSync();
+        totalBytes += written;
+        if (totalBytes > maxTotalBytes) {
+          throw const FormatException(
+            'Archive exceeds extraction safety limits',
+          );
         }
-      } catch (_) {}
-      continue;
-    }
-    final segments = _safeZipRelativeSegments(entry.name);
-    if (segments == null) continue;
-    final rel = segments.join('/');
-    if (ZipPackageMeta.isReservedEntry(rel)) continue;
-    if (skipDotEntries && ZipDirectoryCodec._hasDotSegment(rel)) continue;
+        if (atomicPerFile) {
+          _replaceFileAtomicSync(writeFile, dest);
+        }
+      } catch (_) {
+        try {
+          outStream.closeSync();
+        } catch (_) {}
+        if (atomicPerFile) {
+          try {
+            if (writeFile.existsSync()) writeFile.deleteSync();
+          } catch (_) {}
+        }
+        rethrow;
+      }
 
-    final dest = File(p.joinAll([destinationDir, ...segments]));
-    ResilientFileOps.assertNoSymlinkBetweenSync(
-      rootDir: destinationDir,
-      targetPath: dest.path,
-    );
-    if (!p.isWithin(canonicalRoot, p.canonicalize(dest.path))) continue;
-    if (entry.size < 0 ||
-        files + 1 > maxEntries ||
-        totalBytes + entry.size > maxTotalBytes) {
-      throw const FormatException('Archive exceeds extraction safety limits');
+      extractedPaths?.add((rel: rel, filePath: dest.path));
+      files += 1;
     }
-    final remaining = maxTotalBytes - totalBytes;
-    final content = readZipEntryBounded(entry, remaining);
-    totalBytes += content.length;
-    if (totalBytes > maxTotalBytes) {
-      throw const FormatException('Archive exceeds extraction safety limits');
+
+    String? dirHash;
+    if (extractedPaths != null) {
+      final filtered = useSyncPackFilterForHash
+          ? _filterExtractedPathsForHash(
+              destinationDir,
+              extractedPaths,
+              skipDotEntries: skipDotEntries,
+            )
+          : extractedPaths;
+      filtered.sort((a, b) => a.rel.compareTo(b.rel));
+      dirHash = _computeEntriesHashIsolate([
+        for (final item in filtered)
+          (rel: item.rel, filePath: item.filePath, bytes: null),
+      ]);
     }
-    final destType = FileSystemEntity.typeSync(dest.path, followLinks: false);
-    if (destType == FileSystemEntityType.directory) {
-      ResilientFileOps.deleteEntityResilientSync(Directory(dest.path));
-    }
-    final parentPath = dest.parent.path;
-    if (createdDirs.add(parentPath)) {
-      dest.parent.createSync(recursive: true);
-    }
-    dest.writeAsBytesSync(content, flush: false);
-    hashByRel?[rel] = content;
-    files += 1;
+
+    return (fileCount: files, uploadedAtIso: uploadedAtIso, dirHash: dirHash);
+  } finally {
+    _closeArchiveEntriesSync(archive);
   }
-
-  String? dirHash;
-  if (hashByRel != null) {
-    final hashEntries = [
-      for (final item in hashByRel.entries) (rel: item.key, bytes: item.value),
-    ];
-    final filtered = useSyncPackFilterForHash
-        ? _filterExtractedForHash(
-            destinationDir,
-            hashEntries,
-            skipDotEntries: skipDotEntries,
-          )
-        : hashEntries;
-    filtered.sort((a, b) => a.rel.compareTo(b.rel));
-    final out = AccumulatorSink<Digest>();
-    final sink = sha256.startChunkedConversion(out);
-    for (final item in filtered) {
-      final pathBytes = utf8.encode(item.rel);
-      sink.add(_int32Be(pathBytes.length));
-      sink.add(pathBytes);
-      sink.add(_int32Be(item.bytes.length));
-      sink.add(item.bytes);
-    }
-    sink.close();
-    dirHash = out.events.single.toString();
-  }
-
-  return (fileCount: files, uploadedAtIso: uploadedAtIso, dirHash: dirHash);
 }
 
-List<({String rel, Uint8List bytes})> _filterExtractedForHash(
+List<({String rel, String filePath})> _filterExtractedPathsForHash(
   String rootDir,
-  List<({String rel, Uint8List bytes})> entries, {
+  List<({String rel, String filePath})> entries, {
   required bool skipDotEntries,
 }) {
   final scopeCache = <String, SyncIgnoreScope>{
@@ -718,7 +1044,7 @@ List<({String rel, Uint8List bytes})> _filterExtractedForHash(
     return next;
   }
 
-  final kept = <({String rel, Uint8List bytes})>[];
+  final kept = <({String rel, String filePath})>[];
   for (final item in entries) {
     final parts = item.rel.split('/');
     var skip = false;

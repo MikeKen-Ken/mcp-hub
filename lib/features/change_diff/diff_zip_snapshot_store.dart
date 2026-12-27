@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 
+import '../../common/pruned_dir_walker.dart';
 import '../../webdav/zip_directory_codec.dart';
 import '../config_backup/config_backup.dart';
 
@@ -28,10 +29,10 @@ typedef ZipSnapshotRawResult = ({
 class DiffZipSnapshotStore {
   static const int maxZipSnapshotCache = 8;
   static const int maxZipEntryCacheBytes = 16 * 1024 * 1024;
-  static const int maxFileHashCacheEntries = 10000;
+  static const int maxFileHashCacheEntries = 50000;
 
-  final Map<String, ({int size, int mtimeMs, String sha256})> _fileHashCache =
-      {};
+  final LinkedHashMap<String, ({int size, int mtimeMs, String sha256})>
+  _fileHashCache = LinkedHashMap();
   final LinkedHashMap<
     String,
     ({
@@ -153,25 +154,68 @@ class DiffZipSnapshotStore {
     return loaded;
   }
 
+  int get fileHashCacheLength => _fileHashCache.length;
+
+  bool containsCachedFileHash(String path) => _fileHashCache.containsKey(path);
+
+  ({int size, int mtimeMs, String sha256})? getCachedFileHash(String path) =>
+      _fileHashCache[path];
+
+  Map<String, ({int size, int mtimeMs})> snapshotKnownFileStats() => {
+    for (final entry in _fileHashCache.entries)
+      entry.key: (size: entry.value.size, mtimeMs: entry.value.mtimeMs),
+  };
+
+  void applyFileHashUpdates({
+    required Map<String, ({int size, int mtimeMs, String sha256})> updated,
+    Iterable<String> hits = const [],
+    Iterable<String> missing = const [],
+  }) {
+    for (final path in missing) {
+      _fileHashCache.remove(path);
+    }
+    for (final path in hits) {
+      final existing = _fileHashCache.remove(path);
+      if (existing != null) {
+        _fileHashCache[path] = existing;
+      }
+    }
+    for (final entry in updated.entries) {
+      _fileHashCache.remove(entry.key);
+      _fileHashCache[entry.key] = entry.value;
+    }
+    while (_fileHashCache.length > maxFileHashCacheEntries) {
+      _fileHashCache.remove(_fileHashCache.keys.first);
+    }
+  }
+
   Future<Map<String, ({int size, int mtimeMs, String sha256})>>
   resolveLocalFileHashes(List<String> paths) async {
     if (paths.isEmpty) return const {};
-    if (_fileHashCache.length > maxFileHashCacheEntries) {
-      _fileHashCache.clear();
+    final knownEntries = <String, ({int size, int mtimeMs, String sha256})>{};
+    for (final path in paths) {
+      final cached = _fileHashCache.remove(path);
+      if (cached != null) {
+        _fileHashCache[path] = cached;
+        knownEntries[path] = cached;
+      }
     }
-    final knownEntries = <String, ({int size, int mtimeMs, String sha256})>{
-      for (final path in paths)
-        if (_fileHashCache[path] != null) path: _fileHashCache[path]!,
-    };
     final knownStats = <String, ({int size, int mtimeMs})>{
       for (final entry in knownEntries.entries)
         entry.key: (size: entry.value.size, mtimeMs: entry.value.mtimeMs),
     };
     final batchResult = await _runStatAndHashIsolate(paths, knownStats);
-    for (final path in batchResult.missing) {
-      _fileHashCache.remove(path);
-    }
-    _fileHashCache.addAll(batchResult.updated);
+    final hits = [
+      for (final path in knownEntries.keys)
+        if (!batchResult.missing.contains(path) &&
+            !batchResult.updated.containsKey(path))
+          path,
+    ];
+    applyFileHashUpdates(
+      updated: batchResult.updated,
+      hits: hits,
+      missing: batchResult.missing,
+    );
     final resolved = <String, ({int size, int mtimeMs, String sha256})>{};
     for (final path in paths) {
       if (batchResult.missing.contains(path)) continue;
@@ -327,23 +371,24 @@ _statAndHashFilesBatchIsolate(
 ) {
   final updated = <String, ({int size, int mtimeMs, String sha256})>{};
   final missing = <String>{};
+  final stats = PrunedDirWalker.statFilesBatchSync(paths);
   for (final path in paths) {
+    final stat = stats[path];
+    if (stat == null) {
+      missing.add(path);
+      continue;
+    }
+    final known = knownStats[path];
+    if (known != null &&
+        known.size == stat.size &&
+        known.mtimeMs == stat.mtimeMs) {
+      continue;
+    }
     try {
-      final f = File(path);
-      final stat = f.statSync();
-      if (stat.type != FileSystemEntityType.file) {
-        missing.add(path);
-        continue;
-      }
-      final mtimeMs = stat.modified.millisecondsSinceEpoch;
-      final known = knownStats[path];
-      if (known != null && known.size == stat.size && known.mtimeMs == mtimeMs) {
-        continue;
-      }
-      final bytes = f.readAsBytesSync();
+      final bytes = File(path).readAsBytesSync();
       updated[path] = (
         size: stat.size,
-        mtimeMs: mtimeMs,
+        mtimeMs: stat.mtimeMs,
         sha256: sha256.convert(bytes).toString(),
       );
     } catch (_) {

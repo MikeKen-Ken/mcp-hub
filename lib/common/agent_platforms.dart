@@ -112,7 +112,7 @@ abstract final class AgentPlatforms {
 
   static const openCode = AgentPlatformDefinition(
     id: AgentPlatformId.openCode,
-    label: 'Open Code',
+    label: 'OpenCode',
     wireName: 'openCode',
     mcpConfig: AgentMcpConfigDefinition(
       format: AgentMcpConfigFormat.openCodeJson,

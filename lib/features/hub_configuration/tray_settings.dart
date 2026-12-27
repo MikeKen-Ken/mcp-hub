@@ -69,22 +69,27 @@ Get-AppxPackage -Name OpenAI.Codex | ForEach-Object {
       'maxGroups',
       'pinDays',
     ]) {
-      if (raw[k] is int && raw[k] > 0 && raw[k] <= 9999) out[k] = raw[k];
+      final value = raw[k];
+      if (value is int && value > 0 && value <= 9999) out[k] = value;
     }
     for (final k in ['loose', 'recent', 'active']) {
-      if (raw[k] is String && color.hasMatch(raw[k])) out[k] = raw[k];
+      final value = raw[k];
+      if (value is String && color.hasMatch(value)) out[k] = value;
     }
-    if (raw['colors'] is Map) {
+    final rawColors = raw['colors'];
+    if (rawColors is Map) {
       out['colors'] = {
-        for (final e in (raw['colors'] as Map).entries)
-          if (id.hasMatch(e.key) &&
+        for (final e in rawColors.entries)
+          if (e.key is String &&
+              id.hasMatch(e.key as String) &&
               e.value is String &&
-              color.hasMatch(e.value))
-            e.key: e.value,
+              color.hasMatch(e.value as String))
+            e.key as String: e.value as String,
       };
     }
-    if (raw['order'] is List) {
-      out['order'] = (raw['order'] as List)
+    final rawOrder = raw['order'];
+    if (rawOrder is List) {
+      out['order'] = rawOrder
           .whereType<String>()
           .where(id.hasMatch)
           .take(500)
@@ -96,7 +101,9 @@ Get-AppxPackage -Name OpenAI.Codex | ForEach-Object {
   static Future<Map?> readAppearance() async {
     final file = appearance;
     if (file == null || !await file.exists()) return null;
-    return clean(jsonDecode(await file.readAsString()));
+    final decoded = jsonDecode(await file.readAsString());
+    if (decoded is! Map) return null;
+    return clean(decoded);
   }
 
   static Future<void> writeAppearance(Map value) async {

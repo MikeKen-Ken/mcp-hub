@@ -4,6 +4,7 @@ import '../models/mcp_server_entry.dart';
 import '../models/mcp_transport.dart';
 import '../services/hub_mcp_constants.dart';
 import '../services/mcp_paths.dart';
+import '../services/repo_name.dart';
 import 'catalog_sync_document.dart';
 
 /// Convert between local catalog entries and syncable documents.
@@ -71,6 +72,9 @@ abstract final class CatalogSyncMapper {
     SyncableServer sync, {
     McpServerEntry? existing,
   }) {
+    if (!RepoName.isValidServerId(sync.id)) {
+      throw FormatException('Invalid remote server id: ${sync.id}');
+    }
     final root = McpPaths.serversRoot;
     final localPath =
         existing?.localPath ?? (root == null ? null : p.join(root, sync.id));

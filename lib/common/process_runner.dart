@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
 /// Cross-platform subprocess helpers with OS process-tree termination on timeout
@@ -9,6 +12,10 @@ import 'package:path/path.dart' as p;
 abstract final class ProcessRunner {
   static final RegExp _windowsShellMeta = RegExp(r'[&|<>^%"!\r\n\x00]');
   static final RegExp _controlNewlinesOrNul = RegExp(r'[\r\n\x00]');
+  static const int _maxExecutableCacheEntries = 512;
+  static final LinkedHashMap<(String, String, String), String?>
+  _windowsExecutableCache = LinkedHashMap();
+  static int _windowsExecutableCacheEpoch = 0;
 
   /// Terminates [process] and its descendant tree where supported.
   static Future<void> terminateProcessTree(Process process) async {
@@ -174,6 +181,57 @@ abstract final class ProcessRunner {
       if (hit != null) return hit;
     }
     return null;
+  }
+
+  /// Resolves [command] on Windows via PATH + PATHEXT using a bounded session
+  /// cache and an [Isolate] lookup on cache miss so UI isolates never block.
+  static Future<String?> resolveWindowsExecutableAsync(
+    String command, {
+    Map<String, String>? environment,
+  }) async {
+    final trimmed = command.trim();
+    if (trimmed.isEmpty) return null;
+    final env = environment ?? Platform.environment;
+
+    String? envValue(String name) {
+      final target = name.toLowerCase();
+      for (final entry in env.entries) {
+        if (entry.key.toLowerCase() == target) return entry.value;
+      }
+      return null;
+    }
+
+    final hasPathSep =
+        trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':');
+    final pathEnv = hasPathSep ? Directory.current.path : (envValue('PATH') ?? '');
+    final pathExtEnv = envValue('PATHEXT') ?? '.COM;.EXE;.BAT;.CMD';
+    final cacheKey = (trimmed.toLowerCase(), pathEnv, pathExtEnv);
+
+    if (_windowsExecutableCache.containsKey(cacheKey)) {
+      final cached = _windowsExecutableCache.remove(cacheKey);
+      _windowsExecutableCache[cacheKey] = cached;
+      return cached;
+    }
+
+    final epoch = _windowsExecutableCacheEpoch;
+    final envCopy = Map<String, String>.from(env);
+    final resolved = await Isolate.run(
+      () => resolveWindowsExecutable(trimmed, environment: envCopy),
+    );
+    if (epoch == _windowsExecutableCacheEpoch) {
+      _windowsExecutableCache.remove(cacheKey);
+      _windowsExecutableCache[cacheKey] = resolved;
+      while (_windowsExecutableCache.length > _maxExecutableCacheEntries) {
+        _windowsExecutableCache.remove(_windowsExecutableCache.keys.first);
+      }
+    }
+    return resolved;
+  }
+
+  @visibleForTesting
+  static void clearWindowsExecutableCache() {
+    _windowsExecutableCacheEpoch++;
+    _windowsExecutableCache.clear();
   }
 
   /// Returns `true` if [executablePath] is a Windows batch script shim.

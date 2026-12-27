@@ -11,7 +11,7 @@ import 'cursor_hooks_bundle.dart';
 import 'skill_sync_result.dart';
 import 'skill_target.dart';
 
-/// 以本机 Cursor 正式目录为源，转换到 Codex / Open Code。
+/// 以本机 Cursor 正式目录为源，转换到 Codex / OpenCode。
 class ResourceConversion {
   const ResourceConversion({
     required this.skillConverter,
@@ -82,7 +82,7 @@ class ResourceConversion {
         ok: false,
         target: SkillTarget.openCode,
         message: tr(
-          'Hook 暂无 Open Code 对等 hooks.json，无法转换',
+          'Hook 暂无 OpenCode 对等 hooks.json，无法转换',
           'Hook has no OpenCode equivalent hooks.json and cannot be converted',
         ),
       ),
@@ -188,9 +188,9 @@ class ResourceConversion {
               'Antigravity Skill directory is empty, nothing converted$removeHint → $target',
             )
           : tr(
-              '已从 Antigravity 批量转换 ${skills.packages} 个 Skill 到 Open Code'
+              '已从 Antigravity 批量转换 ${skills.packages} 个 Skill 到 OpenCode'
                   '（复制 ${skills.copiedFiles} 个文件$extraHint$removeHint$errorHint）→ $target',
-              'Converted ${skills.packages} Skills from Antigravity to Open Code'
+              'Converted ${skills.packages} Skills from Antigravity to OpenCode'
                   ' (${skills.copiedFiles} files$extraHint$removeHint$errorHint) → $target',
             ),
     );
@@ -225,8 +225,8 @@ class ResourceConversion {
               'Antigravity Rule is empty, wrote empty AGENTS.md → $target',
             )
           : tr(
-              '已从 Antigravity 批量转换 $count 份 Rule 到 Open Code AGENTS.md → $target',
-              'Converted $count Rule(s) from Antigravity to Open Code AGENTS.md → $target',
+              '已从 Antigravity 批量转换 $count 份 Rule 到 OpenCode AGENTS.md → $target',
+              'Converted $count Rule(s) from Antigravity to OpenCode AGENTS.md → $target',
             ),
     );
   }
@@ -262,9 +262,9 @@ class ResourceConversion {
       deployedFiles: commands.written,
       packageCount: 0,
       message: tr(
-        '已从 Cursor 转换 Open Code Command：${commands.written} 个'
+        '已从 Cursor 转换 OpenCode Command：${commands.written} 个'
             '$deleteHint → $target',
-        'Converted ${commands.written} Commands from Cursor to Open Code'
+        'Converted ${commands.written} Commands from Cursor to OpenCode'
             '$deleteHint → $target',
       ),
     );

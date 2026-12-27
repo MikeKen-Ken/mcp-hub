@@ -73,17 +73,19 @@ class HubPortableSyncCoordinator {
         },
         restore: (data) async {
           if (isDisposed()) return;
-          if (data['servers'] is Map) {
-            setServers(settings.restoreServers(getServers(), data['servers']));
+          final rawServers = data['servers'];
+          if (rawServers is Map) {
+            setServers(settings.restoreServers(getServers(), rawServers));
             await repairWorkingDirectories(persist: false);
             await saveCatalog(getServers());
             restoredServers = true;
             notify();
           }
-          if (data['ui'] is Map && !isDisposed()) {
+          final rawUi = data['ui'];
+          if (rawUi is Map && !isDisposed()) {
             final updated = await PortableSettings.restoreUi(
               prefs,
-              data['ui'],
+              rawUi,
               autoConfigBackup.settings,
             );
             if (!isDisposed()) {

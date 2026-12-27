@@ -3,6 +3,7 @@ import 'package:mcp_hub/services/mcp_paths_io.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:mcp_hub/common/sync_progress.dart';
 import 'package:mcp_hub/features/skill_sync/agent_resource_kind.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_agents_converter.dart';
 import 'package:mcp_hub/features/skill_sync/convert/cursor_to_codex_hooks_converter.dart';
@@ -54,13 +55,13 @@ void main() {
       expect(push.message, contains('仅下载/上传 Antigravity'));
     });
 
-    test('Hook 一键转换明确不支持 Open Code', () async {
+    test('Hook 一键转换明确不支持 OpenCode', () async {
       final result = await service.convertFromCursor(
         AgentResourceKind.hook,
         target: SkillTarget.openCode,
       );
       expect(result.ok, isFalse);
-      expect(result.message, contains('暂无 Open Code'));
+      expect(result.message, contains('暂无 OpenCode'));
     });
 
     test('Command 一键转换明确不支持', () async {
@@ -134,7 +135,7 @@ void main() {
         );
         expect(convert.ok, isTrue);
         expect(openCodeCalls, 1);
-        expect(convert.message, contains('Open Code'));
+        expect(convert.message, contains('OpenCode'));
       }),
     );
 
@@ -161,7 +162,7 @@ void main() {
         expect(codexSkillCalls, 1);
         expect(openCodeSkillCalls, 1);
         expect(result.message, contains('Codex'));
-        expect(result.message, contains('Open Code'));
+        expect(result.message, contains('OpenCode'));
       }),
     );
   });
@@ -281,6 +282,7 @@ class _RecordingFolderSync extends SkillWebDavFolderSync {
     required String resourceWireName,
     required String localDir,
     void Function(int done, int total)? onProgress,
+    SyncCancellationToken? cancellationToken,
   }) async {
     pushedLocalDir = localDir;
     pushedResourceWire = resourceWireName;

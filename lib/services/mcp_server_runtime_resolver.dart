@@ -39,6 +39,11 @@ abstract final class McpServerRuntimeResolver {
     required bool gitManaged,
   }) {
     final kind = managementKindFor(server);
+    final needsClone =
+        !server.builtIn &&
+        server.repoUrl != null &&
+        server.repoUrl!.trim().isNotEmpty &&
+        !gitManaged;
 
     if (kind == McpManagementKind.builtInHttp) {
       final phase = _phaseFromHubHost(hubHost.status);
@@ -48,27 +53,30 @@ abstract final class McpServerRuntimeResolver {
         canStart: false,
         canStop: false,
         canUpdate: false,
+        needsClone: false,
         lastError: hubHost.lastError,
       );
     }
 
     if (kind == McpManagementKind.externalHttp) {
-      return const McpServerRuntimeInfo(
+      return McpServerRuntimeInfo(
         kind: McpManagementKind.externalHttp,
         phase: McpRuntimePhase.external,
         canStart: false,
         canStop: false,
         canUpdate: false,
+        needsClone: needsClone,
       );
     }
 
     if (kind == McpManagementKind.unconfigured) {
-      return const McpServerRuntimeInfo(
+      return McpServerRuntimeInfo(
         kind: McpManagementKind.unconfigured,
         phase: McpRuntimePhase.external,
         canStart: false,
         canStop: false,
         canUpdate: false,
+        needsClone: needsClone,
       );
     }
 
@@ -80,9 +88,10 @@ abstract final class McpServerRuntimeResolver {
     return McpServerRuntimeInfo(
       kind: kind,
       phase: phase,
-      canStart: canManageProcess && !runningOrStarting,
+      canStart: canManageProcess && !runningOrStarting && !needsClone,
       canStop: canManageProcess && runningOrStarting,
       canUpdate: gitManaged,
+      needsClone: needsClone,
       pid: processState.pid,
       lastError: processState.lastError,
     );

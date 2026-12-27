@@ -9,7 +9,24 @@ import 'mcp_repo_service.dart';
 
 /// `git pull` 成功后的依赖同步与构建（Node / uv 等）。
 abstract final class McpRepoPostPull {
+  static final Object _autoBuildDisabledZoneKey = Object();
+
+  static bool get isAutoBuildDisabled =>
+      Zone.current[_autoBuildDisabledZoneKey] == true;
+
+  /// Runs [action] in a `Zone` where post-clone/post-pull automatic dependency
+  /// builds (`npm ci`, `npm run build`, `uv sync`) are suppressed.
+  static Future<T> withoutAutoBuild<T>(Future<T> Function() action) =>
+      runZoned(action, zoneValues: {_autoBuildDisabledZoneKey: true});
+
   static Future<McpRepoCloneResult> apply({required String localPath}) async {
+    if (isAutoBuildDisabled) {
+      return McpRepoCloneResult(
+        ok: true,
+        localPath: localPath,
+        message: '',
+      );
+    }
     final messages = <String>[];
 
     final nodeResult = await _rebuildNodeProjectIfNeeded(localPath);

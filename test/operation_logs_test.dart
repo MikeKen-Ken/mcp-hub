@@ -367,8 +367,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 首页不再在底部渲染冗余的 RecentOperationLogsCard
-      expect(find.byType(RecentOperationLogsCard), findsNothing);
+      // 首页侧边栏展示最近操作日志面板
       expect(find.byType(SidebarRecentLogsPanel), findsOneWidget);
       expect(find.text('最近日志'), findsOneWidget);
       expect(find.textContaining('暂无操作记录'), findsOneWidget);

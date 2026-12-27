@@ -175,6 +175,29 @@ abstract final class McpJsonConfigCodec {
     return diffs;
   }
 
+  /// Diff for HTTP `headers` / `http_headers` when [expectedHeaders] is non-empty.
+  static List<McpClientFieldDiff> headerFieldDiffs(
+    String serverId,
+    Map<String, dynamic> entry, {
+    Map<String, String> expectedHeaders = const {},
+    String fieldName = 'headers',
+  }) {
+    if (expectedHeaders.isEmpty) return const [];
+    final raw = entry[fieldName];
+    final actualHeaders = raw == null ? null : asStringMap(raw);
+    if (mapEquals(actualHeaders, expectedHeaders)) {
+      return const [];
+    }
+    return [
+      McpClientFieldDiff(
+        serverId: serverId,
+        field: fieldName,
+        expected: formatMap(expectedHeaders),
+        actual: actualHeaders == null ? null : formatMap(actualHeaders),
+      ),
+    ];
+  }
+
   static Map<String, dynamic> buildStdioFields(
     McpServerEntry server, {
     bool includeDisabledFlag = false,
@@ -191,9 +214,12 @@ abstract final class McpJsonConfigCodec {
     required String urlField,
     String? typeValue,
     bool includeDisabledFlag = false,
+    Map<String, String> extraHeaders = const {},
   }) => {
     urlField: server.url ?? '',
     'type': ?typeValue,
+    if (extraHeaders.isNotEmpty)
+      'headers': Map<String, String>.from(extraHeaders),
     if (includeDisabledFlag && !server.enabled) 'disabled': true,
   };
 

@@ -58,21 +58,76 @@ class _ProgressStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final token = progress.cancellationToken;
+    if (token == null) {
+      return _buildBody(context, cancelled: false, onCancel: null);
+    }
+    return ListenableBuilder(
+      listenable: token,
+      builder: (context, _) => _buildBody(
+        context,
+        cancelled: token.isCancelled,
+        onCancel: token.isCancelled ? null : token.cancel,
+      ),
+    );
+  }
+
+  Widget _buildBody(
+    BuildContext context, {
+    required bool cancelled,
+    required VoidCallback? onCancel,
+  }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final caption = cancelled
+        ? tr('正在取消…', 'Cancelling…')
+        : progress.caption;
     return Padding(
       padding: const EdgeInsets.only(top: 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            progress.caption,
-            style: theme.textTheme.labelMedium?.copyWith(color: scheme.primary),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  caption,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: cancelled ? scheme.error : scheme.primary,
+                  ),
+                ),
+              ),
+              if (progress.cancellationToken != null) ...[
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: onCancel,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    minimumSize: const Size(0, 26),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    foregroundColor: cancelled
+                        ? scheme.onSurfaceVariant
+                        : scheme.error,
+                  ),
+                  child: Text(
+                    cancelled
+                        ? tr('正在取消…', 'Cancelling…')
+                        : tr('取消', 'Cancel'),
+                  ),
+                ),
+              ],
+            ],
           ),
           const SizedBox(height: 6),
           ClipRRect(
             borderRadius: BorderRadius.circular(99),
-            child: LinearProgressIndicator(minHeight: 6, value: progress.value),
+            child: LinearProgressIndicator(
+              minHeight: 6,
+              value: cancelled ? null : progress.value,
+            ),
           ),
         ],
       ),

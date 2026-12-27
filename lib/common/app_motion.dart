@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// Central motion values so transitions stay consistent and honor accessibility.
 abstract final class AppMotion {
@@ -15,7 +16,19 @@ Future<T?> pushAppPage<T>(BuildContext context, Widget page) {
   final duration = AppMotion.durationOf(context, AppMotion.standard);
   return Navigator.of(context).push<T>(
     PageRouteBuilder<T>(
-      pageBuilder: (_, animation, secondaryAnimation) => page,
+      pageBuilder: (routeContext, animation, secondaryAnimation) =>
+          CallbackShortcuts(
+            bindings: <ShortcutActivator, VoidCallback>{
+              const SingleActivator(LogicalKeyboardKey.escape): () {
+                Navigator.maybePop(routeContext);
+              },
+            },
+            child: Focus(
+              autofocus: true,
+              skipTraversal: true,
+              child: page,
+            ),
+          ),
       transitionDuration: duration,
       reverseTransitionDuration: duration,
       transitionsBuilder: (context, animation, secondaryAnimation, child) {

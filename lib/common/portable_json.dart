@@ -39,7 +39,7 @@ abstract final class PortableJson {
       throw const FormatException('Cannot match local settings across types');
     }
     if (incoming is Map) {
-      final existing = old is Map ? old : const {};
+      final existing = old is Map ? old : const <Object?, Object?>{};
       for (final key in {...incoming.keys, ...existing.keys}) {
         if (local.contains(key.toString().toLowerCase())) {
           incoming.remove(key);
@@ -53,7 +53,7 @@ abstract final class PortableJson {
         }
       }
     } else if (incoming is List) {
-      final before = old is List ? old : const [];
+      final before = old is List ? old : const <Object?>[];
       for (final item in incoming) {
         filter(item);
       }

@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 // A class abstraction for a high DPI-aware Win32 Window. Intended to be
@@ -55,6 +56,12 @@ class Win32Window {
   // Return a RECT representing the bounds of the current client area.
   RECT GetClientArea();
 
+  // Sets the logical minimum window size enforced via WM_GETMINMAXINFO.
+  void SetMinimumSize(const Size& min_size);
+
+  // Updates the Win32 titlebar dark mode via DWMWA_USE_IMMERSIVE_DARK_MODE.
+  void SetDarkMode(bool enabled);
+
  protected:
   // Processes and route salient window messages for mouse handling,
   // size change and DPI. Delegates handling of these to member overloads that
@@ -89,8 +96,11 @@ class Win32Window {
 
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
+  static void ApplyDarkMode(HWND const window, bool enable_dark_mode);
 
   bool quit_on_close_ = false;
+  Size minimum_size_{0, 0};
+  std::optional<bool> dark_mode_override_;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

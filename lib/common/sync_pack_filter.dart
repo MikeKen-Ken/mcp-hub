@@ -1,7 +1,5 @@
 import 'dart:io';
 
-import 'package:path/path.dart' as p;
-
 /// 跨同步、目录复制、备份和差异对比共用的打包过滤与 `.syncignore` 规则。
 abstract final class SyncPackFilter {
   static const String ignoreFileName = '.syncignore';
@@ -17,6 +15,18 @@ abstract final class SyncPackFilter {
     '.rpt2_cache',
     '.pytest_cache',
     '.mypy_cache',
+    'build',
+    'out',
+    'target',
+    'site-packages',
+    '.uv',
+    '.pnpm-store',
+    '.next',
+    '.nuxt',
+    '.turbo',
+    '.parcel-cache',
+    '.dart_tool',
+    'coverage',
   };
 
   static const Set<String> skippedBaseNames = {
@@ -28,18 +38,60 @@ abstract final class SyncPackFilter {
     'auth.json',
     'credentials.json',
     'accounts.json',
+    'config.toml',
+    'opencode.json',
+    'opencode.jsonc',
   };
 
-  static const List<String> skippedSuffixes = ['.tmp', '.part', '.pyc', '.pyo'];
+  static const List<String> skippedSuffixes = [
+    '.tmp',
+    '.part',
+    '.pyc',
+    '.pyo',
+    '.key',
+    '.pem',
+    '.pfx',
+    '.sqlite',
+    '.db',
+  ];
 
   static bool isAllowedDotEntry(String name) => name == ignoreFileName;
 
   static bool shouldSkipSegment(String name) =>
       skippedSegments.contains(name.toLowerCase());
 
+  static bool isSensitiveFileName(String name) {
+    final lower = name.toLowerCase();
+    if (lower.startsWith('.env')) return true;
+    if (lower.startsWith('credentials.') ||
+        lower.startsWith('secrets.') ||
+        lower.startsWith('secret.')) {
+      return true;
+    }
+    if (lower == 'mcp.json' ||
+        lower == 'mcp_config.json' ||
+        lower == 'auth.json' ||
+        lower == 'accounts.json' ||
+        lower == 'config.toml' ||
+        lower == 'opencode.json' ||
+        lower == 'opencode.jsonc') {
+      return true;
+    }
+    return lower.endsWith('.key') ||
+        lower.endsWith('.pem') ||
+        lower.endsWith('.pfx') ||
+        lower.endsWith('.sqlite') ||
+        lower.endsWith('.db');
+  }
+
   static bool shouldSkipFileName(String name) {
     final lower = name.toLowerCase();
-    if (lower == '.env' || lower.startsWith('.env.')) return true;
+    if (lower.startsWith('.env')) return true;
+    if (lower.startsWith('credentials.') ||
+        lower.startsWith('secrets.') ||
+        lower.startsWith('secret.')) {
+      return true;
+    }
     if (skippedBaseNames.contains(lower)) return true;
     for (final suffix in skippedSuffixes) {
       if (lower.endsWith(suffix)) return true;
@@ -48,17 +100,25 @@ abstract final class SyncPackFilter {
   }
 
   static bool shouldSkipRelativePath(String relativePosixPath) {
-    final normalized = relativePosixPath.replaceAll('\\', '/');
+    final normalized = relativePosixPath.contains('\\')
+        ? relativePosixPath.replaceAll('\\', '/')
+        : relativePosixPath;
     if (normalized.isEmpty) return true;
-    final segments = normalized.split('/').where((s) => s.isNotEmpty).toList();
-    if (segments.isEmpty) return true;
-
-    for (final seg in segments) {
-      if (shouldSkipSegment(seg)) return true;
+    var start = 0;
+    String? lastSegment;
+    final len = normalized.length;
+    for (var i = 0; i <= len; i++) {
+      if (i == len || normalized.codeUnitAt(i) == 47) {
+        if (i > start) {
+          final seg = normalized.substring(start, i);
+          if (shouldSkipSegment(seg)) return true;
+          lastSegment = seg;
+        }
+        start = i + 1;
+      }
     }
-    final base = segments.last;
-    if (shouldSkipFileName(base)) return true;
-    return false;
+    if (lastSegment == null) return true;
+    return shouldSkipFileName(lastSegment);
   }
 
   /// 在排除 `.syncignore` 本身的前提下判断相对路径段中是否包含隐藏条目。
@@ -66,23 +126,54 @@ abstract final class SyncPackFilter {
     String relativePosixOrOs, {
     bool allowSyncIgnoreFile = false,
   }) {
-    final parts = relativePosixOrOs
-        .replaceAll('\\', '/')
-        .split('/')
-        .where((s) => s.isNotEmpty)
-        .toList();
-    if (parts.isEmpty) return false;
-    for (var i = 0; i < parts.length; i++) {
-      final part = parts[i];
-      if (!part.startsWith('.')) continue;
-      final isLast = i == parts.length - 1;
-      if (allowSyncIgnoreFile && isLast && isAllowedDotEntry(part)) {
-        continue;
+    final normalized = relativePosixOrOs.contains('\\')
+        ? relativePosixOrOs.replaceAll('\\', '/')
+        : relativePosixOrOs;
+    if (normalized.isEmpty) return false;
+    final len = normalized.length;
+    var start = 0;
+    for (var i = 0; i <= len; i++) {
+      if (i == len || normalized.codeUnitAt(i) == 47) {
+        if (i > start && normalized.codeUnitAt(start) == 46) {
+          var hasMoreSegments = false;
+          for (var j = i + 1; j < len; j++) {
+            if (normalized.codeUnitAt(j) != 47) {
+              hasMoreSegments = true;
+              break;
+            }
+          }
+          if (!allowSyncIgnoreFile ||
+              hasMoreSegments ||
+              normalized.substring(start, i) != ignoreFileName) {
+            return true;
+          }
+        }
+        start = i + 1;
       }
-      return true;
     }
     return false;
   }
+}
+
+String _normalizeRelPosix(String path) {
+  final s = path.contains('\\') ? path.replaceAll('\\', '/') : path;
+  var start = 0;
+  var end = s.length;
+  while (start < end && s.codeUnitAt(start) == 47) {
+    start++;
+  }
+  while (end > start && s.codeUnitAt(end - 1) == 47) {
+    end--;
+  }
+  if (start == 0 && end == s.length) return s;
+  return s.substring(start, end);
+}
+
+String _posixBasename(String normalizedRelPosix) {
+  final slash = normalizedRelPosix.lastIndexOf('/');
+  return slash < 0
+      ? normalizedRelPosix
+      : normalizedRelPosix.substring(slash + 1);
 }
 
 class _SyncIgnorePattern {
@@ -98,9 +189,11 @@ class _SyncIgnorePattern {
   final bool anchored;
   final bool negated;
 
-  bool matches(String relPosix, {required bool isDirectory}) {
+  bool matches(String normalizedRelPosix, {required bool isDirectory}) {
     if (directoryOnly && !isDirectory) return false;
-    final target = anchored ? relPosix : p.posix.basename(relPosix);
+    final target = anchored
+        ? normalizedRelPosix
+        : _posixBasename(normalizedRelPosix);
     return regex.hasMatch(target);
   }
 }
@@ -110,6 +203,7 @@ class SyncIgnoreRules {
   const SyncIgnoreRules(this._patterns);
 
   static const SyncIgnoreRules empty = SyncIgnoreRules([]);
+  static final RegExp _lineBreakRe = RegExp(r'\r?\n');
 
   final List<_SyncIgnorePattern> _patterns;
 
@@ -117,10 +211,12 @@ class SyncIgnoreRules {
 
   static SyncIgnoreRules parse(String content) {
     final patterns = <_SyncIgnorePattern>[];
-    for (final rawLine in content.split(RegExp(r'\r?\n'))) {
+    for (final rawLine in content.split(_lineBreakRe)) {
       var line = rawLine.trim();
       if (line.isEmpty || line.startsWith('#')) continue;
-      line = line.replaceAll('\\', '/');
+      if (line.contains('\\')) {
+        line = line.replaceAll('\\', '/');
+      }
 
       var negated = false;
       if (line.startsWith('/!')) {
@@ -134,7 +230,11 @@ class SyncIgnoreRules {
       var directoryOnly = false;
       if (line.endsWith('/')) {
         directoryOnly = true;
-        line = line.replaceFirst(RegExp(r'/+$'), '');
+        var end = line.length;
+        while (end > 0 && line.codeUnitAt(end - 1) == 47) {
+          end--;
+        }
+        line = line.substring(0, end);
       }
       if (line.isEmpty) continue;
 
@@ -147,7 +247,11 @@ class SyncIgnoreRules {
       }
       if (line.startsWith('/')) {
         anchored = true;
-        line = line.replaceFirst(RegExp(r'^/+'), '');
+        var start = 0;
+        while (start < line.length && line.codeUnitAt(start) == 47) {
+          start++;
+        }
+        line = line.substring(start);
       } else if (line.contains('/')) {
         anchored = true;
       }
@@ -166,7 +270,7 @@ class SyncIgnoreRules {
   }
 
   static Future<SyncIgnoreRules> loadFromDirectory(Directory dir) async {
-    final file = File(p.join(dir.path, SyncPackFilter.ignoreFileName));
+    final file = File('${dir.path}${Platform.pathSeparator}${SyncPackFilter.ignoreFileName}');
     if (!await file.exists()) return empty;
     try {
       return parse(await file.readAsString());
@@ -176,7 +280,7 @@ class SyncIgnoreRules {
   }
 
   static SyncIgnoreRules loadFromDirectorySync(Directory dir) {
-    final file = File(p.join(dir.path, SyncPackFilter.ignoreFileName));
+    final file = File('${dir.path}${Platform.pathSeparator}${SyncPackFilter.ignoreFileName}');
     if (!file.existsSync()) return empty;
     try {
       return parse(file.readAsStringSync());
@@ -190,11 +294,9 @@ class SyncIgnoreRules {
 
   bool? matchResult(String relPosix, {required bool isDirectory}) {
     if (_patterns.isEmpty || relPosix.isEmpty) return null;
-    final normalized = relPosix
-        .replaceAll('\\', '/')
-        .replaceAll(RegExp(r'^/+|/+$'), '');
+    final normalized = _normalizeRelPosix(relPosix);
     if (normalized.isEmpty) return null;
-    if (p.posix.basename(normalized) == SyncPackFilter.ignoreFileName) {
+    if (_posixBasename(normalized) == SyncPackFilter.ignoreFileName) {
       return false;
     }
     bool? result;
@@ -265,9 +367,7 @@ class SyncIgnoreScope {
 
   SyncIgnoreScope _withRules(SyncIgnoreRules rules, String dirRelPosix) {
     if (rules.isEmpty) return this;
-    final normalizedBase = dirRelPosix
-        .replaceAll('\\', '/')
-        .replaceAll(RegExp(r'^/+|/+$'), '');
+    final normalizedBase = _normalizeRelPosix(dirRelPosix);
     return SyncIgnoreScope._([
       ..._layers,
       _SyncIgnoreLayer(baseRelPosix: normalizedBase, rules: rules),
@@ -283,11 +383,9 @@ class SyncIgnoreScope {
 
   bool matches(String entryRelPosix, {required bool isDirectory}) {
     if (_layers.isEmpty) return false;
-    final normalized = entryRelPosix
-        .replaceAll('\\', '/')
-        .replaceAll(RegExp(r'^/+|/+$'), '');
+    final normalized = _normalizeRelPosix(entryRelPosix);
     if (normalized.isEmpty) return false;
-    if (p.posix.basename(normalized) == SyncPackFilter.ignoreFileName) {
+    if (_posixBasename(normalized) == SyncPackFilter.ignoreFileName) {
       return false;
     }
     var ignored = false;
@@ -305,8 +403,9 @@ class SyncIgnoreScope {
   static String? _relativeBelow(String entryRelPosix, String baseRelPosix) {
     if (baseRelPosix.isEmpty) return entryRelPosix;
     if (entryRelPosix == baseRelPosix) return null;
-    final prefix = '$baseRelPosix/';
-    if (!entryRelPosix.startsWith(prefix)) return null;
-    return entryRelPosix.substring(prefix.length);
+    if (entryRelPosix.length <= baseRelPosix.length) return null;
+    if (entryRelPosix.codeUnitAt(baseRelPosix.length) != 47) return null;
+    if (!entryRelPosix.startsWith(baseRelPosix)) return null;
+    return entryRelPosix.substring(baseRelPosix.length + 1);
   }
 }

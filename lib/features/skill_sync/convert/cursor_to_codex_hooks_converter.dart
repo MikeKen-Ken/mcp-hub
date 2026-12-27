@@ -27,7 +27,7 @@ class CodexHooksConvertResult {
 
 /// 把 Cursor 用户级 Hook 转成 Codex 的三层结构（事件 → matcher 组 → handler）。
 ///
-/// Open Code 使用 TypeScript 插件而非 `hooks.json`，本转换器不写入 Open Code。
+/// OpenCode 使用 TypeScript 插件而非 `hooks.json`，本转换器不写入 OpenCode。
 class CursorToCodexHooksConverter {
   const CursorToCodexHooksConverter({
     this.folderCopy = const SkillFolderCopy(),

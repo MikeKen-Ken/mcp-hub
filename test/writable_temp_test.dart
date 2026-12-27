@@ -9,18 +9,18 @@ void main() {
 
   test('Windows 候选目录包含长路径回退，且不重复', () {
     final paths = WritableTemp.candidatePaths(
-      systemTempPath: r'C:\Users\KEN-NA~1\AppData\Local\Temp',
+      systemTempPath: r'C:\Users\DEMOUS~1\AppData\Local\Temp',
       env: const {
-        'TEMP': r'C:\Users\KEN-NA~1\AppData\Local\Temp',
-        'TMP': r'C:\Users\KEN-NA~1\AppData\Local\Temp',
-        'LOCALAPPDATA': r'C:\Users\Ken-Narmal\AppData\Local',
-        'USERPROFILE': r'C:\Users\Ken-Narmal',
+        'TEMP': r'C:\Users\DEMOUS~1\AppData\Local\Temp',
+        'TMP': r'C:\Users\DEMOUS~1\AppData\Local\Temp',
+        'LOCALAPPDATA': r'C:\Users\DemoUser\AppData\Local',
+        'USERPROFILE': r'C:\Users\DemoUser',
       },
       isWindows: true,
     );
-    expect(paths.first, r'C:\Users\KEN-NA~1\AppData\Local\Temp');
-    expect(paths, contains(r'C:\Users\Ken-Narmal\AppData\Local\Temp'));
-    expect(paths, contains(r'C:\Users\Ken-Narmal\.mcp_hub\tmp'));
+    expect(paths.first, r'C:\Users\DEMOUS~1\AppData\Local\Temp');
+    expect(paths, contains(r'C:\Users\DemoUser\AppData\Local\Temp'));
+    expect(paths, contains(r'C:\Users\DemoUser\.mcp_hub\tmp'));
     expect(paths.toSet().length, paths.length);
   });
 
@@ -48,7 +48,7 @@ void main() {
 
   test('本机 PathNotFound 不算远端 404', () {
     final local = PathNotFoundException(
-      r"C:\Users\KEN-NA~1\AppData\Local\Temp\mcp_hub_dl.zip",
+      r"C:\Users\DEMOUS~1\AppData\Local\Temp\mcp_hub_dl.zip",
       const OSError('系统找不到指定的文件。', 2),
       'Cannot open file',
     );

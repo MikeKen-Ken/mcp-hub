@@ -24,4 +24,18 @@ class CursorItemCounts {
     AgentResourceKind.rule => rules,
     AgentResourceKind.hook => hooks,
   };
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        other is CursorItemCounts &&
+            other.mcp == mcp &&
+            other.skills == skills &&
+            other.commands == commands &&
+            other.rules == rules &&
+            other.hooks == hooks;
+  }
+
+  @override
+  int get hashCode => Object.hash(mcp, skills, commands, rules, hooks);
 }

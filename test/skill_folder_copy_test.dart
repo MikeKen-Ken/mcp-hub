@@ -42,11 +42,11 @@ void main() {
         expect(resource.supportsWebDav(SkillTarget.codex), isFalse);
         expect(
           resource.webDavTargets.toList(),
-          expectedAgy ? [SkillTarget.antigravity] : const [],
+          expectedAgy ? [SkillTarget.antigravity] : const <SkillTarget>[],
         );
         expect(
           resource.supportedTargets.toList(),
-          expectedAgy ? [SkillTarget.antigravity] : const [],
+          expectedAgy ? [SkillTarget.antigravity] : const <SkillTarget>[],
         );
       }
       expect(AgentResourceKind.skill.canConvertToCodex, isTrue);

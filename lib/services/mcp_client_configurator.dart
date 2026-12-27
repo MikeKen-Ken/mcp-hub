@@ -214,12 +214,13 @@ class McpClientImportResult {
   }
 }
 
-/// Write all Hub servers into registered client global configs.
+/// Write Hub servers into registered client global configs.
 abstract final class McpClientConfigurator {
   /// 结构化诊断：检查 Hub 中全部 MCP 是否已转换并对齐。
   static Future<McpClientAlignReport> diagnoseAll(
     AgentPlatformId platform, {
     required List<McpServerEntry> servers,
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
   }) async {
     if (!McpPaths.isDesktopSupported) {
       return McpClientAlignReport(
@@ -310,6 +311,7 @@ abstract final class McpClientConfigurator {
           mcpConfig.format,
           text,
           server,
+          expectedHeaders: extraHeadersByServerId[server.id] ?? const {},
           decodedRoot: decodedRoot,
         );
       } on StateError catch (error) {
@@ -437,8 +439,13 @@ abstract final class McpClientConfigurator {
 
     final labels = extraByPlatform.entries
         .where((e) => e.value.isNotEmpty)
-        .map((e) => '${AgentPlatforms.labelOf(e.key)} ${e.value.length} 个')
-        .join('、');
+        .map(
+          (e) => tr(
+            '${AgentPlatforms.labelOf(e.key)} ${e.value.length} 个',
+            '${AgentPlatforms.labelOf(e.key)}: ${e.value.length}',
+          ),
+        )
+        .join(tr('、', ', '));
     return McpClientImportResult(
       ok: true,
       message: tr(
@@ -512,14 +519,24 @@ abstract final class McpClientConfigurator {
   static Future<McpClientAlignReport> diagnoseEnabled(
     AgentPlatformId platform, {
     required List<McpServerEntry> servers,
-  }) => diagnoseAll(platform, servers: servers);
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
+  }) => diagnoseAll(
+    platform,
+    servers: servers,
+    extraHeadersByServerId: extraHeadersByServerId,
+  );
 
   /// 兼容封装：是否全部 MCP 已对齐。
   static Future<bool> areEnabledConfigured(
     AgentPlatformId platform, {
     required List<McpServerEntry> servers,
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
   }) async {
-    final report = await diagnoseAll(platform, servers: servers);
+    final report = await diagnoseAll(
+      platform,
+      servers: servers,
+      extraHeadersByServerId: extraHeadersByServerId,
+    );
     return report.isAligned;
   }
 
@@ -527,6 +544,7 @@ abstract final class McpClientConfigurator {
     AgentPlatformId platform, {
     required List<McpServerEntry> servers,
     Set<String> removeIds = const {},
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
   }) async {
     if (!McpPaths.isDesktopSupported) {
       return McpConfigureResult(
@@ -569,8 +587,13 @@ abstract final class McpClientConfigurator {
         servers: servers,
         managedIds: managedIds,
         removeIds: removeIds,
+        extraHeadersByServerId: extraHeadersByServerId,
       );
-      await ResilientFileOps.writeStringIfChanged(file, next);
+      await ResilientFileOps.writeStringIfChanged(
+        file,
+        next,
+        keepBackup: mcpConfig.format == AgentMcpConfigFormat.openCodeJson,
+      );
       final enabledCount = servers.where((s) => s.enabled).length;
       return McpConfigureResult(
         ok: true,
@@ -598,27 +621,32 @@ abstract final class McpClientConfigurator {
     AgentMcpConfigFormat format,
     String text,
     McpServerEntry server, {
+    Map<String, String> expectedHeaders = const {},
     Map<dynamic, dynamic>? decodedRoot,
   }) => switch (format) {
     AgentMcpConfigFormat.cursorJson => McpClientConfig.diagnoseCursorServer(
       text,
       server: server,
+      expectedHeaders: expectedHeaders,
       decodedRoot: decodedRoot,
     ),
     AgentMcpConfigFormat.codexToml => McpClientConfig.diagnoseCodexServer(
       text,
       server: server,
+      expectedHeaders: expectedHeaders,
     ),
     AgentMcpConfigFormat.openCodeJson => McpClientConfig.diagnoseOpenCodeServer(
       text,
       server: server,
       environment: Platform.environment,
+      expectedHeaders: expectedHeaders,
       decodedRoot: decodedRoot,
     ),
     AgentMcpConfigFormat.antigravityJson =>
       McpClientConfig.diagnoseAntigravityServer(
         text,
         server: server,
+        expectedHeaders: expectedHeaders,
         decodedRoot: decodedRoot,
       ),
   };
@@ -629,18 +657,21 @@ abstract final class McpClientConfigurator {
     required List<McpServerEntry> servers,
     required Set<String> managedIds,
     Set<String> removeIds = const {},
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
   }) => switch (format) {
     AgentMcpConfigFormat.cursorJson => McpClientConfig.upsertCursorJson(
       existing,
       servers: servers,
       managedIds: managedIds,
       removeIds: removeIds,
+      extraHeadersByServerId: extraHeadersByServerId,
     ),
     AgentMcpConfigFormat.codexToml => McpClientConfig.upsertCodexToml(
       existing,
       servers: servers,
       managedIds: managedIds,
       removeIds: removeIds,
+      extraHeadersByServerId: extraHeadersByServerId,
     ),
     AgentMcpConfigFormat.openCodeJson => McpClientConfig.upsertOpenCodeJson(
       existing,
@@ -648,6 +679,8 @@ abstract final class McpClientConfigurator {
       managedIds: managedIds,
       removeIds: removeIds,
       environment: Platform.environment,
+      extraHeadersByServerId: extraHeadersByServerId,
+      preserveComments: true,
     ),
     AgentMcpConfigFormat.antigravityJson =>
       McpClientConfig.upsertAntigravityJson(
@@ -655,6 +688,7 @@ abstract final class McpClientConfigurator {
         servers: servers,
         managedIds: managedIds,
         removeIds: removeIds,
+        extraHeadersByServerId: extraHeadersByServerId,
       ),
   };
 }

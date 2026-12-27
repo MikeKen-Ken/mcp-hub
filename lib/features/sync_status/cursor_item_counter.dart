@@ -4,6 +4,7 @@ import 'dart:isolate';
 
 import 'package:path/path.dart' as p;
 
+import '../../common/sync_pack_filter.dart';
 import '../../services/mcp_paths.dart';
 import 'cursor_item_counts.dart';
 
@@ -103,14 +104,29 @@ class CursorItemCounter {
 
   static int countNonDotFiles(String? dirPath) {
     if (dirPath == null || dirPath.isEmpty) return 0;
-    final dir = Directory(dirPath);
-    if (!dir.existsSync()) return 0;
+    final root = Directory(dirPath);
+    if (!root.existsSync()) return 0;
     var count = 0;
-    for (final entity in dir.listSync(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final relative = p.relative(entity.path, from: dir.path);
-      if (p.split(relative).any((part) => part.startsWith('.'))) continue;
-      count += 1;
+    final stack = <Directory>[root];
+    while (stack.isNotEmpty) {
+      final dir = stack.removeLast();
+      final List<FileSystemEntity> children;
+      try {
+        children = dir.listSync(followLinks: false);
+      } catch (_) {
+        continue;
+      }
+      for (final entity in children) {
+        if (entity is Link) continue;
+        final name = p.basename(entity.path);
+        if (name.startsWith('.')) continue;
+        if (entity is Directory) {
+          if (SyncPackFilter.shouldSkipSegment(name)) continue;
+          stack.add(entity);
+        } else if (entity is File) {
+          count += 1;
+        }
+      }
     }
     return count;
   }

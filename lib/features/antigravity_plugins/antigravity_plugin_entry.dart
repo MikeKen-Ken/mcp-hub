@@ -167,4 +167,13 @@ class AntigravityPluginSelectionStore {
       await prefs.setString(_prefsKey, jsonEncode(_overrides));
     } catch (_) {}
   }
+
+  Future<void> setAllSelected(Map<String, bool> entries) async {
+    if (entries.isEmpty) return;
+    _overrides.addAll(entries);
+    try {
+      final prefs = await _prefsLoader();
+      await prefs.setString(_prefsKey, jsonEncode(_overrides));
+    } catch (_) {}
+  }
 }

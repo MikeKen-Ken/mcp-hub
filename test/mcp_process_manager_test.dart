@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_dart/mcp_dart.dart';
+import 'package:mcp_hub/common/app_locale.dart';
 import 'package:mcp_hub/common/process_runner.dart';
 import 'package:mcp_hub/models/mcp_server_entry.dart';
 import 'package:mcp_hub/models/mcp_transport.dart';
@@ -10,8 +11,13 @@ import 'package:mcp_hub/services/hub_mcp_host.dart';
 import 'package:mcp_hub/services/mcp_process_manager.dart';
 import 'package:mcp_hub/services/mcp_repo_service.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await AppLocale.setLanguage(AppLanguage.zh);
+  });
   test('失效 cwd 时回退到存在的本地目录', () async {
     final directory = await Directory.systemTemp.createTemp('mcp-hub-test-');
     addTearDown(() => directory.delete(recursive: true));
@@ -157,7 +163,7 @@ void main() {
         ),
       );
       expect(blocked.status, McpProcessStatus.error);
-      expect(blocked.lastError, contains('shell metacharacters'));
+      expect(blocked.lastError, contains('Shell 元字符'));
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(marker.existsSync(), isFalse);
 
@@ -172,7 +178,7 @@ void main() {
           ),
         );
         expect(res.status, McpProcessStatus.error);
-        expect(res.lastError, contains('shell metacharacters'));
+        expect(res.lastError, contains('Shell 元字符'));
       }
 
       final badExe = File(p.join(temp.path, 'foo&calc.cmd'))
@@ -186,7 +192,20 @@ void main() {
         ),
       );
       expect(blockedExe.status, McpProcessStatus.error);
-      expect(blockedExe.lastError, contains('shell metacharacters'));
+      expect(blockedExe.lastError, contains('Shell 元字符'));
+
+      await AppLocale.setLanguage(AppLanguage.en);
+      final blockedEn = await manager.start(
+        McpServerEntry(
+          id: 'inj-bat-en',
+          name: 'InjEn',
+          transport: McpTransport.stdio,
+          command: bat.path,
+          args: ['ok & echo pwn'],
+        ),
+      );
+      expect(blockedEn.status, McpProcessStatus.error);
+      expect(blockedEn.lastError, contains('shell metacharacters'));
     }
   });
 

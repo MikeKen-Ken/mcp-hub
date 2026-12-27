@@ -25,22 +25,108 @@ class _AddServerScreenState extends State<AddServerScreen> {
   bool _enabled = true;
   bool _busy = false;
   bool _nameEdited = false;
+  bool _isDirty = false;
+  bool _popWarningOpen = false;
 
   @override
   void initState() {
     super.initState();
     _repo.addListener(_onRepoChanged);
+    _name.addListener(_syncDirty);
+    _repo.addListener(_syncDirty);
+    _command.addListener(_syncDirty);
+    _args.addListener(_syncDirty);
+    _url.addListener(_syncDirty);
   }
 
   @override
   void dispose() {
     _repo.removeListener(_onRepoChanged);
+    _name.removeListener(_syncDirty);
+    _repo.removeListener(_syncDirty);
+    _command.removeListener(_syncDirty);
+    _args.removeListener(_syncDirty);
+    _url.removeListener(_syncDirty);
     _name.dispose();
     _repo.dispose();
     _command.dispose();
     _args.dispose();
     _url.dispose();
     super.dispose();
+  }
+
+  bool get _hasUnsavedChanges =>
+      _name.text.trim().isNotEmpty ||
+      _repo.text.trim().isNotEmpty ||
+      _command.text.trim().isNotEmpty ||
+      _args.text.trim().isNotEmpty ||
+      _url.text.trim().isNotEmpty ||
+      _transport != McpTransport.stdio ||
+      !_clone ||
+      !_enabled;
+
+  void _syncDirty() {
+    final next = _hasUnsavedChanges;
+    if (next != _isDirty && mounted) {
+      setState(() => _isDirty = next);
+    }
+  }
+
+  Future<void> _handlePopInvoked(bool didPop, Object? _) async {
+    if (didPop || _popWarningOpen || !mounted) return;
+    _popWarningOpen = true;
+    try {
+      if (_busy) {
+        await showDialog<void>(
+          context: context,
+          builder: (dialogCtx) => AlertDialog(
+            title: Text(tr('正在添加或克隆 MCP', 'Adding or cloning MCP')),
+            content: Text(
+              tr(
+                '当前正在执行仓库克隆或服务添加，请等待操作完成后再返回。',
+                'A repository clone or server setup is currently in progress. Please wait until it finishes.',
+              ),
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.of(dialogCtx).pop(),
+                child: Text(tr('知道了', 'OK')),
+              ),
+            ],
+          ),
+        );
+        return;
+      }
+      if (_isDirty) {
+        final discard = await showDialog<bool>(
+          context: context,
+          builder: (dialogCtx) => AlertDialog(
+            title: Text(tr('放弃未保存的更改？', 'Discard unsaved changes?')),
+            content: Text(
+              tr(
+                '表单中已有未保存的输入内容，确定要离开吗？',
+                'You have unsaved changes in this form. Discard them and leave?',
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogCtx).pop(false),
+                child: Text(tr('继续编辑', 'Keep editing')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogCtx).pop(true),
+                child: Text(tr('放弃并离开', 'Discard')),
+              ),
+            ],
+          ),
+        );
+        if (discard == true && mounted) {
+          Navigator.of(context).pop();
+        }
+      }
+    } finally {
+      _popWarningOpen = false;
+    }
   }
 
   void _onRepoChanged() {
@@ -87,17 +173,23 @@ class _AddServerScreenState extends State<AddServerScreen> {
   Widget build(BuildContext context) {
     final inferred = _inferredName;
 
-    return Scaffold(
-      appBar: AppBar(title: Text(tr('添加 MCP', 'Add MCP'))),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
+    return PopScope(
+      canPop: !_busy && !_isDirty,
+      onPopInvokedWithResult: _handlePopInvoked,
+      child: Scaffold(
+        appBar: AppBar(title: Text(tr('添加 MCP', 'Add MCP'))),
+        body: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 720),
+            child: ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
           TextField(
             controller: _repo,
             decoration: InputDecoration(
               labelText: tr('Git 仓库 URL', 'Git repository URL'),
               hintText: 'https://github.com/org/mcp-server.git',
-              border: const OutlineInputBorder(),
             ),
           ),
           const SizedBox(height: 12),
@@ -109,7 +201,6 @@ class _AddServerScreenState extends State<AddServerScreen> {
             decoration: InputDecoration(
               labelText: tr('名称（可选）', 'Name (optional)'),
               hintText: inferred ?? tr('自动使用仓库名', 'Use repository name automatically'),
-              border: const OutlineInputBorder(),
               suffixIcon: _nameEdited
                   ? IconButton(
                       tooltip: tr('恢复仓库名', 'Restore repository name'),
@@ -127,7 +218,10 @@ class _AddServerScreenState extends State<AddServerScreen> {
             contentPadding: EdgeInsets.zero,
             title: Text(tr('克隆到 ~/.mcp-hub/servers', 'Clone to ~/.mcp-hub/servers')),
             value: _clone,
-            onChanged: (v) => setState(() => _clone = v),
+            onChanged: (v) => setState(() {
+              _clone = v;
+              _isDirty = _hasUnsavedChanges;
+            }),
           ),
           const SizedBox(height: 8),
           SegmentedButton<McpTransport>(
@@ -145,7 +239,10 @@ class _AddServerScreenState extends State<AddServerScreen> {
             ],
             selected: {_transport},
             onSelectionChanged: (set) {
-              setState(() => _transport = set.first);
+              setState(() {
+                _transport = set.first;
+                _isDirty = _hasUnsavedChanges;
+              });
             },
           ),
           const SizedBox(height: 16),
@@ -155,7 +252,6 @@ class _AddServerScreenState extends State<AddServerScreen> {
               decoration: InputDecoration(
                 labelText: tr('启动命令 (command)', 'command'),
                 hintText: 'npx',
-                border: const OutlineInputBorder(),
               ),
             ),
             const SizedBox(height: 12),
@@ -164,7 +260,6 @@ class _AddServerScreenState extends State<AddServerScreen> {
               decoration: InputDecoration(
                 labelText: tr('命令参数 (args)', 'args'),
                 hintText: '-y @scope/mcp-server',
-                border: const OutlineInputBorder(),
               ),
             ),
           ] else ...[
@@ -173,7 +268,6 @@ class _AddServerScreenState extends State<AddServerScreen> {
               decoration: const InputDecoration(
                 labelText: 'URL',
                 hintText: 'https://example.com/mcp',
-                border: OutlineInputBorder(),
               ),
             ),
             const SizedBox(height: 12),
@@ -181,7 +275,6 @@ class _AddServerScreenState extends State<AddServerScreen> {
               controller: _command,
               decoration: InputDecoration(
                 labelText: tr('启动命令（可选）', 'Start command (optional)'),
-                border: const OutlineInputBorder(),
               ),
             ),
             const SizedBox(height: 12),
@@ -189,7 +282,6 @@ class _AddServerScreenState extends State<AddServerScreen> {
               controller: _args,
               decoration: InputDecoration(
                 labelText: tr('启动参数', 'Start args'),
-                border: const OutlineInputBorder(),
               ),
             ),
           ],
@@ -210,7 +302,10 @@ class _AddServerScreenState extends State<AddServerScreen> {
                     ),
                   ),
             value: _enabled,
-            onChanged: (v) => setState(() => _enabled = v),
+            onChanged: (v) => setState(() {
+              _enabled = v;
+              _isDirty = _hasUnsavedChanges;
+            }),
           ),
           const SizedBox(height: 20),
           FilledButton(
@@ -223,7 +318,10 @@ class _AddServerScreenState extends State<AddServerScreen> {
                   )
                 : Text(tr('添加', 'Add')),
           ),
-        ],
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

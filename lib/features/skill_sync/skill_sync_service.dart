@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import '../../common/agent_platforms.dart';
 import '../../common/app_locale.dart';
 import '../../common/package_time.dart';
+import '../../common/resilient_file_ops.dart';
 import '../../common/sync_progress.dart';
 import '../../common/writable_temp.dart';
 import '../../services/mcp_paths.dart';
@@ -87,6 +88,8 @@ class SkillSyncService extends ChangeNotifier {
   SkillTarget? lastTarget;
   AgentResourceKind? lastResource;
   SyncProgress? progress;
+  SyncCancellationToken? _activeCancellationToken;
+  SyncCancellationToken? get activeCancellationToken => _activeCancellationToken;
   String? bulkFailure;
   final Map<AgentResourceKind, String> resourceFailures = {};
   DateTime? _progressStamp;
@@ -427,6 +430,7 @@ class SkillSyncService extends ChangeNotifier {
 
     Future<void> worker() async {
       while (queue.isNotEmpty) {
+        _activeCancellationToken?.throwIfCancelled();
         final index = queue.removeFirst();
         final task = tasks[index];
         try {
@@ -475,7 +479,7 @@ class SkillSyncService extends ChangeNotifier {
       target: SkillTarget.antigravity,
       deployedFiles: deployedFiles,
       packageCount: packageCount,
-      message: parts.join('；'),
+      message: parts.join(tr('；', '; ')),
     );
   }
 
@@ -492,6 +496,7 @@ class SkillSyncService extends ChangeNotifier {
       final parts = <String>[];
       var allOk = true;
       for (final resource in AgentResourceKind.values) {
+        _activeCancellationToken?.throwIfCancelled();
         if (!resource.canConvertToCodex &&
             !resource.canConvertTo(SkillTarget.openCode) &&
             !resource.canConvertToCursor) {
@@ -503,21 +508,23 @@ class SkillSyncService extends ChangeNotifier {
           packageCount += one.packageCount;
           parts.add(one.message);
           if (!one.ok) allOk = false;
+        } on SyncCancelledException {
+          rethrow;
         } catch (error) {
           allOk = false;
           parts.add(tr('${resource.label}：失败（$error）', '${resource.label}: failed ($error)'));
           debugPrint('转换全部 ${resource.label} 失败: $error');
         }
       }
-      return SkillSyncResult(
-        ok: allOk,
-        target: SkillTarget.antigravity,
-        deployedFiles: deployedFiles,
-        packageCount: packageCount,
-        message: parts.isEmpty
-            ? tr('没有可转换的资源', 'No resources can be converted')
-            : parts.join('；'),
-      );
+        return SkillSyncResult(
+          ok: allOk,
+          target: SkillTarget.antigravity,
+          deployedFiles: deployedFiles,
+          packageCount: packageCount,
+          message: parts.isEmpty
+              ? tr('没有可转换的资源', 'No resources can be converted')
+              : parts.join(tr('；', '; ')),
+        );
     }, activity: tr('转换', 'Convert'));
   }
 
@@ -557,6 +564,7 @@ class SkillSyncService extends ChangeNotifier {
       localDir: cachePath,
       onProgress: (done, total) =>
           _reportProgress(tr('正在下载 ${resource.label}', 'Downloading ${resource.label}'), done, total),
+      cancellationToken: _activeCancellationToken,
     );
     await _rememberPackageUploadedAt(resource, pulled.uploadedAt);
     final packages = resource == AgentResourceKind.skill
@@ -591,7 +599,7 @@ class SkillSyncService extends ChangeNotifier {
                   '${pulled.fileCount} files'
                   '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
                   '$versionHint'
-                  ' → $cachePath (official directory unchanged; use “Apply to Antigravity”)',
+                  ' → $cachePath (Antigravity folder unchanged; use “Apply to Antigravity”)',
             ),
     );
   }
@@ -628,6 +636,7 @@ class SkillSyncService extends ChangeNotifier {
       allowSkipIfRemoteUnchanged: cacheExistedBeforeSeed,
       onProgress: (done, total) =>
           _reportProgress(tr('正在合并 ${resource.label}', 'Merging ${resource.label}'), done, total),
+      cancellationToken: _activeCancellationToken,
     );
     await _rememberPackageUploadedAt(resource, merged.uploadedAt);
     final packages = resource == AgentResourceKind.skill
@@ -660,7 +669,7 @@ class SkillSyncService extends ChangeNotifier {
                   '${merged.fileCount} files written'
                   '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
                   '$versionHint'
-                  ' → $cachePath (extra cache items were kept; official directory unchanged)',
+                  ' → $cachePath (extra cache items were kept; Antigravity folder unchanged)',
             ),
     );
   }
@@ -702,8 +711,10 @@ class SkillSyncService extends ChangeNotifier {
     if (resource == AgentResourceKind.rule && target == SkillTarget.antigravity) {
       final srcFile = File(deployPath);
       if (!await srcFile.exists()) return;
-      await Directory(cachePath).create(recursive: true);
-      await srcFile.copy('$cachePath${Platform.pathSeparator}GEMINI.md');
+      await ResilientFileOps.copyFileAtomic(
+        srcFile,
+        File(p.join(cachePath, 'GEMINI.md')),
+      );
       return;
     }
     if (!await Directory(deployPath).exists()) return;
@@ -760,7 +771,7 @@ class SkillSyncService extends ChangeNotifier {
           deployedFiles: 0,
           message: tr(
             '缓存中无 ${target.label} Hook 文件，已跳过应用以免清空正式目录（请先下载或合并）',
-            'No cached ${target.label} Hook files; skipped apply to avoid wiping the official directory (download or merge first)',
+            'No cached ${target.label} Hook files; skipped apply to avoid wiping the client folder (download or merge first)',
           ),
         );
       }
@@ -817,7 +828,7 @@ class SkillSyncService extends ChangeNotifier {
         deployedFiles: 0,
         message: tr(
           '缓存中无 ${target.label} ${resource.label} 文件，已跳过应用以免清空正式目录（请先下载或合并）',
-          'No cached ${target.label} ${resource.label} files; skipped apply to avoid wiping the official directory (download or merge first)',
+          'No cached ${target.label} ${resource.label} files; skipped apply to avoid wiping the client folder (download or merge first)',
         ),
       );
     }
@@ -852,11 +863,10 @@ class SkillSyncService extends ChangeNotifier {
     String cachePath,
     String geminiMdPath,
   ) async {
-    final cachedGemini = File('$cachePath${Platform.pathSeparator}GEMINI.md');
+    final cachedGemini = File(p.join(cachePath, 'GEMINI.md'));
     final destFile = File(geminiMdPath);
-    await destFile.parent.create(recursive: true);
     if (await cachedGemini.exists()) {
-      await cachedGemini.copy(destFile.path);
+      await ResilientFileOps.copyFileAtomic(cachedGemini, destFile);
       return 1;
     }
     final legacyRules = await CursorRuleMarkdown.loadGlobalRules(cachePath);
@@ -869,7 +879,10 @@ class SkillSyncService extends ChangeNotifier {
         ..writeln(r.body)
         ..writeln();
     }
-    await destFile.writeAsString('${buf.toString().trimRight()}\n');
+    await ResilientFileOps.writeStringAtomic(
+      destFile,
+      '${buf.toString().trimRight()}\n',
+    );
     return 1;
   }
 
@@ -910,7 +923,10 @@ class SkillSyncService extends ChangeNotifier {
       staging = await WritableTemp.createDir('mcp_hub_rules_push');
       final srcFile = File(deployPath);
       if (await srcFile.exists()) {
-        await srcFile.copy('${staging.path}${Platform.pathSeparator}GEMINI.md');
+        await ResilientFileOps.copyFileAtomic(
+          srcFile,
+          File(p.join(staging.path, 'GEMINI.md')),
+        );
       }
       localDir = staging.path;
     } else {
@@ -939,6 +955,7 @@ class SkillSyncService extends ChangeNotifier {
         localDir: localDir,
         onProgress: (done, total) =>
             _reportProgress(tr('正在上传 ${resource.label}', 'Uploading ${resource.label}'), done, total),
+        cancellationToken: _activeCancellationToken,
       );
       final skipped = _folderSync.consumePushSkipped(resource.wireName);
       final packages = resource == AgentResourceKind.skill
@@ -969,7 +986,7 @@ class SkillSyncService extends ChangeNotifier {
               '${resource == AgentResourceKind.skill ? '（约 $packages 个 Skill 包）' : ''}'
               '（版本 ${formatPackageTime(uploadedAt)}）'
               ' → $remoteZip（已覆盖同名压缩包）',
-          'Packaged and uploaded ${resource.label} from the official ${target.label} directory: $pushedCount files'
+          'Packaged and uploaded ${resource.label} from the ${target.label} folder: $pushedCount files'
               '${resource == AgentResourceKind.skill ? ' (about $packages Skill packages)' : ''}'
               ' (version ${formatPackageTime(uploadedAt)})'
               ' → $remoteZip (same-name archive replaced)',
@@ -1019,11 +1036,16 @@ class SkillSyncService extends ChangeNotifier {
 
         Future<void> worker() async {
           while (queue.isNotEmpty) {
+            if (_activeCancellationToken?.isCancelled ?? false) {
+              return;
+            }
             final index = queue.removeFirst();
             final task = tasks[index];
             try {
               final res = await each(task.kind, task.target);
               outcomes[index] = (result: res, error: null);
+            } on SyncCancelledException {
+              return;
             } catch (error) {
               outcomes[index] = (result: null, error: error);
             } finally {
@@ -1038,6 +1060,7 @@ class SkillSyncService extends ChangeNotifier {
         }
 
         await Future.wait(List.generate(workerCount, (_) => worker()));
+        _activeCancellationToken?.throwIfCancelled();
 
         var pulledFiles = 0;
         var pushedFiles = 0;
@@ -1091,7 +1114,7 @@ class SkillSyncService extends ChangeNotifier {
           pushedFiles: pushedFiles,
           deployedFiles: deployedFiles,
           packageCount: packageCount,
-          message: parts.isEmpty ? emptyMessage : parts.join('；'),
+          message: parts.isEmpty ? emptyMessage : parts.join(tr('；', '; ')),
         );
       },
       activity: activity,
@@ -1103,24 +1126,29 @@ class SkillSyncService extends ChangeNotifier {
     AgentResourceKind? resource,
     SkillTarget? target,
     Future<SkillSyncResult> Function() action, {
-    String activity = '同步',
+    String? activity,
     bool persistAttempt = true,
   }) async {
+    final effectiveActivity = activity ?? tr('同步', 'Sync');
     if (status == SkillSyncStatus.syncing) {
       return SkillSyncResult(
         ok: false,
         message: tr('已有配置传输正在进行中，请稍候', 'A configuration transfer is already in progress; please wait'),
       );
     }
+    final token = SyncCancellationToken.current ?? SyncCancellationToken();
+    _activeCancellationToken = token;
     status = SkillSyncStatus.syncing;
     lastTarget = target;
     lastResource = resource;
     lastError = null;
     progress = SyncProgress(
-      label: '$activity ${resource?.label ?? tr('文件夹资源', 'Folder resources')}',
+      label: '$effectiveActivity ${resource?.label ?? tr('文件夹资源', 'Folder resources')}',
+      cancellationToken: token,
     );
     notifyListeners();
     try {
+      token.throwIfCancelled();
       final result = await action();
       lastMessage = result.message;
       lastSyncedAt = DateTime.now();
@@ -1130,15 +1158,18 @@ class SkillSyncService extends ChangeNotifier {
       if (persistAttempt && resource != null) {
         await recordResourceWebDavAttempt(
           store: _attemptStore,
-          activity: activity,
+          activity: effectiveActivity,
           packageKey: resource.wireName,
           ok: result.ok,
           recordAttempt: result.recordAttempt,
         );
       }
-      progress = null;
-      notifyListeners();
       return result;
+    } on SyncCancelledException catch (error) {
+      lastError = null;
+      lastMessage = error.message;
+      status = SkillSyncStatus.idle;
+      return SkillSyncResult(ok: false, target: target, message: error.message);
     } catch (error) {
       lastError = '$error';
       lastMessage = lastError;
@@ -1147,16 +1178,18 @@ class SkillSyncService extends ChangeNotifier {
       if (persistAttempt && resource != null) {
         await recordResourceWebDavAttempt(
           store: _attemptStore,
-          activity: activity,
+          activity: effectiveActivity,
           packageKey: resource.wireName,
           ok: false,
           recordAttempt: true,
         );
       }
-      progress = null;
       debugPrint('Skill 下载/上传失败: $error');
-      notifyListeners();
       return SkillSyncResult(ok: false, target: target, message: lastError!);
+    } finally {
+      _activeCancellationToken = null;
+      progress = null;
+      notifyListeners();
     }
   }
 
@@ -1195,7 +1228,12 @@ class SkillSyncService extends ChangeNotifier {
   }
 
   void _reportProgress(String label, int done, int total) {
-    progress = SyncProgress(label: label, current: done, total: total);
+    progress = SyncProgress(
+      label: label,
+      current: done,
+      total: total,
+      cancellationToken: _activeCancellationToken,
+    );
     final now = DateTime.now();
     if (done == 0 ||
         done == total ||

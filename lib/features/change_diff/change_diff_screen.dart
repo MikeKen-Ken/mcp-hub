@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 
@@ -9,7 +10,10 @@ import '../../common/app_locale.dart';
 import '../../common/app_theme.dart';
 import '../../common/package_time.dart';
 import '../../controllers/hub_controller.dart';
+import '../../widgets/empty_state_view.dart';
 import '../../widgets/hub_notice/hub_notice.dart';
+import '../../widgets/sync_confirm/sync_confirm.dart';
+import '../hub_configuration/widgets/hub_configuration_bulk_card.dart';
 import 'change_diff_service.dart';
 import 'diff_models.dart';
 import 'line_diff_engine.dart';
@@ -26,11 +30,13 @@ class ChangeDiffScreen extends StatefulWidget {
     this.initialMode = DiffCompareMode.uncommitted,
     this.serviceOverride,
     this.navToken = 0,
+    this.viewerController,
   });
 
   final DiffCompareMode initialMode;
   final ChangeDiffService? serviceOverride;
   final int navToken;
+  final DiffViewerController? viewerController;
 
   @override
   State<ChangeDiffScreen> createState() => _ChangeDiffScreenState();
@@ -47,6 +53,12 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
   bool _loadingFileDiff = false;
 
   final TextEditingController _searchController = TextEditingController();
+  final FocusNode _fileSearchFocusNode = FocusNode();
+  final FocusNode _keyboardFocusNode = FocusNode();
+  late final DiffViewerController _ownViewerController = DiffViewerController();
+  DiffViewerController get _viewerController =>
+      widget.viewerController ?? _ownViewerController;
+
   String _searchQuery = '';
   FileChangeStatus? _statusFilter;
   DiffViewLayout _layout = DiffViewLayout.unified;
@@ -64,12 +76,21 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
   ChangeDiffService get _service =>
       widget.serviceOverride ?? context.read<HubController>().changeDiff;
 
+  HubController? _maybeHub(BuildContext context) {
+    try {
+      return Provider.of<HubController>(context, listen: false);
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _mode = widget.initialMode;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _keyboardFocusNode.requestFocus();
       unawaited(_reload());
     });
   }
@@ -77,6 +98,8 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
   @override
   void dispose() {
     _searchController.dispose();
+    _fileSearchFocusNode.dispose();
+    _keyboardFocusNode.dispose();
     super.dispose();
   }
 
@@ -96,10 +119,104 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
         _statusFilter = null;
         _searchController.clear();
       });
+      if (navChanged) {
+        _keyboardFocusNode.requestFocus();
+      }
       unawaited(_reload());
     } else if (navChanged) {
+      _keyboardFocusNode.requestFocus();
       unawaited(_reload());
     }
+  }
+
+  void _stepSelectedFile(int delta) {
+    final summary = _summary;
+    if (summary == null) return;
+    final visible = DiffFileListPane.visibleFileOrder(
+      summary,
+      searchQuery: _searchQuery,
+      statusFilter: _statusFilter,
+    );
+    if (visible.isEmpty) return;
+    final currentIdx = _selectedKey == null
+        ? -1
+        : visible.indexWhere((e) => e.key == _selectedKey);
+    final nextIdx = currentIdx < 0
+        ? (delta > 0 ? 0 : visible.length - 1)
+        : (currentIdx + delta).clamp(0, visible.length - 1);
+    if (nextIdx == currentIdx && currentIdx >= 0) return;
+    unawaited(_loadDiffForItem(visible[nextIdx]));
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final isCtrlOrMeta =
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    final isAlt = HardwareKeyboard.instance.isAltPressed;
+    final isShift = HardwareKeyboard.instance.isShiftPressed;
+
+    if (isCtrlOrMeta && !isAlt && event.logicalKey == LogicalKeyboardKey.keyF) {
+      if (event is KeyDownEvent && _selectedItem != null) {
+        _viewerController.openSearch();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    if (!isCtrlOrMeta && !isAlt && event.logicalKey == LogicalKeyboardKey.f7) {
+      final handled = isShift
+          ? _viewerController.previousHunk()
+          : _viewerController.nextHunk();
+      return handled ? KeyEventResult.handled : KeyEventResult.ignored;
+    }
+
+    final primaryContext = FocusManager.instance.primaryFocus?.context;
+    final isEditingText =
+        primaryContext != null &&
+        (primaryContext.widget is EditableText ||
+            primaryContext.findAncestorWidgetOfExactType<EditableText>() !=
+                null ||
+            primaryContext.findAncestorStateOfType<EditableTextState>() !=
+                null);
+    final canStepFileWithArrow =
+        !isEditingText || _fileSearchFocusNode.hasFocus;
+
+    if (!isCtrlOrMeta && !isAlt && canStepFileWithArrow) {
+      if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+        _stepSelectedFile(1);
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+        _stepSelectedFile(-1);
+        return KeyEventResult.handled;
+      }
+    }
+
+    if (!isCtrlOrMeta && !isAlt && !isEditingText) {
+      if (event.logicalKey == LogicalKeyboardKey.keyJ) {
+        _stepSelectedFile(1);
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.keyK) {
+        _stepSelectedFile(-1);
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.keyN) {
+        return _viewerController.nextHunk()
+            ? KeyEventResult.handled
+            : KeyEventResult.ignored;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.keyP) {
+        return _viewerController.previousHunk()
+            ? KeyEventResult.handled
+            : KeyEventResult.ignored;
+      }
+    }
+
+    return KeyEventResult.ignored;
   }
 
   Future<void> _reload() async {
@@ -203,6 +320,46 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
     }
   }
 
+  Future<void> _uploadHubFromDiff(HubController hub) async {
+    final confirmed = await confirmRemoteOverwrite(
+      context,
+      scope: tr(
+        'Hub 配置、服务开关和路径、客户端资源、Antigravity 和 Codex 插件。环境变量只传名称。命令参数、URL 和文件内容会原样上传，请先确认没有写入密钥。',
+        'Hub settings, service flags and paths, client files, Antigravity and Codex plugins. Only environment names are sent. Check arguments, URLs and files for secrets.',
+      ),
+      loadWarningBanner: () async {
+        final remoteCatAt = await hub.peekRemoteCatalogUploadedAt();
+        final localCatAt = hub.webDavSync.catalogUploadedAt;
+        if (remoteCatAt != null &&
+            (localCatAt == null || remoteCatAt.isAfter(localCatAt))) {
+          return tr(
+            '远端 MCP 清单似乎比本机更新（${formatPackageTime(remoteCatAt)}），建议先「合并 Hub 配置」再上传。',
+            'Remote Catalog appears newer (${formatPackageTime(remoteCatAt)}). Consider running “Merge Hub configuration” before uploading.',
+          );
+        }
+        return null;
+      },
+    );
+    if (!confirmed || !mounted) return;
+    final result = await hub.hubConfiguration.upload();
+    if (!mounted) return;
+    showHubNotice(context, message: result.message, ok: result.ok);
+    if (result.ok) {
+      await _reload();
+    }
+  }
+
+  Future<void> _applyFolderResourcesFromDiff(HubController hub) async {
+    final confirmed = await confirmFolderResourcesApply(context);
+    if (!confirmed || !mounted) return;
+    final result = await hub.applyAllResourcesFromCache();
+    if (!mounted) return;
+    showHubNotice(context, message: result.message, ok: result.ok);
+    if (result.ok) {
+      await _reload();
+    }
+  }
+
   Future<void> _pickCustomBackupZip({required bool isBefore}) async {
     final file = await openFile(
       acceptedTypeGroups: [
@@ -244,93 +401,167 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
     final scheme = theme.colorScheme;
     final summary = _summary;
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _buildTopToolbar(context, summary),
-          if (_mode == DiffCompareMode.backupHistory) ...[
-            const SizedBox(height: 10),
-            _buildBackupPickerBar(context),
-          ],
-          if (summary != null && summary.hasBaseline) ...[
-            const SizedBox(height: 10),
-            _buildCompareContextStrip(context, summary),
-          ],
-          const SizedBox(height: 12),
-          Expanded(
-            child: _computing && summary == null
-                ? const Center(child: CircularProgressIndicator())
-                : _error != null
-                ? _buildErrorState(context, theme, scheme)
-                : summary == null
-                ? const SizedBox.shrink()
-                : !summary.hasBaseline
-                ? _buildNoBaselineState(context, summary)
-                : !summary.hasChanges
-                ? _buildCleanState(context, summary)
-                : Card(
-                    clipBehavior: Clip.antiAlias,
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final selected = _selectedItem;
-                        final fileList = DiffFileListPane(
-                          summary: summary,
-                          selectedKey: _selectedKey,
-                          searchController: _searchController,
-                          searchQuery: _searchQuery,
-                          statusFilter: _statusFilter,
-                          onSearchChanged: (v) =>
-                              setState(() => _searchQuery = v),
-                          onStatusFilterChanged: (s) =>
-                              setState(() => _statusFilter = s),
-                          onSelect: _loadDiffForItem,
-                        );
-                        final viewer = DiffViewerPane(
-                          item: selected,
-                          textDiff: _selectedTextDiff,
-                          loadingDiff: _loadingFileDiff,
-                          layout: _layout,
-                          showFullFile: _showFullFile,
-                          wordWrap: _wordWrap,
-                          maskSecrets: _maskSecrets,
-                          onLayoutChanged: (v) => setState(() => _layout = v),
-                          onShowFullFileChanged: (v) =>
-                              setState(() => _showFullFile = v),
-                          onWordWrapChanged: (v) =>
-                              setState(() => _wordWrap = v),
-                          onMaskSecretsChanged: (v) {
-                            setState(() => _maskSecrets = v);
-                            if (selected != null) {
-                              unawaited(_loadDiffForItem(selected));
+    return Focus(
+      focusNode: _keyboardFocusNode,
+      autofocus: true,
+      skipTraversal: true,
+      onKeyEvent: _handleKeyEvent,
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1280),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildTopToolbar(context, summary),
+                if (_mode == DiffCompareMode.backupHistory) ...[
+                  const SizedBox(height: 10),
+                  _buildBackupPickerBar(context),
+                ],
+                if (summary != null && summary.hasBaseline) ...[
+                  const SizedBox(height: 10),
+                  _buildCompareContextStrip(context, summary),
+                ],
+                const SizedBox(height: 12),
+                Expanded(
+                  child: _computing && summary == null
+                      ? const Center(child: CircularProgressIndicator())
+                      : _error != null
+                      ? _buildErrorState(context, scheme)
+                      : summary == null
+                      ? const SizedBox.shrink()
+                      : !summary.hasBaseline
+                      ? _buildNoBaselineState(context, summary)
+                      : !summary.hasChanges
+                      ? _buildCleanState(context, summary)
+                      : Card(
+                          clipBehavior: Clip.antiAlias,
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final selected = _selectedItem;
+                              final fileList = DiffFileListPane(
+                                summary: summary,
+                                selectedKey: _selectedKey,
+                                searchController: _searchController,
+                                searchFocusNode: _fileSearchFocusNode,
+                                searchQuery: _searchQuery,
+                                statusFilter: _statusFilter,
+                                onSearchChanged: (v) =>
+                                    setState(() => _searchQuery = v),
+                                onStatusFilterChanged: (s) =>
+                                    setState(() => _statusFilter = s),
+                                onSelect: _loadDiffForItem,
+                              );
+                              final viewer = DiffViewerPane(
+                                controller: _viewerController,
+                                item: selected,
+                              textDiff: _selectedTextDiff,
+                              loadingDiff: _loadingFileDiff,
+                              layout: _layout,
+                              showFullFile: _showFullFile,
+                              wordWrap: _wordWrap,
+                              maskSecrets: _maskSecrets,
+                              onLayoutChanged: (v) =>
+                                  setState(() => _layout = v),
+                              onShowFullFileChanged: (v) =>
+                                  setState(() => _showFullFile = v),
+                              onWordWrapChanged: (v) =>
+                                  setState(() => _wordWrap = v),
+                              onMaskSecretsChanged: (v) {
+                                setState(() => _maskSecrets = v);
+                                if (selected != null) {
+                                  unawaited(_loadDiffForItem(selected));
+                                }
+                              },
+                              onRestoreFile: _restoreSelectedFile,
+                            );
+                            if (constraints.maxWidth >= 820) {
+                              return Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  SizedBox(width: 310, child: fileList),
+                                  const VerticalDivider(width: 1),
+                                  Expanded(child: viewer),
+                                ],
+                              );
                             }
+                            if (constraints.maxHeight < 290) {
+                              return SingleChildScrollView(
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    SizedBox(height: 160, child: fileList),
+                                    const Divider(height: 1),
+                                    SizedBox(height: 220, child: viewer),
+                                  ],
+                                ),
+                              );
+                            }
+                            final listHeight = (constraints.maxHeight * 0.40)
+                                .clamp(124.0, 220.0);
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                SizedBox(height: listHeight, child: fileList),
+                                const Divider(height: 1),
+                                Expanded(child: viewer),
+                              ],
+                            );
                           },
-                          onRestoreFile: _restoreSelectedFile,
-                        );
-                        if (constraints.maxWidth >= 820) {
-                          return Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              SizedBox(width: 310, child: fileList),
-                              const VerticalDivider(width: 1),
-                              Expanded(child: viewer),
-                            ],
-                          );
-                        }
-                        return Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            SizedBox(height: 240, child: fileList),
-                            const Divider(height: 1),
-                            Expanded(child: viewer),
-                          ],
-                        );
-                      },
-                    ),
-                  ),
+                        ),
+                      ),
+              ),
+            ],
           ),
-        ],
+        ),
+      ),
+    ),
+    );
+  }
+
+  Widget _buildModeCta(BuildContext context) {
+    if (_mode == DiffCompareMode.backupHistory) {
+      return const SizedBox.shrink();
+    }
+    final hub = _maybeHub(context);
+
+    Widget buildButton(bool busy, bool supported, bool webDavReady) {
+      if (_mode == DiffCompareMode.uncommitted) {
+        return FilledButton.icon(
+          onPressed:
+              hub == null || _computing || !supported || !webDavReady || busy
+              ? null
+              : () => _uploadHubFromDiff(hub),
+          icon: const Icon(Icons.cloud_upload_outlined, size: 16),
+          label: Text(tr('上传 Hub 配置', 'Upload Hub configuration')),
+        );
+      }
+      return FilledButton.icon(
+        onPressed: hub == null || _computing || !supported || busy
+            ? null
+            : () => _applyFolderResourcesFromDiff(hub),
+        icon: const Icon(Icons.install_desktop_outlined, size: 16),
+        label: Text(tr('应用文件夹资源', 'Apply Folder resources')),
+      );
+    }
+
+    if (hub == null) {
+      return buildButton(false, false, false);
+    }
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        hub.hubConfiguration,
+        hub.webDavSync,
+        hub.skillSync,
+        hub.antigravityPlugins,
+      ]),
+      builder: (context, _) => buildButton(
+        hub.isSyncBusy,
+        hub.isDesktopSupported,
+        hub.isWebDavReady,
       ),
     );
   }
@@ -393,6 +624,7 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
                       : tr('建立基线', 'Capture Baseline'),
                 ),
               ),
+            _buildModeCta(context),
           ],
         ),
       ],
@@ -505,12 +737,13 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
   Widget _buildCompareContextStrip(BuildContext context, DiffSummary summary) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       decoration: BoxDecoration(
-        color: AppTheme.subtleBg(context),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: AppTheme.hairline(context)),
+        color: semantic.subtleBg,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        border: Border.all(color: semantic.hairline),
       ),
       child: Row(
         children: [
@@ -537,140 +770,64 @@ class _ChangeDiffScreenState extends State<ChangeDiffScreen> {
   }
 
   Widget _buildNoBaselineState(BuildContext context, DiffSummary summary) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
     return Card(
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 480),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.bookmark_border,
-                  size: 38,
-                  color: scheme.primary.withValues(alpha: 0.7),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  tr('暂无对比基线', 'No Baseline Available'),
-                  style: theme.textTheme.titleMedium,
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  summary.baselineNote ?? '',
-                  style: theme.textTheme.bodySmall,
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 16),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    if (_mode == DiffCompareMode.uncommitted)
-                      FilledButton.icon(
-                        onPressed: _captureBaseline,
-                        icon: const Icon(
-                          Icons.bookmark_added_outlined,
-                          size: 16,
-                        ),
-                        label: Text(
-                          tr('以当前配置建立基线', 'Capture Current as Baseline'),
-                        ),
-                      ),
-                    if (_mode == DiffCompareMode.uncommitted)
-                      OutlinedButton.icon(
-                        onPressed: () {
-                          setState(() => _mode = DiffCompareMode.backupHistory);
-                          unawaited(_reload());
-                        },
-                        icon: const Icon(Icons.history, size: 16),
-                        label: Text(tr('改为对比历史备份', 'Compare Backup History')),
-                      ),
-                    if (_mode == DiffCompareMode.backupHistory)
-                      FilledButton.icon(
-                        onPressed: () => _pickCustomBackupZip(isBefore: true),
-                        icon: const Icon(Icons.folder_open_outlined, size: 16),
-                        label: Text(tr('选择备份文件…', 'Choose Backup Zip…')),
-                      ),
-                  ],
-                ),
-              ],
+      child: EmptyStateView(
+        icon: Icons.bookmark_border,
+        title: tr('暂无对比基线', 'No Baseline Available'),
+        subtitle: summary.baselineNote ?? '',
+        actions: [
+          if (_mode == DiffCompareMode.uncommitted)
+            FilledButton.icon(
+              onPressed: _captureBaseline,
+              icon: const Icon(Icons.bookmark_added_outlined, size: 16),
+              label: Text(tr('以当前配置建立基线', 'Capture Current as Baseline')),
             ),
-          ),
-        ),
+          if (_mode == DiffCompareMode.uncommitted)
+            OutlinedButton.icon(
+              onPressed: () {
+                setState(() => _mode = DiffCompareMode.backupHistory);
+                unawaited(_reload());
+              },
+              icon: const Icon(Icons.history, size: 16),
+              label: Text(tr('改为对比历史备份', 'Compare Backup History')),
+            ),
+          if (_mode == DiffCompareMode.backupHistory)
+            FilledButton.icon(
+              onPressed: () => _pickCustomBackupZip(isBefore: true),
+              icon: const Icon(Icons.folder_open_outlined, size: 16),
+              label: Text(tr('选择备份文件…', 'Choose Backup Zip…')),
+            ),
+        ],
       ),
     );
   }
 
   Widget _buildCleanState(BuildContext context, DiffSummary summary) {
-    final theme = Theme.of(context);
+    final semantic = AppSemanticColors.of(context);
     return Card(
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.check_circle_outline,
-                size: 40,
-                color: AppTheme.success(context),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                tr('没有检测到文件变更', 'No File Changes Detected'),
-                style: theme.textTheme.titleMedium,
-              ),
-              const SizedBox(height: 4),
-              Text(
-                '${summary.beforeLabel}  ↔  ${summary.afterLabel}',
-                style: theme.textTheme.bodySmall,
-                textAlign: TextAlign.center,
-              ),
-            ],
-          ),
-        ),
+      child: EmptyStateView(
+        icon: Icons.check_circle_outline,
+        iconColor: semantic.success,
+        title: tr('没有检测到文件变更', 'No File Changes Detected'),
+        subtitle: '${summary.beforeLabel}  ↔  ${summary.afterLabel}',
       ),
     );
   }
 
-  Widget _buildErrorState(
-    BuildContext context,
-    ThemeData theme,
-    ColorScheme scheme,
-  ) {
+  Widget _buildErrorState(BuildContext context, ColorScheme scheme) {
     return Card(
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.error_outline, size: 36, color: scheme.error),
-              const SizedBox(height: 10),
-              Text(
-                tr('加载变更对比失败', 'Failed to compute diff'),
-                style: theme.textTheme.titleMedium,
-              ),
-              const SizedBox(height: 6),
-              Text(
-                _error ?? '',
-                style: theme.textTheme.bodySmall,
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 12),
-              OutlinedButton.icon(
-                onPressed: _reload,
-                icon: const Icon(Icons.refresh, size: 16),
-                label: Text(tr('重试', 'Retry')),
-              ),
-            ],
+      child: EmptyStateView(
+        icon: Icons.error_outline,
+        iconColor: scheme.error,
+        title: tr('加载变更对比失败', 'Failed to compute diff'),
+        subtitle: _error ?? '',
+        actions: [
+          OutlinedButton.icon(
+            onPressed: _reload,
+            icon: const Icon(Icons.refresh, size: 16),
+            label: Text(tr('重试', 'Retry')),
           ),
-        ),
+        ],
       ),
     );
   }

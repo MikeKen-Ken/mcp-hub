@@ -110,21 +110,24 @@ class PortableSettings {
         throw StateError('Selection write failed');
       }
     }
-    if (data['skipVersion'] is String &&
-        !await prefs.setString(skipped, data['skipVersion'])) {
+    final skipVersion = data['skipVersion'];
+    if (skipVersion is String && !await prefs.setString(skipped, skipVersion)) {
       throw StateError('Preference write failed');
     }
-    if (data['language'] is String) {
-      await AppLocale.setLanguage(AppLanguage.fromWire(data['language']));
+    final language = data['language'];
+    if (language is String) {
+      await AppLocale.setLanguage(AppLanguage.fromWire(language));
     }
-    if (data['theme'] is String) {
+    final theme = data['theme'];
+    if (theme is String) {
       await AppThemeMode.setPreference(
-        AppThemePreference.fromWire(data['theme']),
+        AppThemePreference.fromWire(theme),
       );
     }
-    if (data['backup'] is! Map) return old;
+    final backup = data['backup'];
+    if (backup is! Map) return old;
     final remote = AutoBackupSettings.fromJson(
-      Map<String, dynamic>.from(data['backup']),
+      Map<String, dynamic>.from(backup),
     );
     return remote.copyWith(
       directory: old.directory,

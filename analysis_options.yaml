@@ -13,6 +13,9 @@ analyzer:
     - windows/**
     - macos/**
     - linux/**
+  language:
+    strict-casts: true
+    strict-inference: true
 include: package:flutter_lints/flutter.yaml
 
 linter:
@@ -29,6 +32,7 @@ linter:
   rules:
     cancel_subscriptions: true
     close_sinks: true
+    unawaited_futures: true
     # avoid_print: false  # Uncomment to disable the `avoid_print` rule
     # prefer_single_quotes: true  # Uncomment to enable the `prefer_single_quotes` rule
 

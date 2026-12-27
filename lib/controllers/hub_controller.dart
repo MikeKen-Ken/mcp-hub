@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -32,6 +33,7 @@ import '../models/mcp_server_runtime_info.dart';
 import '../services/mcp_server_runtime_resolver.dart';
 import '../services/platform_formats_exporter.dart';
 import '../services/repo_name.dart';
+import '../webdav/catalog_sync_base_store.dart';
 import '../webdav/catalog_sync_document.dart';
 import '../webdav/catalog_sync_mapper.dart';
 import '../webdav/package_sync_state_store.dart';
@@ -39,6 +41,34 @@ import '../webdav/package_version_store.dart';
 import '../webdav/webdav_config.dart';
 import '../webdav/webdav_sync_service.dart';
 import '../webdav/webdav_zip_transfer.dart';
+
+/// FIFO 异步互斥锁，支持同一 Zone 内重入，避免嵌套调用死锁。
+class _AsyncFifoMutex {
+  final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
+  bool _locked = false;
+
+  Future<T> run<T>(Future<T> Function() action) async {
+    if (Zone.current[this] == true) {
+      return action();
+    }
+    if (_locked) {
+      final waiter = Completer<void>();
+      _waiters.add(waiter);
+      await waiter.future;
+    } else {
+      _locked = true;
+    }
+    try {
+      return await runZoned(action, zoneValues: {this: true});
+    } finally {
+      if (_waiters.isNotEmpty) {
+        _waiters.removeFirst().complete();
+      } else {
+        _locked = false;
+      }
+    }
+  }
+}
 
 /// App-wide Hub state: catalog, toggles, clone, process, client config, WebDAV.
 class HubController extends ChangeNotifier {
@@ -49,6 +79,9 @@ class HubController extends ChangeNotifier {
     WebDavConfigStore? webDavConfigStore,
     OperationLogStore? operationLogStore,
     AntigravityPluginSyncService? antigravityPluginSync,
+    WebDavZipTransfer? zipTransfer,
+    CatalogSyncBaseStore? syncBaseStore,
+    ChangeDiffService? changeDiffService,
     bool initiallyLoading = true,
   }) : _catalogStore = catalogStore ?? McpCatalogStore(),
        _repoService = repoService ?? McpRepoService(),
@@ -61,18 +94,18 @@ class HubController extends ChangeNotifier {
       _processManager.onStateChanged = _onProcessStateChanged;
     }
     operationLogs = operationLogStore ?? OperationLogStore();
-    operationLogs.addListener(_onOperationLogsChanged);
     _logRecorder = OperationLogRecorder(operationLogs);
     hubMcpHost = HubMcpHost(this);
     hubMcpHost.addListener(_onHostChanged);
     _packageVersions = PackageVersionStore();
     _packageSyncStates = PackageSyncStateStore();
-    _zipTransfer = WebDavZipTransfer();
+    _zipTransfer = zipTransfer ?? WebDavZipTransfer();
     syncAttempts = LastSyncAttemptStore();
     webDavSync = WebDavSyncService(
       loadConfig: () async => webDavConfig,
       loadLocalDocument: () async => CatalogSyncMapper.toDocument(_servers),
       applyDocument: _applySyncDocument,
+      baseStore: syncBaseStore,
       zipTransfer: _zipTransfer,
       versionStore: _packageVersions,
       syncStateStore: _packageSyncStates,
@@ -81,6 +114,8 @@ class HubController extends ChangeNotifier {
           hubConfiguration.busy ||
           skillSync.status == SkillSyncStatus.syncing ||
           antigravityPlugins.status == SkillSyncStatus.syncing,
+      readCatalogVersion: () => _catalogMutationVersion,
+      runWithCatalogLock: _withCatalogLock,
       onAutoSyncLogged:
           ({
             required action,
@@ -103,7 +138,6 @@ class HubController extends ChangeNotifier {
             }
           },
     );
-    webDavSync.addListener(_onWebDavChanged);
     skillSync = SkillSyncService(
       loadConfig: () async => webDavConfig,
       folderSync: SkillWebDavFolderSync(
@@ -124,7 +158,6 @@ class HubController extends ChangeNotifier {
           syncStateStore: _packageSyncStates,
           attemptStore: syncAttempts,
         );
-    antigravityPlugins.addListener(_onAntigravityPluginsChanged);
     hubConfiguration = HubConfigurationSession(
       webDav: webDavSync,
       skillSync: skillSync,
@@ -135,7 +168,7 @@ class HubController extends ChangeNotifier {
         antigravityPlugins: antigravityPlugins,
         getWebDavConfig: () => webDavConfig,
         getServers: () => _servers,
-        setServers: (next) => _servers = next,
+        setServers: _setServers,
         saveCatalog: _catalogStore.save,
         repairWorkingDirectories: _repairInvalidWorkingDirectories,
         refreshGitManagedFlags: _refreshGitManagedFlags,
@@ -156,16 +189,16 @@ class HubController extends ChangeNotifier {
       logRecorder: _logRecorder,
       prefetchRemoteIndex: () => _zipTransfer.prefetchRemoteRoot(webDavConfig),
       onUploadSucceeded: () => changeDiff.captureSyncBaseline(),
-      onDownloadOrMergeCompleted: () => changeDiff.refreshUncommittedBadge(),
+      onDownloadOrMergeCompleted: () async =>
+          changeDiff.scheduleUncommittedBadgeRefresh(),
     );
-    hubConfiguration.addListener(_onHubConfigurationChanged);
     _maintenance = HubMaintenanceActions(
       antigravityPlugins: antigravityPlugins,
       logRecorder: _logRecorder,
       setMessage: (message) => _lastMessage = message,
-      notify: notifyListeners,
+      notify: _notify,
       refreshCounts: () => refreshCursorItemCounts(),
-      onAfterSync: () => unawaited(changeDiff.refreshUncommittedBadge()),
+      onAfterSync: () => changeDiff.scheduleUncommittedBadgeRefresh(),
     );
     configBackup = ConfigBackupService();
     autoConfigBackup = AutoConfigBackupService(
@@ -184,13 +217,13 @@ class HubController extends ChangeNotifier {
         );
       },
     );
-    autoConfigBackup.addListener(_onAutoConfigBackupChanged);
-    changeDiff = ChangeDiffService(
-      loadServers: () async => List<McpServerEntry>.from(_servers),
-      backupService: configBackup,
-      backupDirectoryProvider: () => autoConfigBackup.effectiveDirectory,
-    );
-    changeDiff.addListener(_onChangeDiffChanged);
+    changeDiff =
+        changeDiffService ??
+        ChangeDiffService(
+          loadServers: () async => List<McpServerEntry>.from(_servers),
+          backupService: configBackup,
+          backupDirectoryProvider: () => autoConfigBackup.effectiveDirectory,
+        );
   }
 
   final McpCatalogStore _catalogStore;
@@ -225,6 +258,10 @@ class HubController extends ChangeNotifier {
   final _cursorItemCounter = const CursorItemCounter();
   SkillSyncStatus _skillSyncStatus = SkillSyncStatus.idle;
 
+  final _catalogMutex = _AsyncFifoMutex();
+  int _catalogMutationVersion = 0;
+  final Set<String> _addingServerIds = {};
+
   List<McpServerEntry> _servers = [];
   WebDavConfig webDavConfig = WebDavConfig.empty;
   bool _loading;
@@ -233,6 +270,25 @@ class HubController extends ChangeNotifier {
   String? _lastMessage;
   final Map<AgentPlatformId, McpClientAlignReport?> _clientAlignReports = {};
   final Map<String, bool> _gitManaged = {};
+
+  @visibleForTesting
+  int get catalogMutationVersion => _catalogMutationVersion;
+
+  Future<T> _withCatalogLock<T>(Future<T> Function() action) =>
+      _catalogMutex.run(action);
+
+  void _setServers(List<McpServerEntry> next) {
+    _servers = next;
+    _catalogMutationVersion++;
+  }
+
+  Map<String, Map<String, String>> get _hubClientExtraHeaders {
+    final token = hubMcpHost.authToken;
+    if (token == null || token.isEmpty) return const {};
+    return {
+      HubMcpConstants.serverKey: {'Authorization': 'Bearer $token'},
+    };
+  }
 
   List<McpServerEntry> get servers => List.unmodifiable(_servers);
   McpServerEntry? serverById(String id) {
@@ -276,6 +332,14 @@ class HubController extends ChangeNotifier {
 
   bool isGitManaged(String id) => _gitManaged[id] ?? false;
 
+  bool isNeedsClone(McpServerEntry server) {
+    if (server.builtIn) return false;
+    final repo = server.repoUrl?.trim();
+    return repo != null && repo.isNotEmpty && !isGitManaged(server.id);
+  }
+
+  List<String> processOutputFor(String id) => _processManager.outputLinesFor(id);
+
   McpServerRuntimeInfo runtimeInfoFor(McpServerEntry server) {
     return McpServerRuntimeResolver.resolve(
       server: server,
@@ -299,12 +363,6 @@ class HubController extends ChangeNotifier {
     _notify();
   }
 
-  void _onWebDavChanged() => _notify();
-
-  void _onHubConfigurationChanged() => _notify();
-
-  void _onAntigravityPluginsChanged() => _notify();
-
   void _onSkillSyncChanged() {
     if (_disposed) return;
     final status = skillSync.status;
@@ -312,15 +370,8 @@ class HubController extends ChangeNotifier {
         _skillSyncStatus == SkillSyncStatus.syncing &&
         status != SkillSyncStatus.syncing;
     _skillSyncStatus = status;
-    notifyListeners();
     if (finished) unawaited(refreshCursorItemCounts());
   }
-
-  void _onAutoConfigBackupChanged() => _notify();
-
-  void _onChangeDiffChanged() => _notify();
-
-  void _onOperationLogsChanged() => _notify();
 
   Future<void> load() async {
     _loading = true;
@@ -334,9 +385,9 @@ class HubController extends ChangeNotifier {
         _packageSyncStates.load(),
         syncAttempts.load(),
         webDavSync.loadPendingTombstones(),
+        antigravityPlugins.initialize(),
       ]);
       webDavConfig = loaded[1] as WebDavConfig;
-      _servers = loaded[2] as List<McpServerEntry>;
       webDavSync.hydrateCatalogUploadedAt(
         _packageVersions.get(PackageVersionStore.catalogKey),
       );
@@ -344,32 +395,40 @@ class HubController extends ChangeNotifier {
       antigravityPlugins.hydrateUploadedAt(
         _packageVersions.get(PackageVersionStore.antigravityPluginsKey),
       );
-      await antigravityPlugins.initialize();
       await webDavSync.seedCatalogUploadedAtIfMissing();
-      await _ensureBuiltInHubMcp();
-      await _repairInvalidWorkingDirectories();
-      await _migrateAutoStartForEnabledServers();
-      await _refreshGitManagedFlags();
-      await refreshCursorItemCounts(notify: false, refreshPlugins: false);
+      await _withCatalogLock(() async {
+        _setServers(loaded[2] as List<McpServerEntry>);
+        await _ensureBuiltInHubMcp();
+        await _repairInvalidWorkingDirectories();
+        await _migrateAutoStartForEnabledServers();
+        await _refreshGitManagedFlags();
+      });
       _loading = false;
       _notify();
       if (_disposed || _shuttingDown) return;
-      await refreshClientStatus();
-      if (_disposed || _shuttingDown) return;
-      await _syncHubMcpHost();
-      if (_disposed || _shuttingDown) return;
-      await autoStartEnabledServers();
-      if (_disposed || _shuttingDown) return;
-      await autoConfigBackup.initialize();
-      if (_disposed || _shuttingDown) return;
+
+      final clientAndHostTask = () async {
+        await _syncHubMcpHost();
+        if (_disposed || _shuttingDown) return;
+        await refreshClientStatus();
+        if (_disposed || _shuttingDown) return;
+        await _refreshConfiguredClientsForHubTokenRotation();
+      }();
+
       unawaited(_exportPlatformFormats());
-      unawaited(changeDiff.refreshUncommittedBadge());
+      changeDiff.scheduleUncommittedBadgeRefresh();
       if (webDavConfig.enabled &&
           webDavConfig.autoPull &&
           webDavConfig.isConfigured) {
         unawaited(webDavSync.mergeNow(automatic: true));
       }
-      await webDavSync.startPolling();
+
+      await Future.wait([
+        clientAndHostTask,
+        autoStartEnabledServers(),
+        autoConfigBackup.initialize(),
+        webDavSync.startPolling(),
+      ]);
     } catch (error) {
       _lastMessage = tr(
         '启动加载失败：$error',
@@ -386,19 +445,21 @@ class HubController extends ChangeNotifier {
 
   /// 旧目录里「已启用但 autoStart=false」会导致不启动；迁移为一致标记。
   Future<void> _migrateAutoStartForEnabledServers() async {
-    var changed = false;
-    final next = <McpServerEntry>[];
-    for (final server in _servers) {
-      if (server.shouldAutoStartByHub && !server.autoStart) {
-        changed = true;
-        next.add(server.copyWith(autoStart: true));
-      } else {
-        next.add(server);
+    await _withCatalogLock(() async {
+      var changed = false;
+      final next = <McpServerEntry>[];
+      for (final server in _servers) {
+        if (server.shouldAutoStartByHub && !server.autoStart) {
+          changed = true;
+          next.add(server.copyWith(autoStart: true));
+        } else {
+          next.add(server);
+        }
       }
-    }
-    if (!changed) return;
-    _servers = next;
-    await _persist(scheduleRemote: false);
+      if (!changed) return;
+      _setServers(next);
+      await _persist(scheduleRemote: false);
+    });
   }
 
   Future<void> _refreshGitManagedFlags() async {
@@ -416,68 +477,74 @@ class HubController extends ChangeNotifier {
   /// 客户端会直接使用目录中的 cwd；失效目录会令 Windows 无法创建 stdio
   /// 进程。优先回退到已存在的本地仓库，否则清空 cwd 让客户端继承自身目录。
   Future<bool> _repairInvalidWorkingDirectories({bool persist = true}) async {
-    var changed = false;
-    final next = <McpServerEntry>[];
-    for (final server in _servers) {
-      final configured = server.cwd;
-      if (configured == null || configured.trim().isEmpty) {
-        next.add(server);
-        continue;
+    return _withCatalogLock(() async {
+      var changed = false;
+      final next = <McpServerEntry>[];
+      for (final server in _servers) {
+        final configured = server.cwd;
+        if (configured == null || configured.trim().isEmpty) {
+          next.add(server);
+          continue;
+        }
+        final resolved = await _processManager.resolveWorkingDirectory(server);
+        if (resolved == configured) {
+          next.add(server);
+          continue;
+        }
+        changed = true;
+        next.add(
+          resolved == null
+              ? server.copyWith(clearCwd: true)
+              : server.copyWith(cwd: resolved),
+        );
       }
-      final resolved = await _processManager.resolveWorkingDirectory(server);
-      if (resolved == configured) {
-        next.add(server);
-        continue;
+      if (!changed) return false;
+      _setServers(next);
+      if (persist) {
+        await _persist(scheduleRemote: false);
       }
-      changed = true;
-      next.add(
-        resolved == null
-            ? server.copyWith(clearCwd: true)
-            : server.copyWith(cwd: resolved),
-      );
-    }
-    if (!changed) return false;
-    _servers = next;
-    if (persist) {
-      await _persist(scheduleRemote: false);
-    }
-    return true;
+      return true;
+    });
   }
 
   Future<void> _applySyncDocument(CatalogSyncDocument doc) async {
-    final prevExec = {
-      for (final s in _servers)
-        s.id: (
-          transport: s.transport,
-          command: s.command,
-          args: List<String>.from(s.args),
-          url: s.url,
-          enabled: s.enabled,
-        ),
-    };
-    _servers = CatalogSyncMapper.applyDocument(local: _servers, doc: doc);
-    await _ensureBuiltInHubMcp(persist: false);
-    await _repairInvalidWorkingDirectories();
-    await _catalogStore.save(_servers);
-    await _refreshGitManagedFlags();
-    final changedExecIds = <String>{};
-    for (final s in _servers) {
-      if (s.builtIn || !s.shouldAutoStartByHub) continue;
-      final prev = prevExec[s.id];
-      if (prev == null) {
-        changedExecIds.add(s.id);
-        continue;
+    final outcome = await _withCatalogLock(() async {
+      final prevExec = {
+        for (final s in _servers)
+          s.id: (
+            transport: s.transport,
+            command: s.command,
+            args: List<String>.from(s.args),
+            url: s.url,
+            enabled: s.enabled,
+          ),
+      };
+      _setServers(CatalogSyncMapper.applyDocument(local: _servers, doc: doc));
+      await _ensureBuiltInHubMcp(persist: false);
+      await _repairInvalidWorkingDirectories(persist: false);
+      await _catalogStore.save(_servers);
+      await _refreshGitManagedFlags();
+      final changedExecIds = <String>{};
+      for (final s in _servers) {
+        if (s.builtIn || !s.shouldAutoStartByHub) continue;
+        final prev = prevExec[s.id];
+        if (prev == null) {
+          changedExecIds.add(s.id);
+          continue;
+        }
+        if (prev.transport != s.transport ||
+            prev.command != s.command ||
+            prev.url != s.url ||
+            !listEquals(prev.args, s.args)) {
+          changedExecIds.add(s.id);
+        }
       }
-      if (prev.transport != s.transport ||
-          prev.command != s.command ||
-          prev.url != s.url ||
-          !listEquals(prev.args, s.args)) {
-        changedExecIds.add(s.id);
-      }
-    }
+      return changedExecIds;
+    });
+    final changedExecIds = outcome;
     final isAutoPull = webDavSync.isAutomaticPullInFlight;
     if (isAutoPull && changedExecIds.isNotEmpty) {
-      final joined = changedExecIds.join('、');
+      final joined = changedExecIds.join(tr('、', ', '));
       _lastMessage = tr(
         '已从 WebDAV 合并清单（共 ${doc.servers.length} 个 MCP）；'
             '以下服务的命令或端点已变更，自动同步未重启它们，请核对后手动重启：$joined',
@@ -503,53 +570,68 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> _ensureBuiltInHubMcp({bool persist = true}) async {
-    final index = _servers.indexWhere((s) => s.id == HubMcpConstants.serverKey);
-    final builtIn = McpServerEntry(
-      id: HubMcpConstants.serverKey,
-      name: AppBrand.displayName,
-      transport: McpTransport.http,
-      url: hubEndpointUrl,
-      enabled: true,
-      builtIn: true,
-      notes: tr(
-        '内置：通过 AI 管理当前 Hub（添加仓库、启停服务、配置客户端等）',
-        'Built-in: use AI to manage this Hub (add repositories, toggle services, configure clients, and more)',
-      ),
-      updatedAt: DateTime.now().millisecondsSinceEpoch,
-    );
+    await _withCatalogLock(() async {
+      final index = _servers.indexWhere(
+        (s) => s.id == HubMcpConstants.serverKey,
+      );
+      final builtIn = McpServerEntry(
+        id: HubMcpConstants.serverKey,
+        name: AppBrand.displayName,
+        transport: McpTransport.http,
+        url: hubEndpointUrl,
+        enabled: true,
+        builtIn: true,
+        notes: tr(
+          '内置：通过 AI 管理当前 Hub（添加仓库、启停服务、配置客户端等）',
+          'Built-in: use AI to manage this Hub (add repositories, toggle services, configure clients, and more)',
+        ),
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+      );
 
-    var changed = false;
-    if (index < 0) {
-      _servers = [builtIn, ..._servers];
-      changed = true;
-    } else {
-      final existing = _servers[index];
-      if (existing.name != AppBrand.displayName ||
-          existing.transport != McpTransport.http ||
-          existing.url != hubEndpointUrl ||
-          !existing.builtIn ||
-          existing.notes != builtIn.notes) {
-        _servers = [..._servers];
-        _servers[index] = existing.copyWith(
-          name: AppBrand.displayName,
-          transport: McpTransport.http,
-          url: hubEndpointUrl,
-          builtIn: true,
-          notes: builtIn.notes,
-        );
+      var changed = false;
+      if (index < 0) {
+        _setServers([builtIn, ..._servers]);
         changed = true;
+      } else {
+        final existing = _servers[index];
+        if (existing.name != AppBrand.displayName ||
+            existing.transport != McpTransport.http ||
+            existing.url != hubEndpointUrl ||
+            !existing.builtIn ||
+            existing.notes != builtIn.notes) {
+          final next = [..._servers];
+          next[index] = existing.copyWith(
+            name: AppBrand.displayName,
+            transport: McpTransport.http,
+            url: hubEndpointUrl,
+            builtIn: true,
+            notes: builtIn.notes,
+          );
+          _setServers(next);
+          changed = true;
+        }
       }
-    }
-    if (persist && changed) await _persist(scheduleRemote: false);
+      if (persist && changed) await _persist(scheduleRemote: false);
+    });
   }
 
   void _syncBuiltInUrl() {
     final index = _servers.indexWhere((s) => s.id == HubMcpConstants.serverKey);
     if (index < 0) return;
     if (_servers[index].url == hubEndpointUrl) return;
-    _servers = [..._servers];
-    _servers[index] = _servers[index].copyWith(url: hubEndpointUrl);
-    unawaited(_persist(scheduleRemote: false));
+    unawaited(
+      _withCatalogLock(() async {
+        if (_disposed) return;
+        final idx = _servers.indexWhere(
+          (s) => s.id == HubMcpConstants.serverKey,
+        );
+        if (idx < 0 || _servers[idx].url == hubEndpointUrl) return;
+        final next = [..._servers];
+        next[idx] = next[idx].copyWith(url: hubEndpointUrl);
+        _setServers(next);
+        await _persist(scheduleRemote: false);
+      }),
+    );
     unawaited(refreshClientStatus());
   }
 
@@ -564,22 +646,64 @@ class HubController extends ChangeNotifier {
     await hubMcpHost.syncWithSettings(enabled: hub?.enabled ?? true);
   }
 
+  Future<void> _refreshConfiguredClientsForHubTokenRotation() async {
+    final token = hubMcpHost.authToken;
+    if (!hubMcpHost.isRunning || token == null || token.isEmpty) return;
+    if (_disposed || _shuttingDown) return;
+    final removeIds = webDavSync.tombstones.keys.toSet();
+    final extraHeaders = _hubClientExtraHeaders;
+    var refreshedAny = false;
+    for (final platform in AgentPlatforms.mcpConfigurable) {
+      final report = _clientAlignReports[platform.id];
+      if (report == null) continue;
+      if (report.status == McpClientAlignStatus.fileMissing ||
+          report.status == McpClientAlignStatus.platformUnsupported ||
+          report.status == McpClientAlignStatus.pathUnresolved ||
+          report.status == McpClientAlignStatus.parseError) {
+        continue;
+      }
+      final hasHubMcp = !report.missingServerIds.contains(
+        HubMcpConstants.serverKey,
+      );
+      final hasHeaderDiff = report.fieldDiffs.any(
+        (d) =>
+            d.serverId == HubMcpConstants.serverKey &&
+            (d.field == 'headers' || d.field == 'http_headers'),
+      );
+      if (hasHubMcp && hasHeaderDiff) {
+        await McpClientConfigurator.configure(
+          platform.id,
+          servers: _servers,
+          removeIds: removeIds,
+          extraHeadersByServerId: extraHeaders,
+        );
+        refreshedAny = true;
+      }
+    }
+    if (refreshedAny && !_disposed && !_shuttingDown) {
+      await refreshClientStatus();
+    }
+  }
+
   Future<void> refreshClientStatus() async {
     for (final platform in AgentPlatforms.mcpConfigurable) {
       _clientAlignReports[platform.id] = null;
     }
     _notify();
+    final extraHeaders = _hubClientExtraHeaders;
     final results = await Future.wait([
       for (final platform in AgentPlatforms.mcpConfigurable)
         McpClientConfigurator.diagnoseAll(
           platform.id,
           servers: _servers,
+          extraHeadersByServerId: extraHeaders,
         ).then((report) => MapEntry(platform.id, report)),
     ]);
     if (_disposed) return;
     for (final entry in results) {
       _clientAlignReports[entry.key] = entry.value;
     }
+    _notify();
     await refreshCursorItemCounts(refreshPlugins: false);
   }
 
@@ -589,17 +713,22 @@ class HubController extends ChangeNotifier {
     bool refreshPlugins = true,
   }) async {
     if (_disposed) return;
+    var changed = false;
     try {
-      cursorItemCounts = await _cursorItemCounter.load();
+      final nextCounts = await _cursorItemCounter.load();
+      if (nextCounts != cursorItemCounts) {
+        cursorItemCounts = nextCounts;
+        changed = true;
+      }
     } catch (_) {}
     if (refreshPlugins) {
       await antigravityPlugins.refreshLocalPlugins(notify: false);
     }
     if (_disposed) return;
-    if (notify) {
+    if (notify && changed) {
       notifyListeners();
       if (!_loading) {
-        unawaited(changeDiff.refreshUncommittedBadge());
+        changeDiff.scheduleUncommittedBadgeRefresh();
       }
     }
   }
@@ -610,7 +739,9 @@ class HubController extends ChangeNotifier {
     if (_shuttingDown) return;
     final eligible = [
       for (final server in _servers)
-        if (!excludeIds.contains(server.id) && server.shouldAutoStartByHub)
+        if (!excludeIds.contains(server.id) &&
+            server.shouldAutoStartByHub &&
+            !isNeedsClone(server))
           server,
     ];
     if (eligible.isNotEmpty) {
@@ -622,24 +753,29 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> setEnabled(String id, bool enabled) async {
-    final index = _servers.indexWhere((s) => s.id == id);
-    if (index < 0) return;
-    _servers = [..._servers];
-    // 开/关不 bump updatedAt，避免 WebDAV 把本机开关当成清单变更
-    final current = _servers[index];
-    _servers[index] = current.copyWith(
-      enabled: enabled,
-      // 启用可拉起的 MCP 时同步标记，便于列表展示「自动」
-      autoStart: enabled && current.canHubStartProcess
-          ? true
-          : current.autoStart,
-    );
-    await _persist(scheduleRemote: false);
-    if (id == HubMcpConstants.serverKey) {
+    final updated = await _withCatalogLock(() async {
+      final index = _servers.indexWhere((s) => s.id == id);
+      if (index < 0) return null;
+      final next = [..._servers];
+      // 开/关不 bump updatedAt，避免 WebDAV 把本机开关当成清单变更
+      final current = next[index];
+      next[index] = current.copyWith(
+        enabled: enabled,
+        // 启用可拉起的 MCP 时同步标记，便于列表展示「自动」
+        autoStart: enabled && current.canHubStartProcess
+            ? true
+            : current.autoStart,
+      );
+      _setServers(next);
+      await _persist(scheduleRemote: false);
+      return next[index];
+    });
+    if (updated == null) return;
+    if (id.toLowerCase() == HubMcpConstants.serverKey.toLowerCase()) {
       await _syncHubMcpHost();
-    } else if (_servers[index].canHubStartProcess) {
-      if (enabled && _servers[index].shouldAutoStartByHub) {
-        await _processManager.start(_servers[index]);
+    } else if (updated.canHubStartProcess) {
+      if (enabled && updated.shouldAutoStartByHub && !isNeedsClone(updated)) {
+        await _processManager.start(updated);
       } else if (!enabled) {
         await _processManager.stop(id);
       }
@@ -686,7 +822,12 @@ class HubController extends ChangeNotifier {
     final fromUrl = RepoName.fromGitUrl(repoUrl);
     final resolvedName = name.trim().isNotEmpty ? name.trim() : (fromUrl ?? '');
     final id = _slug(resolvedName.isNotEmpty ? resolvedName : fromUrl ?? '');
-    if (id == HubMcpConstants.serverKey) {
+    if (!RepoName.isValidServerId(id)) {
+      throw StateError(
+        tr('非法的 MCP 名称或 ID：$id', 'Invalid MCP name or ID: $id'),
+      );
+    }
+    if (id.toLowerCase() == HubMcpConstants.serverKey.toLowerCase()) {
       throw StateError(
         tr(
           '不可使用保留名称：${HubMcpConstants.serverKey}',
@@ -694,98 +835,113 @@ class HubController extends ChangeNotifier {
         ),
       );
     }
-
-    String? localPath;
-    final root = McpPaths.serversRoot;
-    if (root != null) {
-      localPath = p.join(root, id);
+    if (serverById(id) != null || _addingServerIds.contains(id)) {
+      throw StateError(
+        tr('已存在同名 MCP：$id', 'An MCP with the same name already exists: $id'),
+      );
     }
 
-    if (cloneRepo && repoUrl != null && repoUrl.trim().isNotEmpty) {
-      final result = await _repoService.clone(id: id, repoUrl: repoUrl.trim());
-      _lastMessage = result.message;
-      if (!result.ok) {
-        notifyListeners();
-        await _logRecorder.record(
-          category: OperationLogCategory.mcp,
-          action: tr('添加 MCP', 'Add MCP'),
-          target: resolvedName.isNotEmpty ? resolvedName : id,
-          ok: false,
-          message: result.message,
-        );
-        throw StateError(result.message);
+    _addingServerIds.add(id);
+    try {
+      String? localPath;
+      final root = McpPaths.serversRoot;
+      if (root != null) {
+        localPath = p.join(root, id);
       }
-      localPath = result.localPath ?? localPath;
-      if (localPath != null && localPath.isNotEmpty) {
-        final postPull = await McpRepoPostPull.apply(localPath: localPath);
-        if (!postPull.ok) {
-          _lastMessage = McpRepoService.joinMessages([
-            result.message,
-            postPull.message,
-          ]);
+
+      if (cloneRepo && repoUrl != null && repoUrl.trim().isNotEmpty) {
+        final result = await _repoService.clone(id: id, repoUrl: repoUrl.trim());
+        _lastMessage = result.message;
+        if (!result.ok) {
           notifyListeners();
           await _logRecorder.record(
             category: OperationLogCategory.mcp,
             action: tr('添加 MCP', 'Add MCP'),
             target: resolvedName.isNotEmpty ? resolvedName : id,
             ok: false,
-            message: _lastMessage!,
+            message: result.message,
           );
-          throw StateError(postPull.message);
+          throw StateError(result.message);
         }
-        _lastMessage = McpRepoService.joinMessages([
-          result.message,
-          postPull.message,
-        ]);
+        localPath = result.localPath ?? localPath;
+        if (localPath != null && localPath.isNotEmpty) {
+          final postPull = await McpRepoPostPull.apply(localPath: localPath);
+          if (!postPull.ok) {
+            _lastMessage = McpRepoService.joinMessages([
+              result.message,
+              postPull.message,
+            ]);
+            notifyListeners();
+            await _logRecorder.record(
+              category: OperationLogCategory.mcp,
+              action: tr('添加 MCP', 'Add MCP'),
+              target: resolvedName.isNotEmpty ? resolvedName : id,
+              ok: false,
+              message: _lastMessage!,
+            );
+            throw StateError(postPull.message);
+          }
+          _lastMessage = McpRepoService.joinMessages([
+            result.message,
+            postPull.message,
+          ]);
+        }
       }
-    }
 
-    final trimmedCommand = command?.trim();
-    final resolvedCommand = (trimmedCommand == null || trimmedCommand.isEmpty)
-        ? null
-        : trimmedCommand;
-    // 有启动命令的 MCP 默认自动启动。
-    final resolvedAutoStart = autoStart ?? (enabled && resolvedCommand != null);
+      final trimmedCommand = command?.trim();
+      final resolvedCommand = (trimmedCommand == null || trimmedCommand.isEmpty)
+          ? null
+          : trimmedCommand;
+      // 有启动命令的 MCP 默认自动启动。
+      final resolvedAutoStart =
+          autoStart ?? (enabled && resolvedCommand != null);
 
-    final entry = McpServerEntry(
-      id: id,
-      name: resolvedName.isNotEmpty ? resolvedName : id,
-      transport: transport,
-      repoUrl: repoUrl?.trim(),
-      localPath: localPath,
-      command: resolvedCommand,
-      args: args,
-      env: env,
-      cwd: cwd?.trim().isEmpty == true ? null : cwd?.trim(),
-      url: url?.trim(),
-      enabled: enabled,
-      autoStart: resolvedAutoStart,
-      updatedAt: DateTime.now().millisecondsSinceEpoch,
-    );
-
-    if (_servers.any((s) => s.id == entry.id)) {
-      throw StateError(
-        tr('已存在同名 MCP：$id', 'An MCP with the same name already exists: $id'),
+      final entry = McpServerEntry(
+        id: id,
+        name: resolvedName.isNotEmpty ? resolvedName : id,
+        transport: transport,
+        repoUrl: repoUrl?.trim(),
+        localPath: localPath,
+        command: resolvedCommand,
+        args: args,
+        env: env,
+        cwd: cwd?.trim().isEmpty == true ? null : cwd?.trim(),
+        url: url?.trim(),
+        enabled: enabled,
+        autoStart: resolvedAutoStart,
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
       );
-    }
 
-    _servers = [..._servers, entry];
-    await _persist();
-    await _refreshGitManagedFlags();
-    if (entry.shouldAutoStartByHub) {
-      await _processManager.start(entry);
+      await _withCatalogLock(() async {
+        if (serverById(entry.id) != null) {
+          throw StateError(
+            tr(
+              '已存在同名 MCP：$id',
+              'An MCP with the same name already exists: $id',
+            ),
+          );
+        }
+        _setServers([..._servers, entry]);
+        await _persist();
+        await _refreshGitManagedFlags();
+      });
+      if (entry.shouldAutoStartByHub) {
+        await _processManager.start(entry);
+      }
+      _lastMessage = tr('已添加 ${entry.name}', 'Added ${entry.name}');
+      notifyListeners();
+      await _logRecorder.record(
+        category: OperationLogCategory.mcp,
+        action: tr('添加 MCP', 'Add MCP'),
+        target: entry.name,
+        ok: true,
+        message: _lastMessage!,
+      );
+      await refreshClientStatus();
+      return entry.id;
+    } finally {
+      _addingServerIds.remove(id);
     }
-    _lastMessage = tr('已添加 ${entry.name}', 'Added ${entry.name}');
-    notifyListeners();
-    await _logRecorder.record(
-      category: OperationLogCategory.mcp,
-      action: tr('添加 MCP', 'Add MCP'),
-      target: entry.name,
-      ok: true,
-      message: _lastMessage!,
-    );
-    await refreshClientStatus();
-    return entry.id;
   }
 
   Future<void> updateServer(String id) async {
@@ -902,46 +1058,49 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> removeServer(String id) async {
-    if (id == HubMcpConstants.serverKey) {
+    if (id.toLowerCase() == HubMcpConstants.serverKey.toLowerCase()) {
       throw StateError(
         tr('内置 hubMCP 不可移除', 'Built-in hubMCP cannot be removed'),
       );
     }
-    McpServerEntry? server;
-    for (final s in _servers) {
-      if (s.id == id) {
-        server = s;
-        break;
+    final deleteMsg = await _withCatalogLock(() async {
+      McpServerEntry? server;
+      for (final s in _servers) {
+        if (s.id == id) {
+          server = s;
+          break;
+        }
       }
-    }
-    await _processManager.removeState(id);
+      await _processManager.removeState(id);
 
-    String? deleteMsg;
-    final path = server?.localPath;
-    if (path != null && path.isNotEmpty) {
-      final result = await _repoService.deleteLocal(localPath: path);
-      deleteMsg = result.message;
-      if (!result.ok) {
-        _lastMessage = tr(
-          '进程已停止，但删除本地目录失败：$deleteMsg',
-          'Process stopped, but deleting the local directory failed: $deleteMsg',
-        );
-        notifyListeners();
-        await _logRecorder.record(
-          category: OperationLogCategory.mcp,
-          action: tr('移除 MCP', 'Remove MCP'),
-          target: id,
-          ok: false,
-          message: _lastMessage!,
-        );
-        throw StateError(deleteMsg);
+      String? msg;
+      final path = server?.localPath;
+      if (path != null && path.isNotEmpty) {
+        final result = await _repoService.deleteLocal(localPath: path);
+        msg = result.message;
+        if (!result.ok) {
+          _lastMessage = tr(
+            '进程已停止，但删除本地目录失败：$msg',
+            'Process stopped, but deleting the local directory failed: $msg',
+          );
+          notifyListeners();
+          await _logRecorder.record(
+            category: OperationLogCategory.mcp,
+            action: tr('移除 MCP', 'Remove MCP'),
+            target: id,
+            ok: false,
+            message: _lastMessage!,
+          );
+          throw StateError(msg);
+        }
       }
-    }
 
-    await webDavSync.rememberTombstoneAndPersist(id);
-    _servers = _servers.where((s) => s.id != id).toList();
-    await _persist();
-    await _refreshGitManagedFlags();
+      await webDavSync.rememberTombstoneAndPersist(id);
+      _setServers(_servers.where((s) => s.id != id).toList());
+      await _persist();
+      await _refreshGitManagedFlags();
+      return msg;
+    });
     _lastMessage = deleteMsg == null
         ? tr('已移除 $id', 'Removed $id')
         : tr('已移除 $id；$deleteMsg', 'Removed $id; $deleteMsg');
@@ -957,7 +1116,7 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> startServer(String id) async {
-    if (id == HubMcpConstants.serverKey) {
+    if (id.toLowerCase() == HubMcpConstants.serverKey.toLowerCase()) {
       await hubMcpHost.start();
       _lastMessage = hubMcpHost.isRunning
           ? tr(
@@ -966,6 +1125,10 @@ class HubController extends ChangeNotifier {
             )
           : (hubMcpHost.lastError ?? tr('启动失败', 'Failed to start'));
       notifyListeners();
+      if (hubMcpHost.isRunning) {
+        await refreshClientStatus();
+        await _refreshConfiguredClientsForHubTokenRotation();
+      }
       await _logRecorder.record(
         category: OperationLogCategory.mcp,
         action: tr('启动 MCP 服务', 'Start MCP server'),
@@ -1004,7 +1167,7 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> stopServer(String id) async {
-    if (id == HubMcpConstants.serverKey) {
+    if (id.toLowerCase() == HubMcpConstants.serverKey.toLowerCase()) {
       await hubMcpHost.stop();
       _lastMessage = tr('hubMCP 已停止', 'hubMCP stopped');
       notifyListeners();
@@ -1036,6 +1199,7 @@ class HubController extends ChangeNotifier {
       platform,
       servers: _servers,
       removeIds: removeIds,
+      extraHeadersByServerId: _hubClientExtraHeaders,
     );
     _lastMessage = result.message;
     await _logRecorder.record(
@@ -1054,6 +1218,7 @@ class HubController extends ChangeNotifier {
   Future<McpConfigureResult> configureAllClients({bool log = true}) async {
     final sw = Stopwatch()..start();
     final removeIds = webDavSync.tombstones.keys.toSet();
+    final extraHeaders = _hubClientExtraHeaders;
     final results = <McpConfigureResult>[];
     for (final platform in AgentPlatforms.mcpConfigurable) {
       results.add(
@@ -1061,10 +1226,11 @@ class HubController extends ChangeNotifier {
           platform.id,
           servers: _servers,
           removeIds: removeIds,
+          extraHeadersByServerId: extraHeaders,
         ),
       );
     }
-    final message = results.map((r) => r.message).join('；');
+    final message = results.map((r) => r.message).join(tr('；', '; '));
     final ok = results.every((r) => r.ok);
     _lastMessage = message;
     if (log) {
@@ -1082,7 +1248,7 @@ class HubController extends ChangeNotifier {
     return McpConfigureResult(ok: ok, message: message);
   }
 
-  /// 从 Cursor / Codex / Open Code 配置导入 Hub 未登记的 MCP。
+  /// 从 Cursor / Codex / OpenCode 配置导入 Hub 未登记的 MCP。
   Future<McpClientImportResult> importMissingFromClients() async {
     final sw = Stopwatch()..start();
     final result = await McpClientConfigurator.importMissingServers(
@@ -1119,22 +1285,30 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> _mergeImportedServers(List<McpServerEntry> imported) async {
-    final existing = {for (final s in _servers) s.id: s};
-    final root = McpPaths.serversRoot;
-    for (final server in imported) {
-      if (existing.containsKey(server.id)) continue;
-      final localPath = root == null ? null : p.join(root, server.id);
-      final merged = server.copyWith(localPath: localPath);
-      _servers = [
-        ..._servers,
-        merged.canHubStartProcess && merged.enabled
-            ? merged.copyWith(autoStart: true)
-            : merged,
-      ];
-      existing[server.id] = server;
-    }
-    await _persist();
-    await _refreshGitManagedFlags();
+    await _withCatalogLock(() async {
+      final existing = {for (final s in _servers) s.id: s};
+      final root = McpPaths.serversRoot;
+      var next = List<McpServerEntry>.from(_servers);
+      var changed = false;
+      for (final server in imported) {
+        if (!RepoName.isValidServerId(server.id)) continue;
+        if (existing.containsKey(server.id)) continue;
+        final localPath = root == null ? null : p.join(root, server.id);
+        final merged = server.copyWith(localPath: localPath);
+        next.add(
+          merged.canHubStartProcess && merged.enabled
+              ? merged.copyWith(autoStart: true)
+              : merged,
+        );
+        existing[server.id] = server;
+        changed = true;
+      }
+      if (changed) {
+        _setServers(next);
+        await _persist();
+        await _refreshGitManagedFlags();
+      }
+    });
   }
 
   Future<bool> testWebDav(WebDavConfig config) =>
@@ -1196,7 +1370,7 @@ class HubController extends ChangeNotifier {
       message: _lastMessage!,
       durationMs: sw.elapsedMilliseconds,
     );
-    unawaited(changeDiff.refreshUncommittedBadge());
+    changeDiff.scheduleUncommittedBadgeRefresh();
     _notify();
   }
 
@@ -1320,7 +1494,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.pushResourceToWebDav(resource, target),
     );
     _lastMessage = result.message;
-    unawaited(changeDiff.refreshUncommittedBadge());
+    changeDiff.scheduleUncommittedBadgeRefresh();
     notifyListeners();
     return result;
   }
@@ -1352,7 +1526,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.pushResourceToAllTargets(resource),
     );
     _lastMessage = result.message;
-    unawaited(changeDiff.refreshUncommittedBadge());
+    changeDiff.scheduleUncommittedBadgeRefresh();
     notifyListeners();
     return result;
   }
@@ -1385,7 +1559,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.convertFromCursor(resource, target: target),
     );
     _lastMessage = result.message;
-    unawaited(changeDiff.refreshUncommittedBadge());
+    changeDiff.scheduleUncommittedBadgeRefresh();
     notifyListeners();
     return result;
   }
@@ -1401,12 +1575,12 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.convertResourceToAllTargets(resource),
     );
     _lastMessage = result.message;
-    unawaited(changeDiff.refreshUncommittedBadge());
+    changeDiff.scheduleUncommittedBadgeRefresh();
     notifyListeners();
     return result;
   }
 
-  /// 一键转换全部可转换资源（Cursor → Codex / Open Code）。
+  /// 一键转换全部可转换资源（Cursor → Codex / OpenCode）。
   Future<SkillSyncResult> convertAllResourcesFromCursor() async {
     final result = await _logRecorder.runSkillSyncLogged(
       category: OperationLogCategory.convert,
@@ -1415,7 +1589,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.convertAllFromCursor(),
     );
     _lastMessage = result.message;
-    unawaited(changeDiff.refreshUncommittedBadge());
+    changeDiff.scheduleUncommittedBadgeRefresh();
     notifyListeners();
     return result;
   }
@@ -1448,7 +1622,7 @@ class HubController extends ChangeNotifier {
       run: () => skillSync.pushAllResourcesToWebDav(),
     );
     _lastMessage = result.message;
-    unawaited(changeDiff.refreshUncommittedBadge());
+    changeDiff.scheduleUncommittedBadgeRefresh();
     notifyListeners();
     return result;
   }
@@ -1480,6 +1654,10 @@ class HubController extends ChangeNotifier {
     );
     _lastMessage = result.message;
     await refreshCursorItemCounts();
+    if (result.ok) {
+      changeDiff.scheduleUncommittedBadgeRefresh();
+    }
+    _notify();
     return result;
   }
 
@@ -1504,7 +1682,7 @@ class HubController extends ChangeNotifier {
         );
         final message = agy.message.isEmpty
             ? folders.message
-            : '${folders.message}；${agy.message}';
+            : '${folders.message}${tr('；', '; ')}${agy.message}';
         return SkillSyncResult(
           ok: folders.ok && agy.ok,
           deployedFiles: folders.deployedFiles + agy.deployedFiles,
@@ -1515,6 +1693,10 @@ class HubController extends ChangeNotifier {
     );
     _lastMessage = result.message;
     await refreshCursorItemCounts();
+    if (result.ok) {
+      changeDiff.scheduleUncommittedBadgeRefresh();
+    }
+    _notify();
     return result;
   }
 
@@ -1534,9 +1716,9 @@ class HubController extends ChangeNotifier {
     _lastMessage = res.message;
     if (res.ok) {
       await refreshCursorItemCounts();
-    } else {
-      notifyListeners();
+      changeDiff.scheduleUncommittedBadgeRefresh();
     }
+    _notify();
     return res;
   }
 
@@ -1599,7 +1781,7 @@ class HubController extends ChangeNotifier {
     }
 
     await refreshClientStatus();
-    unawaited(changeDiff.refreshUncommittedBadge());
+    changeDiff.scheduleUncommittedBadgeRefresh();
     _lastMessage = payload.result.message;
     notifyListeners();
     return payload.result;
@@ -1639,21 +1821,25 @@ class HubController extends ChangeNotifier {
 
   /// 用备份清单替换非内置 MCP，并按本机 servers 根目录重写 localPath。
   Future<void> _applyImportedServers(List<McpServerEntry> imported) async {
-    final hubIndex = _servers.indexWhere(
-      (s) => s.id == HubMcpConstants.serverKey,
-    );
-    final hub = hubIndex >= 0 ? _servers[hubIndex] : null;
-    final root = McpPaths.serversRoot;
-    _servers = [
-      ?hub,
-      for (final s in imported)
-        if (!s.builtIn && s.id != HubMcpConstants.serverKey)
-          s.copyWith(
-            localPath: root == null ? s.localPath : p.join(root, s.id),
-          ),
-    ];
-    await _ensureBuiltInHubMcp(persist: false);
-    await _persist();
+    await _withCatalogLock(() async {
+      final hubIndex = _servers.indexWhere(
+        (s) => s.id == HubMcpConstants.serverKey,
+      );
+      final hub = hubIndex >= 0 ? _servers[hubIndex] : null;
+      final root = McpPaths.serversRoot;
+      _setServers([
+        ?hub,
+        for (final s in imported)
+          if (!s.builtIn &&
+              s.id != HubMcpConstants.serverKey &&
+              RepoName.isValidServerId(s.id))
+            s.copyWith(
+              localPath: root == null ? s.localPath : p.join(root, s.id),
+            ),
+      ]);
+      await _ensureBuiltInHubMcp(persist: false);
+      await _persist();
+    });
   }
 
   Future<void> _exportPlatformFormats() async {
@@ -1672,23 +1858,25 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> saveLocalVariable(String id, String key, String value) async {
-    final s = _servers.firstWhere((s) => s.id == id);
-    if (value.isEmpty ||
-        !s.requiredEnvNames.contains(key) ||
-        s.builtIn ||
-        isSyncBusy) {
-      throw StateError('Cannot update variable');
-    }
-    final next = [
-      for (final item in _servers)
-        if (item.id == id)
-          item.copyWith(env: {...item.env, key: value})
-        else
-          item,
-    ];
-    await _catalogStore.save(next);
-    _servers = next;
-    final updated = _servers.firstWhere((item) => item.id == id);
+    final updated = await _withCatalogLock(() async {
+      final s = _servers.firstWhere((s) => s.id == id);
+      if (value.isEmpty ||
+          !s.requiredEnvNames.contains(key) ||
+          s.builtIn ||
+          isSyncBusy) {
+        throw StateError(tr('无法更新环境变量', 'Cannot update variable'));
+      }
+      final next = [
+        for (final item in _servers)
+          if (item.id == id)
+            item.copyWith(env: {...item.env, key: value})
+          else
+            item,
+      ];
+      _setServers(next);
+      await _catalogStore.save(_servers);
+      return _servers.firstWhere((item) => item.id == id);
+    });
     if (updated.canHubStartProcess &&
         _processManager.stateFor(id).status == McpProcessStatus.running) {
       await _processManager.start(updated);
@@ -1713,6 +1901,227 @@ class HubController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<({bool ok, String message})> cloneServer(String id) {
+    return _withCatalogLock(() async {
+      final index = _servers.indexWhere((s) => s.id == id);
+      if (index < 0) {
+        return (ok: false, message: tr('未找到 MCP：$id', 'MCP not found: $id'));
+      }
+      final server = _servers[index];
+      if (server.builtIn) {
+        return (
+          ok: false,
+          message: tr('内置 hubMCP 无需克隆', 'Built-in hubMCP does not need cloning'),
+        );
+      }
+      final repoUrl = server.repoUrl?.trim() ?? '';
+      if (repoUrl.isEmpty) {
+        return (
+          ok: false,
+          message: tr('该 MCP 未配置 Git 仓库地址', 'This MCP has no Git repository URL'),
+        );
+      }
+
+      final sw = Stopwatch()..start();
+      final result = await _repoService.clone(id: server.id, repoUrl: repoUrl);
+      if (!result.ok) {
+        _lastMessage = result.message;
+        _notify();
+        await _logRecorder.record(
+          category: OperationLogCategory.mcp,
+          action: tr('克隆 MCP 仓库', 'Clone MCP repository'),
+          target: server.name,
+          ok: false,
+          message: result.message,
+          durationMs: sw.elapsedMilliseconds,
+        );
+        return (ok: false, message: result.message);
+      }
+
+      final root = McpPaths.serversRoot;
+      final localPath =
+          result.localPath ??
+          server.localPath ??
+          (root == null ? null : p.join(root, server.id));
+      final next = [..._servers];
+      final updatedServer = server.copyWith(localPath: localPath);
+      next[index] = updatedServer;
+      _setServers(next);
+      await _persist(scheduleRemote: false);
+      await _refreshGitManagedFlags();
+
+      var message = result.message;
+      if (localPath != null && localPath.isNotEmpty) {
+        final postPull = await McpRepoPostPull.apply(localPath: localPath);
+        message = McpRepoService.joinMessages([result.message, postPull.message]);
+        if (!postPull.ok) {
+          _lastMessage = message;
+          _notify();
+          await _logRecorder.record(
+            category: OperationLogCategory.mcp,
+            action: tr('克隆 MCP 仓库', 'Clone MCP repository'),
+            target: server.name,
+            ok: false,
+            message: message,
+            durationMs: sw.elapsedMilliseconds,
+          );
+          return (ok: false, message: message);
+        }
+      }
+
+      if (updatedServer.shouldAutoStartByHub && !isNeedsClone(updatedServer)) {
+        await _processManager.start(updatedServer);
+      }
+
+      _lastMessage = message;
+      _notify();
+      await _logRecorder.record(
+        category: OperationLogCategory.mcp,
+        action: tr('克隆 MCP 仓库', 'Clone MCP repository'),
+        target: server.name,
+        ok: true,
+        message: message,
+        durationMs: sw.elapsedMilliseconds,
+      );
+      await refreshClientStatus();
+      return (ok: true, message: message);
+    });
+  }
+
+  Future<({bool ok, String message, int cloned, int failed})>
+  cloneMissingRepos() {
+    return _withCatalogLock(() async {
+      await _refreshGitManagedFlags();
+      final missingIds = [
+        for (final server in _servers)
+          if (isNeedsClone(server)) server.id,
+      ];
+      if (missingIds.isEmpty) {
+        final msg = tr(
+          '没有待克隆的 Git MCP 仓库',
+          'No missing Git MCP repositories to clone',
+        );
+        _lastMessage = msg;
+        _notify();
+        return (ok: true, message: msg, cloned: 0, failed: 0);
+      }
+
+      var cloned = 0;
+      var failed = 0;
+      for (final id in missingIds) {
+        final res = await cloneServer(id);
+        if (res.ok) {
+          cloned++;
+        } else {
+          failed++;
+        }
+      }
+      final msg = failed == 0
+          ? tr('已克隆 $cloned 个缺失的 MCP 仓库', 'Cloned $cloned missing MCP repositories')
+          : tr(
+              '克隆完成：成功 $cloned 个，失败 $failed 个',
+              'Clone finished: $cloned succeeded, $failed failed',
+            );
+      _lastMessage = msg;
+      _notify();
+      return (ok: failed == 0, message: msg, cloned: cloned, failed: failed);
+    });
+  }
+
+  Future<void> editServer(McpServerEntry updated) async {
+    final outcome = await _withCatalogLock(() async {
+      final index = _servers.indexWhere((s) => s.id == updated.id);
+      if (index < 0) {
+        throw StateError(
+          tr('未找到 MCP：${updated.id}', 'MCP not found: ${updated.id}'),
+        );
+      }
+      final prev = _servers[index];
+      if (prev.builtIn) {
+        throw StateError(tr('内置 hubMCP 不支持编辑', 'Built-in hubMCP cannot be edited'));
+      }
+      final trimmedCmd = updated.command?.trim();
+      final resolvedCmd =
+          (trimmedCmd == null || trimmedCmd.isEmpty) ? null : trimmedCmd;
+      final trimmedCwd = updated.cwd?.trim();
+      final resolvedCwd =
+          (trimmedCwd == null || trimmedCwd.isEmpty) ? null : trimmedCwd;
+      final trimmedUrl = updated.url?.trim();
+      final resolvedUrl =
+          (trimmedUrl == null || trimmedUrl.isEmpty) ? null : trimmedUrl;
+      final trimmedNotes = updated.notes?.trim();
+      final resolvedNotes =
+          (trimmedNotes == null || trimmedNotes.isEmpty) ? null : trimmedNotes;
+      final trimmedRepo = updated.repoUrl?.trim();
+      final resolvedRepo =
+          (trimmedRepo == null || trimmedRepo.isEmpty) ? null : trimmedRepo;
+
+      final normalized = McpServerEntry(
+        id: prev.id,
+        name: updated.name.trim().isEmpty ? prev.name : updated.name.trim(),
+        transport: updated.transport,
+        repoUrl: resolvedRepo,
+        localPath: updated.localPath ?? prev.localPath,
+        command: resolvedCmd,
+        args: List<String>.from(updated.args),
+        env: Map<String, String>.from(updated.env),
+        envNames: List<String>.from(updated.envNames),
+        cwd: resolvedCwd,
+        url: resolvedUrl,
+        enabled: updated.enabled,
+        autoStart: updated.autoStart,
+        builtIn: prev.builtIn,
+        notes: resolvedNotes,
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+      );
+
+      final execChanged =
+          prev.transport != normalized.transport ||
+          prev.command != normalized.command ||
+          !listEquals(prev.args, normalized.args) ||
+          prev.cwd != normalized.cwd ||
+          !mapEquals(prev.env, normalized.env) ||
+          prev.url != normalized.url;
+
+      final next = [..._servers];
+      next[index] = normalized;
+      _setServers(next);
+      await _persist();
+      await _refreshGitManagedFlags();
+      return (prev: prev, next: normalized, execChanged: execChanged);
+    });
+
+    final prev = outcome.prev;
+    final normalized = outcome.next;
+    final status = _processManager.stateFor(prev.id).status;
+    final wasRunning =
+        status == McpProcessStatus.running ||
+        status == McpProcessStatus.starting;
+    if (wasRunning) {
+      if (!normalized.shouldAutoStartByHub || isNeedsClone(normalized)) {
+        await _processManager.stop(prev.id);
+      } else if (outcome.execChanged) {
+        await _processManager.start(normalized);
+      }
+    } else if (normalized.shouldAutoStartByHub &&
+        !isNeedsClone(normalized) &&
+        (!prev.enabled ||
+            (status == McpProcessStatus.error && outcome.execChanged))) {
+      await _processManager.start(normalized);
+    }
+
+    _lastMessage = tr('已更新 ${normalized.name}', 'Updated ${normalized.name}');
+    _notify();
+    await _logRecorder.record(
+      category: OperationLogCategory.mcp,
+      action: tr('编辑 MCP', 'Edit MCP'),
+      target: normalized.name,
+      ok: true,
+      message: _lastMessage!,
+    );
+    await refreshClientStatus();
+  }
+
   /// 应用退出前优雅停止轮询、内置 hubMCP 与所有托管子进程树。
   Future<void> shutdown() async {
     if (_shuttingDown) return;
@@ -1725,7 +2134,7 @@ class HubController extends ChangeNotifier {
     await _catalogStore.save(_servers);
     if (scheduleRemote) webDavSync.schedulePush();
     if (!_loading) {
-      unawaited(changeDiff.refreshUncommittedBadge());
+      changeDiff.scheduleUncommittedBadgeRefresh();
     }
   }
 
@@ -1739,15 +2148,9 @@ class HubController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _processManager.onStateChanged = null;
-    operationLogs.removeListener(_onOperationLogsChanged);
     if (_ownsOperationLogs) operationLogs.dispose();
     hubMcpHost.removeListener(_onHostChanged);
-    webDavSync.removeListener(_onWebDavChanged);
     skillSync.removeListener(_onSkillSyncChanged);
-    antigravityPlugins.removeListener(_onAntigravityPluginsChanged);
-    hubConfiguration.removeListener(_onHubConfigurationChanged);
-    autoConfigBackup.removeListener(_onAutoConfigBackupChanged);
-    changeDiff.removeListener(_onChangeDiffChanged);
     hubMcpHost.dispose();
     webDavSync.dispose();
     skillSync.dispose();
@@ -1755,7 +2158,8 @@ class HubController extends ChangeNotifier {
     hubConfiguration.dispose();
     autoConfigBackup.dispose();
     changeDiff.dispose();
-    _processManager.stopAll();
+    syncAttempts.dispose();
+    unawaited(_processManager.dispose());
     super.dispose();
   }
 }

@@ -169,20 +169,26 @@ class PortableSync {
             final mode = await tray();
             if (appearance != null || mode == 'tray' || mode == 'off') {
               final old = appearance == null ? await read(path) : null;
+              final oldAppearance = old?['appearance'];
               await write(path, {
                 'appearance': TraySettings.clean(
-                  appearance ?? old?['appearance'] ?? {},
+                  appearance ??
+                      (oldAppearance is Map
+                          ? oldAppearance
+                          : const <String, dynamic>{}),
                 ),
                 if (mode == 'tray' || mode == 'off') 'tray': mode == 'tray',
               });
             }
           } else {
             final data = await read(path);
-            if (data?['appearance'] is Map) {
-              await writeAppearance(TraySettings.clean(data!['appearance']));
+            final remoteAppearance = data?['appearance'];
+            if (remoteAppearance is Map) {
+              await writeAppearance(TraySettings.clean(remoteAppearance));
             }
-            if (data?['tray'] is bool) {
-              final mode = await tray(apply: data!['tray']);
+            final traySetting = data?['tray'];
+            if (traySetting is bool) {
+              final mode = await tray(apply: traySetting);
               if (mode == 'removed') {
                 notes.add(tr('已关闭 Hub 托盘登录启动', 'Hub tray startup disabled'));
               }

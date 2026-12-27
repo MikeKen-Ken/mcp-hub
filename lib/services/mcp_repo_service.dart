@@ -7,6 +7,7 @@ import '../common/app_locale.dart';
 import '../common/process_runner.dart';
 import 'mcp_paths.dart';
 import 'mcp_repo_post_pull.dart';
+import 'repo_name.dart';
 
 class McpRepoCloneResult {
   const McpRepoCloneResult({
@@ -31,6 +32,22 @@ class McpRepoService {
     required String id,
     required String repoUrl,
   }) async {
+    if (!RepoName.isValidServerId(id)) {
+      return McpRepoCloneResult(
+        ok: false,
+        message: tr('非法的 MCP ID：$id', 'Invalid MCP ID: $id'),
+      );
+    }
+    final trimmedUrl = repoUrl.trim();
+    if (!RepoName.isValidRepoUrl(trimmedUrl)) {
+      return McpRepoCloneResult(
+        ok: false,
+        message: tr(
+          '不受支持的仓库地址：$repoUrl',
+          'Unsupported repository URL: $repoUrl',
+        ),
+      );
+    }
     final root = McpPaths.serversRoot;
     if (root == null) {
       return McpRepoCloneResult(
@@ -43,6 +60,25 @@ class McpRepoService {
     }
 
     final target = p.join(root, id);
+    if (!_isUnderServersRoot(target)) {
+      return McpRepoCloneResult(
+        ok: false,
+        message: tr(
+          '目标路径超出 Hub servers 根目录：$target',
+          'Target path escapes Hub servers root: $target',
+        ),
+      );
+    }
+    if (await FileSystemEntity.isLink(root) ||
+        await FileSystemEntity.isLink(target)) {
+      return McpRepoCloneResult(
+        ok: false,
+        message: tr(
+          '目标路径包含符号链接：$target',
+          'Target path contains a symbolic link: $target',
+        ),
+      );
+    }
     final dir = Directory(target);
     if (await Directory(p.join(target, '.git')).exists()) {
       return McpRepoCloneResult(
@@ -59,7 +95,7 @@ class McpRepoService {
     final ({int exitCode, String stdout, String stderr}) result;
     try {
       result = await _runGit(
-        ['clone', '--', repoUrl, stagingPath],
+        ['clone', '--', trimmedUrl, stagingPath],
         timeout: const Duration(minutes: 3),
       );
     } on TimeoutException {
@@ -128,15 +164,9 @@ class McpRepoService {
   bool _isUnderServersRoot(String localPath) {
     final root = McpPaths.serversRoot;
     if (root == null) return false;
-    final normalizedRoot = p.normalize(root);
-    final normalizedPath = p.normalize(localPath);
-    final relative = p.relative(normalizedPath, from: normalizedRoot);
-    if (relative == '.' ||
-        relative.startsWith('..') ||
-        p.isAbsolute(relative)) {
-      return false;
-    }
-    return true;
+    final canonicalRoot = p.canonicalize(root);
+    final canonicalPath = p.canonicalize(localPath);
+    return p.isWithin(canonicalRoot, canonicalPath);
   }
 
   /// `git pull --ff-only` in an existing checkout.

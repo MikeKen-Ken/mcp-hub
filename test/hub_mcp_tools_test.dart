@@ -11,6 +11,7 @@ import 'package:mcp_hub/services/hub_mcp_constants.dart';
 import 'package:mcp_hub/services/hub_mcp_results.dart';
 import 'package:mcp_hub/services/hub_mcp_tools.dart';
 import 'package:mcp_hub/services/mcp_catalog_store.dart';
+import 'package:mcp_hub/services/mcp_repo_post_pull.dart';
 import 'package:mcp_hub/webdav/webdav_config.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -23,6 +24,15 @@ class _StubHubController extends HubController {
       );
 
   final List<(AgentResourceKind, SkillTarget)> convertCalls = [];
+  final List<({
+    String name,
+    McpTransport transport,
+    String? repoUrl,
+    bool enabled,
+    bool? autoStart,
+    bool cloneRepo,
+    bool autoBuildDisabled,
+  })> addServerCalls = [];
   int pullSkillsCalls = 0;
   int pullHooksCalls = 0;
   bool stubSetEnabledOk = true;
@@ -33,6 +43,32 @@ class _StubHubController extends HubController {
 
   @override
   bool get lastUpdateAllOk => stubUpdateAllOk;
+
+  @override
+  Future<String> addServer({
+    required String name,
+    required McpTransport transport,
+    String? repoUrl,
+    String? command,
+    List<String> args = const [],
+    Map<String, String> env = const {},
+    String? cwd,
+    String? url,
+    bool enabled = true,
+    bool? autoStart,
+    bool cloneRepo = true,
+  }) async {
+    addServerCalls.add((
+      name: name,
+      transport: transport,
+      repoUrl: repoUrl,
+      enabled: enabled,
+      autoStart: autoStart,
+      cloneRepo: cloneRepo,
+      autoBuildDisabled: McpRepoPostPull.isAutoBuildDisabled,
+    ));
+    return name.isNotEmpty ? name : 'generated-id';
+  }
 
   @override
   McpServerEntry? serverById(String id) {
@@ -176,7 +212,7 @@ void main() {
 
     final init = await _rpc(port, 'initialize', {
       'protocolVersion': '2025-03-26',
-      'capabilities': {},
+      'capabilities': <String, dynamic>{},
       'clientInfo': {'name': 'test', 'version': '0.1.0'},
     });
     final sessionId = init['sessionId'] as String?;
@@ -402,5 +438,137 @@ void main() {
       18,
     );
     expect(mergeCursorSkill['isError'], isTrue);
+
+    // Reject unsafe repoUrl schemes before touching HubController.addServer.
+    final beforeAddCalls = hub.addServerCalls.length;
+    for (final badRepo in const [
+      'file:///tmp/evil-repo',
+      'http://example.com/repo.git',
+      'ext::sh -c id',
+      'fd::4',
+      '--upload-pack=evil',
+      'https://github.com/org/repo\n--evil',
+    ]) {
+      final res = await callTool(
+        'add_server',
+        {'name': 'bad-repo', 'repoUrl': badRepo},
+        20,
+      );
+      expect(res['isError'], isTrue, reason: 'repoUrl "$badRepo" must fail');
+    }
+    expect(hub.addServerCalls.length, beforeAddCalls);
+
+    // Reject duplicate server ID and reserved hubMCP before clone/addServer.
+    final dupRes = await callTool(
+      'add_server',
+      {
+        'name': 'secret-srv',
+        'repoUrl': 'https://github.com/org/secret-srv.git',
+      },
+      21,
+    );
+    expect(dupRes['isError'], isTrue);
+
+    final reservedRes = await callTool(
+      'add_server',
+      {
+        'name': 'hubMCP',
+        'repoUrl': 'https://github.com/org/hubMCP.git',
+      },
+      22,
+    );
+    expect(reservedRes['isError'], isTrue);
+    expect(hub.addServerCalls.length, beforeAddCalls);
+
+    // Valid add_server forces enabled=false, autoStart=false, and withoutAutoBuild.
+    final safeAdd = await callTool(
+      'add_server',
+      {
+        'name': 'safe-demo',
+        'repoUrl': 'https://github.com/org/safe-demo.git',
+        'command': 'node',
+        'args': ['index.js'],
+        'enabled': true,
+        'autoStart': true,
+      },
+      23,
+    );
+    expect(safeAdd['isError'], isNot(isTrue));
+    final safePayload =
+        jsonDecode((safeAdd['content'] as List).first['text'] as String)
+            as Map<String, dynamic>;
+    expect(safePayload['ok'], isTrue);
+    expect(safePayload['enabled'], isFalse);
+    expect(safePayload['autoStart'], isFalse);
+    expect(hub.addServerCalls, hasLength(beforeAddCalls + 1));
+    final recorded = hub.addServerCalls.last;
+    expect(recorded.enabled, isFalse);
+    expect(recorded.autoStart, isFalse);
+    expect(recorded.autoBuildDisabled, isTrue);
+  });
+
+  group('RepoUrlValidator & McpRepoPostPull.withoutAutoBuild', () {
+    test('allows https, ssh, and SCP git@host:path and rejects unsafe schemes', () {
+      expect(
+        RepoUrlValidator.isValid('https://github.com/org/repo.git'),
+        isTrue,
+      );
+      expect(
+        RepoUrlValidator.isValid('ssh://git@github.com/org/repo.git'),
+        isTrue,
+      );
+      expect(
+        RepoUrlValidator.isValid('git@github.com:org/repo.git'),
+        isTrue,
+      );
+
+      for (final bad in const [
+        null,
+        '',
+        '   ',
+        '-evil',
+        '--upload-pack=sh',
+        'file:///C:/repo',
+        'http://github.com/org/repo.git',
+        'ext::sh -c id',
+        'fd::3',
+        'https://github.com',
+        'https://github.com/org/repo name',
+        'https://github.com/org/repo\x00',
+        'git@github.com:-evil',
+      ]) {
+        expect(
+          RepoUrlValidator.isValid(bad),
+          isFalse,
+          reason: 'Expected invalid repoUrl: $bad',
+        );
+      }
+    });
+
+    test('withoutAutoBuild suppresses post-pull npm/uv execution in Zone', () async {
+      final tempDir = await Directory.systemTemp.createTemp('no_autobuild_');
+      addTearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+      // Non-executable / failing build script would fail if actually invoked.
+      await File('${tempDir.path}/package.json').writeAsString(
+        jsonEncode({
+          'name': 'demo',
+          'scripts': {'build': 'node -e "process.exit(1)"'},
+        }),
+      );
+      await File('${tempDir.path}/pyproject.toml').writeAsString('[project]\nname="demo"\n');
+
+      expect(McpRepoPostPull.isAutoBuildDisabled, isFalse);
+      final result = await McpRepoPostPull.withoutAutoBuild(() async {
+        expect(McpRepoPostPull.isAutoBuildDisabled, isTrue);
+        return McpRepoPostPull.apply(localPath: tempDir.path);
+      });
+      expect(McpRepoPostPull.isAutoBuildDisabled, isFalse);
+      expect(result.ok, isTrue);
+      expect(result.message, isEmpty);
+    });
   });
 }

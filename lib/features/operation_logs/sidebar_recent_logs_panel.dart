@@ -26,6 +26,7 @@ class SidebarRecentLogsPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     final visible = entries.take(maxItems).toList(growable: false);
 
     return Column(
@@ -48,7 +49,7 @@ class SidebarRecentLogsPanel extends StatelessWidget {
                 ),
               ),
               InkWell(
-                borderRadius: BorderRadius.circular(6),
+                borderRadius: BorderRadius.circular(AppRadius.sm),
                 onTap: onOpenAll,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
@@ -62,7 +63,9 @@ class SidebarRecentLogsPanel extends StatelessWidget {
                         totalCount > 0
                             ? tr('全部 $totalCount', 'All $totalCount')
                             : tr('全部', 'All'),
-                        style: theme.textTheme.labelSmall?.copyWith(
+                        style: AppTypography.tabularFigures(
+                          theme.textTheme.labelSmall!,
+                        ).copyWith(
                           color: scheme.primary,
                           fontWeight: FontWeight.w600,
                         ),
@@ -91,9 +94,9 @@ class SidebarRecentLogsPanel extends StatelessWidget {
                         width: double.infinity,
                         padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: AppTheme.subtleBg(context),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: AppTheme.hairline(context)),
+                          color: semantic.subtleBg,
+                          borderRadius: BorderRadius.circular(AppRadius.md),
+                          border: Border.all(color: semantic.hairline),
                         ),
                         child: Text(
                           tr(
@@ -101,7 +104,6 @@ class SidebarRecentLogsPanel extends StatelessWidget {
                             'No activity yet.\nSync, apply, or convert results appear here.',
                           ),
                           style: theme.textTheme.bodySmall?.copyWith(
-                            fontSize: 11.5,
                             height: 1.4,
                             color: scheme.onSurfaceVariant,
                           ),
@@ -148,6 +150,7 @@ class _SidebarLogItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     final (icon, statusColor) = _statusStyle(context, entry.status);
 
     final summaryText = entry.summary.trim().isNotEmpty
@@ -165,20 +168,20 @@ class _SidebarLogItem extends StatelessWidget {
 
     return Material(
       color: isLatest
-          ? AppTheme.cardBg(context)
-          : AppTheme.cardBg(context).withValues(alpha: 0.65),
-      borderRadius: BorderRadius.circular(8),
+          ? semantic.cardBg
+          : semantic.cardBg.withValues(alpha: 0.65),
+      borderRadius: BorderRadius.circular(AppRadius.md),
       child: InkWell(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(AppRadius.md),
         onTap: onTap,
         child: Container(
           padding: const EdgeInsets.fromLTRB(9, 7, 9, 7),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(AppRadius.md),
             border: Border.all(
               color: isLatest
                   ? statusColor.withValues(alpha: 0.45)
-                  : AppTheme.hairline(context),
+                  : semantic.hairline,
             ),
           ),
           child: Column(
@@ -194,7 +197,6 @@ class _SidebarLogItem extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelMedium?.copyWith(
-                        fontSize: 12,
                         fontWeight: isLatest
                             ? FontWeight.w600
                             : FontWeight.w500,
@@ -205,11 +207,9 @@ class _SidebarLogItem extends StatelessWidget {
                   const SizedBox(width: 6),
                   Text(
                     _compactTime(entry.timestamp),
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      fontSize: 10.5,
-                      color: scheme.onSurfaceVariant,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
+                    style: AppTypography.tabularFigures(
+                      theme.textTheme.labelSmall!,
+                    ).copyWith(color: scheme.onSurfaceVariant),
                   ),
                 ],
               ),
@@ -219,8 +219,7 @@ class _SidebarLogItem extends StatelessWidget {
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall?.copyWith(
-                  fontSize: 11,
-                  height: 1.3,
+                  height: 1.35,
                   color: scheme.onSurfaceVariant,
                 ),
               ),
@@ -230,7 +229,6 @@ class _SidebarLogItem extends StatelessWidget {
                   Text(
                     entry.status.label,
                     style: theme.textTheme.labelSmall?.copyWith(
-                      fontSize: 10.5,
                       fontWeight: FontWeight.w600,
                       color: statusColor,
                     ),
@@ -241,10 +239,9 @@ class _SidebarLogItem extends StatelessWidget {
                         ' · ${metaItems.join(' · ')}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          fontSize: 10.5,
-                          color: scheme.onSurfaceVariant,
-                        ),
+                        style: AppTypography.tabularFigures(
+                          theme.textTheme.labelSmall!,
+                        ).copyWith(color: scheme.onSurfaceVariant),
                       ),
                     ),
                 ],
@@ -266,6 +263,7 @@ Future<void> showOperationLogDetailDialog(
   final (icon, statusColor) = _statusStyle(context, entry.status);
   final theme = Theme.of(context);
   final scheme = theme.colorScheme;
+  final semantic = AppSemanticColors.of(context);
   final titleText = entry.target == null || entry.target!.trim().isEmpty
       ? entry.action
       : '${entry.action} · ${entry.target}';
@@ -300,6 +298,7 @@ Future<void> showOperationLogDetailDialog(
             StatusBadge(
               label: entry.status.label,
               active: entry.status == OperationLogStatus.success,
+              error: entry.status == OperationLogStatus.failure,
               tonal: entry.status == OperationLogStatus.partial,
             ),
           ],
@@ -313,24 +312,26 @@ Future<void> showOperationLogDetailDialog(
               children: [
                 Text(
                   metaParts.join(' · '),
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
+                  style: AppTypography.tabularFigures(
+                    theme.textTheme.labelSmall!,
+                  ).copyWith(color: scheme.onSurfaceVariant),
                 ),
                 const SizedBox(height: 10),
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
-                    color: AppTheme.subtleBg(dialogContext),
-                    borderRadius: BorderRadius.circular(8),
+                    color: semantic.subtleBg,
+                    borderRadius: BorderRadius.circular(AppRadius.md),
                     border: Border.all(
-                      color: AppTheme.hairline(dialogContext),
+                      color: semantic.hairline,
                     ),
                   ),
                   child: SelectableText(
                     detailText,
-                    style: theme.textTheme.bodySmall?.copyWith(
+                    style: AppTypography.monoOf(
+                      dialogContext,
+                      fontSize: 12,
                       height: 1.45,
                       color: scheme.onSurface,
                     ),
@@ -376,14 +377,15 @@ Future<void> showOperationLogDetailDialog(
   OperationLogStatus status,
 ) {
   final scheme = Theme.of(context).colorScheme;
+  final semantic = AppSemanticColors.of(context);
   return switch (status) {
     OperationLogStatus.success => (
       Icons.check_circle_rounded,
-      AppTheme.success(context),
+      semantic.success,
     ),
     OperationLogStatus.partial => (
       Icons.warning_amber_rounded,
-      AppTheme.warning(context),
+      semantic.warning,
     ),
     OperationLogStatus.failure => (Icons.error_rounded, scheme.error),
   };

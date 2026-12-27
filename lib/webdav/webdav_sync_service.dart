@@ -23,6 +23,8 @@ enum CatalogSyncStatus { idle, syncing, success, error }
 
 /// 以固定名 `catalog.zip` 覆盖上传/下载 MCP 清单。
 class WebDavSyncService extends ChangeNotifier {
+  static const int maxConflictRetries = 2;
+
   WebDavSyncService({
     required this._loadConfig,
     required this._loadLocalDocument,
@@ -35,6 +37,8 @@ class WebDavSyncService extends ChangeNotifier {
     this._attemptStore,
     this.isExternalSyncBusy,
     this.onAutoSyncLogged,
+    this.readCatalogVersion,
+    this.runWithCatalogLock,
   }) : _baseStore = baseStore ?? CatalogSyncBaseStore(),
        _catalogZip = catalogZip ?? CatalogZipCodec(),
        _zipTransfer = zipTransfer ?? WebDavZipTransfer(),
@@ -60,12 +64,16 @@ class WebDavSyncService extends ChangeNotifier {
     String? error,
   })?
   onAutoSyncLogged;
+  final int Function()? readCatalogVersion;
+  final Future<T> Function<T>(Future<T> Function() action)? runWithCatalogLock;
 
   CatalogSyncStatus status = CatalogSyncStatus.idle;
   String? lastError;
   DateTime? lastSyncedAt;
   DateTime? catalogUploadedAt;
   SyncProgress? progress;
+  SyncCancellationToken? _activeCancellationToken;
+  SyncCancellationToken? get activeCancellationToken => _activeCancellationToken;
   String? lastAction;
   bool lastOpSkipped = false;
 
@@ -82,6 +90,12 @@ class WebDavSyncService extends ChangeNotifier {
     if (!_disposed) {
       notifyListeners();
     }
+  }
+
+  Future<T> _withCatalogLock<T>(Future<T> Function() action) {
+    final runner = runWithCatalogLock;
+    if (runner != null) return runner(action);
+    return action();
   }
 
   bool get isAutomaticPullInFlight => _currentPullAutomatic;
@@ -153,7 +167,10 @@ class WebDavSyncService extends ChangeNotifier {
     if (_disposed) return;
     unawaited(() async {
       final config = await _loadConfig();
-      if (_disposed || !config.enabled || !config.autoSync || !config.isConfigured) {
+      if (_disposed ||
+          !config.enabled ||
+          !config.autoSync ||
+          !config.isConfigured) {
         return;
       }
       _debounceTimer?.cancel();
@@ -170,7 +187,10 @@ class WebDavSyncService extends ChangeNotifier {
     _pollTimer?.cancel();
     if (_disposed) return;
     final config = await _loadConfig();
-    if (_disposed || !config.enabled || !config.autoPull || !config.isConfigured) {
+    if (_disposed ||
+        !config.enabled ||
+        !config.autoPull ||
+        !config.isConfigured) {
       return;
     }
     _pollTimer = Timer.periodic(
@@ -184,11 +204,9 @@ class WebDavSyncService extends ChangeNotifier {
     _pollTimer = null;
   }
 
-  /// 合并远端清单后再覆盖上传压缩包。
-  Future<void> syncNow() async {
-    await mergeNow();
-    if (status != CatalogSyncStatus.success) return;
-    await pushNow();
+  /// 在单次 `_inFlight` 锁内完成远端合并与条件上传，不在合并与上传之间释放锁。
+  Future<void> syncNow({bool force = false}) async {
+    await _pullRemote(merge: true, automatic: false, force: force);
   }
 
   Future<void> pushNow({
@@ -214,8 +232,11 @@ class WebDavSyncService extends ChangeNotifier {
     final op = Completer<void>();
     _activeOp = op;
     _inFlight = true;
+    final token = SyncCancellationToken.current ?? SyncCancellationToken();
+    _activeCancellationToken = token;
     var shouldRerunAuto = false;
     try {
+      token.throwIfCancelled();
       final config = await _loadConfig();
       if (_disposed || !config.enabled || !config.isConfigured) return;
       final client = _client(config);
@@ -228,11 +249,19 @@ class WebDavSyncService extends ChangeNotifier {
         label: tr('正在检查 MCP 清单变更', 'Checking MCP catalog changes'),
         current: 0,
         total: 2,
+        cancellationToken: token,
       );
       _setStatus(CatalogSyncStatus.syncing);
       try {
-        final local = await _loadLocalDocument();
-        final sentTombstones = {...local.tombstones, ..._tombstones};
+        token.throwIfCancelled();
+        final initial = await _withCatalogLock(() async {
+          final v = readCatalogVersion?.call();
+          final raw = await _loadLocalDocument();
+          return (version: v, raw: raw);
+        });
+        token.throwIfCancelled();
+        final local = initial.raw;
+        final sentTombstones = _mergeTombstonesMax(local.tombstones, _tombstones);
         if (skipEmpty && local.servers.isEmpty && sentTombstones.isEmpty) {
           lastOpSkipped = true;
           lastError = null;
@@ -247,38 +276,42 @@ class WebDavSyncService extends ChangeNotifier {
         final scope = PackageSyncStateStore.scopeFor(config);
         final localHash = _catalogContentHash(doc);
         final zipRemote = WebDavZipPaths.catalogZip(config);
-        if (!force) {
+        final remoteStat = await _safeReadRemoteStat(client, zipRemote);
+        token.throwIfCancelled();
+        final stillSameVersion =
+            initial.version == null ||
+            readCatalogVersion?.call() == initial.version;
+        if (!force && stillSameVersion) {
           final saved = _syncStateStore.get(PackageVersionStore.catalogKey);
           if (saved != null &&
               saved.configScope == scope &&
               saved.lastUploadedHash == localHash &&
-              saved.remoteFingerprint != null) {
-            final remoteStat = await _safeReadRemoteStat(client, zipRemote);
-            if (remoteStat?.fingerprint != null &&
-                remoteStat!.fingerprint == saved.remoteFingerprint) {
-              lastOpSkipped = true;
-              lastError = null;
-              progress = SyncProgress(
-                label: tr(
-                  'MCP 清单无变动，已跳过上传',
-                  'MCP catalog unchanged; upload skipped',
-                ),
-                current: 2,
-                total: 2,
-              );
-              await _rememberAttempt(
+              saved.remoteFingerprint != null &&
+              remoteStat?.fingerprint != null &&
+              remoteStat!.fingerprint == saved.remoteFingerprint) {
+            lastOpSkipped = true;
+            lastError = null;
+            progress = SyncProgress(
+              label: tr(
+                'MCP 清单无变动，已跳过上传',
+                'MCP catalog unchanged; upload skipped',
+              ),
+              current: 2,
+              total: 2,
+              cancellationToken: token,
+            );
+            await _rememberAttempt(
+              ok: true,
+              shouldRecord: shouldRecordWebDavAttempt(
                 ok: true,
-                shouldRecord: shouldRecordWebDavAttempt(
-                  ok: true,
-                  isWebDavActivity: true,
-                  automatic: automatic,
-                  noOpSuccess: true,
-                  dataChanged: false,
-                ),
-              );
-              _setStatus(CatalogSyncStatus.success);
-              return;
-            }
+                isWebDavActivity: true,
+                automatic: automatic,
+                noOpSuccess: true,
+                dataChanged: false,
+              ),
+            );
+            _setStatus(CatalogSyncStatus.success);
+            return;
           }
         }
 
@@ -286,22 +319,37 @@ class WebDavSyncService extends ChangeNotifier {
           label: tr('正在上传压缩包', 'Uploading archive'),
           current: 1,
           total: 2,
+          cancellationToken: token,
         );
         _notify();
-        await _writeCatalogZip(client, config, doc);
-        await _baseStore.save(doc);
+        final writeResult = await _writeCatalogWithConflictRetry(
+          client: client,
+          config: config,
+          initialDoc: doc,
+          initialRemoteStat: remoteStat,
+          allowSkipIfMatchesRemote: false,
+          cancellationToken: token,
+        );
+        final finalDoc = writeResult.doc;
+        final afterStat = writeResult.stat;
+        await _baseStore.save(finalDoc);
+
+        final effectiveSentTombstones = _mergeTombstonesMax(
+          sentTombstones,
+          finalDoc.tombstones,
+        );
         final remainingBeforeSave = <String, int>{};
         for (final entry in _tombstones.entries) {
-          final sentTs = sentTombstones[entry.key];
+          final sentTs = effectiveSentTombstones[entry.key];
           if (sentTs == null || entry.value > sentTs) {
             remainingBeforeSave[entry.key] = entry.value;
           }
         }
         await _baseStore.savePendingTombstones(remainingBeforeSave);
-        final mergedTombstones = Map<String, int>.from(doc.tombstones);
+        final mergedTombstones = Map<String, int>.from(finalDoc.tombstones);
         var hasNewerPending = remainingBeforeSave.isNotEmpty;
         for (final entry in _tombstones.entries) {
-          final sentTs = sentTombstones[entry.key];
+          final sentTs = effectiveSentTombstones[entry.key];
           if (sentTs == null || entry.value > sentTs) {
             hasNewerPending = true;
           }
@@ -314,28 +362,25 @@ class WebDavSyncService extends ChangeNotifier {
         if (hasNewerPending && config.autoSync) {
           _pendingAutoSync = true;
         }
-        final afterStat = await _safeReadRemoteStat(
-          client,
-          zipRemote,
-          forceRefresh: true,
-        );
+        final finalHash = _catalogContentHash(finalDoc);
         await _syncStateStore.save(
           PackageVersionStore.catalogKey,
           PackageSyncState(
             configScope: scope,
-            lastUploadedHash: localHash,
+            lastUploadedHash: finalHash,
             remoteFingerprint: afterStat?.fingerprint,
-            localCacheHash: localHash,
+            localCacheHash: finalHash,
           ),
         );
         await _rememberCatalogUploadedAt(
-          dateTimeFromEpochMs(doc.updatedAt) ?? DateTime.now(),
+          dateTimeFromEpochMs(finalDoc.updatedAt) ?? DateTime.now(),
         );
         lastError = null;
         progress = SyncProgress(
           label: tr('上传完成', 'Upload complete'),
           current: 2,
           total: 2,
+          cancellationToken: token,
         );
         await _rememberAttempt(
           ok: true,
@@ -353,13 +398,17 @@ class WebDavSyncService extends ChangeNotifier {
             action: tr('自动上传 MCP 清单', 'Auto upload MCP catalog'),
             ok: true,
             message: tr(
-              '后台防抖自动上传成功（共 ${doc.servers.length} 个 MCP）',
-              'Background debounced auto upload succeeded (${doc.servers.length} MCPs)',
+              '后台防抖自动上传成功（共 ${finalDoc.servers.length} 个 MCP）',
+              'Background debounced auto upload succeeded (${finalDoc.servers.length} MCPs)',
             ),
             dataChanged: true,
             duration: sw.elapsed,
           );
         }
+      } on SyncCancelledException catch (error) {
+        lastError = null;
+        lastAction = error.message;
+        _setStatus(CatalogSyncStatus.idle);
       } catch (error) {
         lastError = '$error';
         await _rememberAttempt(ok: false, shouldRecord: true);
@@ -379,6 +428,9 @@ class WebDavSyncService extends ChangeNotifier {
           );
         }
       }
+    } on SyncCancelledException {
+      lastError = null;
+      _setStatus(CatalogSyncStatus.idle);
     } finally {
       shouldRerunAuto =
           _pendingAutoSync &&
@@ -388,6 +440,7 @@ class WebDavSyncService extends ChangeNotifier {
       if (shouldRerunAuto) {
         _pendingAutoSync = false;
       }
+      _activeCancellationToken = null;
       progress = null;
       _inFlight = false;
       _activeOp = null;
@@ -433,8 +486,11 @@ class WebDavSyncService extends ChangeNotifier {
     _activeOp = op;
     _inFlight = true;
     _currentPullAutomatic = automatic;
+    final token = SyncCancellationToken.current ?? SyncCancellationToken();
+    _activeCancellationToken = token;
     var shouldRerunAuto = false;
     try {
+      token.throwIfCancelled();
       final config = await _loadConfig();
       if (_disposed || !config.enabled || !config.isConfigured) return;
       final client = _client(config);
@@ -449,19 +505,35 @@ class WebDavSyncService extends ChangeNotifier {
             : tr('正在检查并下载 MCP 清单', 'Checking and downloading MCP catalog'),
         current: 0,
         total: 3,
+        cancellationToken: token,
       );
       _setStatus(CatalogSyncStatus.syncing);
       try {
+        token.throwIfCancelled();
         final zipRemote = WebDavZipPaths.catalogZip(config);
         final scope = PackageSyncStateStore.scopeFor(config);
         final remoteStat = await _safeReadRemoteStat(client, zipRemote);
-        final localRaw = await _loadLocalDocument();
-        final usedTombstones = {...localRaw.tombstones, ..._tombstones};
+        token.throwIfCancelled();
+        final initial = await _withCatalogLock(() async {
+          final v = readCatalogVersion?.call();
+          final raw = await _loadLocalDocument();
+          return (version: v, raw: raw);
+        });
+        final versionBefore = initial.version;
+        final localRaw = initial.raw;
+        final usedTombstones = _mergeTombstonesMax(
+          localRaw.tombstones,
+          _tombstones,
+        );
         final local = localRaw.copyWith(tombstones: usedTombstones);
         final localHash = _catalogContentHash(local);
         final saved = _syncStateStore.get(PackageVersionStore.catalogKey);
 
+        final stillSameVersionBeforeDownload =
+            versionBefore == null ||
+            readCatalogVersion?.call() == versionBefore;
         if (!force &&
+            stillSameVersionBeforeDownload &&
             remoteStat?.fingerprint != null &&
             saved != null &&
             saved.configScope == scope &&
@@ -482,6 +554,7 @@ class WebDavSyncService extends ChangeNotifier {
               label: tr('MCP 清单无变动，已跳过', 'MCP catalog unchanged; skipped'),
               current: 3,
               total: 3,
+              cancellationToken: token,
             );
             await _rememberAttempt(
               ok: true,
@@ -499,12 +572,14 @@ class WebDavSyncService extends ChangeNotifier {
         }
 
         final remote = await _readRemoteCatalog(client, config);
+        token.throwIfCancelled();
         if (!merge && remote == null) {
           lastError = null;
           progress = SyncProgress(
             label: tr('远端暂无清单', 'No remote catalog'),
             current: 3,
             total: 3,
+            cancellationToken: token,
           );
           _setStatus(CatalogSyncStatus.success);
           return;
@@ -516,30 +591,90 @@ class WebDavSyncService extends ChangeNotifier {
               : tr('正在覆盖本机清单', 'Replacing local catalog'),
           current: 1,
           total: 3,
+          cancellationToken: token,
         );
         _notify();
-        final CatalogSyncDocument next;
-        if (merge) {
-          final base = await _baseStore.load();
-          next = CatalogMerge.merge(local: local, remote: remoteDoc, base: base);
-        } else {
-          next = remoteDoc;
-        }
+
+        final applied = await _withCatalogLock(() async {
+          token.throwIfCancelled();
+          final currentVersion = readCatalogVersion?.call();
+          final localMutatedDuringPull =
+              versionBefore != null &&
+              currentVersion != null &&
+              currentVersion != versionBefore;
+          var effectiveLocal = local;
+          var effectiveUsedTombstones = usedTombstones;
+          if (localMutatedDuringPull) {
+            final freshRaw = await _loadLocalDocument();
+            effectiveUsedTombstones = _mergeTombstonesMax(
+              freshRaw.tombstones,
+              _tombstones,
+            );
+            effectiveLocal = freshRaw.copyWith(
+              tombstones: effectiveUsedTombstones,
+            );
+          }
+          final CatalogSyncDocument mergedDoc;
+          if (merge) {
+            final base = await _baseStore.load();
+            mergedDoc = CatalogMerge.merge(
+              local: effectiveLocal,
+              remote: remoteDoc,
+              base: base,
+            );
+          } else if (localMutatedDuringPull) {
+            // Preserve concurrent local additions/deletions made while pull was downloading.
+            mergedDoc = CatalogMerge.merge(
+              local: effectiveLocal,
+              remote: remoteDoc,
+              base: local,
+            );
+          } else {
+            mergedDoc = remoteDoc;
+          }
+          await _applyDocument(mergedDoc);
+          return (
+            next: mergedDoc,
+            effectiveLocal: effectiveLocal,
+            usedTombstones: effectiveUsedTombstones,
+          );
+        });
+
         progress = SyncProgress(
           label: tr('正在写入本地', 'Writing locally'),
           current: 2,
           total: 3,
+          cancellationToken: token,
         );
         _notify();
-        await _applyDocument(next);
-        final uploadedBack = merge && !_sameDoc(next, remoteDoc);
+
+        var next = applied.next;
+        final effectiveLocal = applied.effectiveLocal;
+        final effectiveUsedTombstones = applied.usedTombstones;
+
+        var uploadedBack = merge && !_sameDoc(next, remoteDoc);
+        RemoteFileStat? finalStat;
         if (uploadedBack) {
-          await _writeCatalogZip(client, config, next);
+          token.throwIfCancelled();
+          final writeResult = await _writeCatalogWithConflictRetry(
+            client: client,
+            config: config,
+            initialDoc: next,
+            initialRemoteStat: remoteStat,
+            allowSkipIfMatchesRemote: true,
+            cancellationToken: token,
+          );
+          next = writeResult.doc;
+          finalStat = writeResult.stat;
+          uploadedBack = writeResult.uploaded;
+        } else {
+          finalStat = remoteStat ?? await _safeReadRemoteStat(client, zipRemote);
         }
+
         await _baseStore.save(next);
         final remainingBeforeSave = <String, int>{};
         for (final entry in _tombstones.entries) {
-          final usedTs = usedTombstones[entry.key];
+          final usedTs = effectiveUsedTombstones[entry.key];
           final nextTs = next.tombstones[entry.key];
           if ((usedTs == null || entry.value > usedTs) &&
               (nextTs == null || entry.value > nextTs)) {
@@ -550,7 +685,7 @@ class WebDavSyncService extends ChangeNotifier {
         final mergedTombstones = Map<String, int>.from(next.tombstones);
         var hasNewerPending = remainingBeforeSave.isNotEmpty;
         for (final entry in _tombstones.entries) {
-          final usedTs = usedTombstones[entry.key];
+          final usedTs = effectiveUsedTombstones[entry.key];
           final nextTs = next.tombstones[entry.key];
           if ((usedTs == null || entry.value > usedTs) &&
               (nextTs == null || entry.value > nextTs)) {
@@ -565,9 +700,6 @@ class WebDavSyncService extends ChangeNotifier {
         if (merge && hasNewerPending && config.autoSync) {
           _pendingAutoSync = true;
         }
-        final finalStat = uploadedBack
-            ? await _safeReadRemoteStat(client, zipRemote, forceRefresh: true)
-            : (remoteStat ?? await _safeReadRemoteStat(client, zipRemote));
         final nextHash = _catalogContentHash(next);
         await _syncStateStore.save(
           PackageVersionStore.catalogKey,
@@ -591,8 +723,9 @@ class WebDavSyncService extends ChangeNotifier {
               : tr('下载完成', 'Download complete'),
           current: 3,
           total: 3,
+          cancellationToken: token,
         );
-        final dataChanged = !_sameDoc(next, local) || uploadedBack;
+        final dataChanged = !_sameDoc(next, effectiveLocal) || uploadedBack;
         await _rememberAttempt(
           ok: true,
           shouldRecord: shouldRecordWebDavAttempt(
@@ -616,6 +749,10 @@ class WebDavSyncService extends ChangeNotifier {
             duration: sw.elapsed,
           );
         }
+      } on SyncCancelledException catch (error) {
+        lastError = null;
+        lastAction = error.message;
+        _setStatus(CatalogSyncStatus.idle);
       } catch (error) {
         lastError = '$error';
         await _rememberAttempt(ok: false, shouldRecord: true);
@@ -635,6 +772,9 @@ class WebDavSyncService extends ChangeNotifier {
           );
         }
       }
+    } on SyncCancelledException {
+      lastError = null;
+      _setStatus(CatalogSyncStatus.idle);
     } finally {
       shouldRerunAuto =
           _pendingAutoSync &&
@@ -644,6 +784,7 @@ class WebDavSyncService extends ChangeNotifier {
       if (shouldRerunAuto) {
         _pendingAutoSync = false;
       }
+      _activeCancellationToken = null;
       progress = null;
       _currentPullAutomatic = false;
       _inFlight = false;
@@ -654,6 +795,110 @@ class WebDavSyncService extends ChangeNotifier {
     if (shouldRerunAuto) {
       unawaited(mergeNow(automatic: true));
     }
+  }
+
+  Future<({CatalogSyncDocument doc, RemoteFileStat? stat, bool uploaded})>
+  _writeCatalogWithConflictRetry({
+    required Client client,
+    required WebDavConfig config,
+    required CatalogSyncDocument initialDoc,
+    required RemoteFileStat? initialRemoteStat,
+    required bool allowSkipIfMatchesRemote,
+    SyncCancellationToken? cancellationToken,
+  }) async {
+    final zipRemote = WebDavZipPaths.catalogZip(config);
+    var docToUpload = initialDoc;
+    var expectedStat = initialRemoteStat;
+
+    for (var attempt = 0; attempt <= maxConflictRetries; attempt++) {
+      cancellationToken?.throwIfCancelled();
+      final bytes = await _catalogZip.encodeDocumentBytes(docToUpload);
+      final expectedSha = sha256.convert(bytes).toString();
+      final ifNoneMatch = expectedStat == null;
+      final rawETag = expectedStat?.eTag?.trim();
+      final hasStrongETag =
+          !ifNoneMatch &&
+          rawETag != null &&
+          rawETag.isNotEmpty &&
+          !WebDavZipTransfer.isWeakETag(rawETag);
+      final expectedETag = hasStrongETag ? rawETag : null;
+
+      try {
+        await _zipTransfer.uploadBytesConditional(
+          client: client,
+          bytes: bytes,
+          remotePath: zipRemote,
+          expectedETag: expectedETag,
+          ifNoneMatch: ifNoneMatch,
+        );
+        final afterStat = await _safeReadRemoteStat(
+          client,
+          zipRemote,
+          forceRefresh: true,
+        );
+        if (afterStat?.size != null && afterStat!.size != bytes.length) {
+          throw WebDavPreconditionFailedException(zipRemote);
+        }
+        // When ETag was missing or weak, verify by downloading and comparing SHA-256
+        // before binding remoteFingerprint to localHash.
+        if (!ifNoneMatch && !hasStrongETag && afterStat != null) {
+          final readback = await _zipTransfer.downloadBytes(
+            client: client,
+            remotePath: zipRemote,
+          );
+          if (readback == null ||
+              sha256.convert(readback).toString() != expectedSha) {
+            throw WebDavPreconditionFailedException(zipRemote);
+          }
+        }
+        return (doc: docToUpload, stat: afterStat, uploaded: true);
+      } on WebDavPreconditionFailedException {
+        if (attempt >= maxConflictRetries) rethrow;
+        _zipTransfer.invalidateDirCacheForPath(client, zipRemote);
+        expectedStat = await _safeReadRemoteStat(
+          client,
+          zipRemote,
+          forceRefresh: true,
+        );
+        final remoteDoc =
+            await _readRemoteCatalog(client, config) ?? CatalogSyncDocument.empty;
+        final resolved = await _withCatalogLock(() async {
+          final freshRaw = await _loadLocalDocument();
+          final freshTombstones = _mergeTombstonesMax(
+            freshRaw.tombstones,
+            _tombstones,
+          );
+          final freshLocal = freshRaw.copyWith(tombstones: freshTombstones);
+          final base = await _baseStore.load();
+          final merged = CatalogMerge.merge(
+            local: freshLocal,
+            remote: remoteDoc,
+            base: base,
+          );
+          await _applyDocument(merged);
+          return merged;
+        });
+        if (allowSkipIfMatchesRemote && _sameDoc(resolved, remoteDoc)) {
+          return (doc: resolved, stat: expectedStat, uploaded: false);
+        }
+        docToUpload = resolved;
+      }
+    }
+    throw WebDavPreconditionFailedException(zipRemote);
+  }
+
+  static Map<String, int> _mergeTombstonesMax(
+    Map<String, int> a,
+    Map<String, int> b,
+  ) {
+    final merged = Map<String, int>.from(a);
+    for (final entry in b.entries) {
+      final prev = merged[entry.key];
+      if (prev == null || entry.value > prev) {
+        merged[entry.key] = entry.value;
+      }
+    }
+    return merged;
   }
 
   Future<RemoteFileStat?> _safeReadRemoteStat(
@@ -702,19 +947,6 @@ class WebDavSyncService extends ChangeNotifier {
 
   bool _sameDoc(CatalogSyncDocument a, CatalogSyncDocument b) {
     return jsonEncode(a.toJson()) == jsonEncode(b.toJson());
-  }
-
-  Future<void> _writeCatalogZip(
-    Client client,
-    WebDavConfig config,
-    CatalogSyncDocument doc,
-  ) async {
-    final bytes = await _catalogZip.encodeDocumentBytes(doc);
-    await _zipTransfer.uploadBytes(
-      client: client,
-      bytes: bytes,
-      remotePath: WebDavZipPaths.catalogZip(config),
-    );
   }
 
   Future<CatalogSyncDocument?> _readRemoteCatalog(

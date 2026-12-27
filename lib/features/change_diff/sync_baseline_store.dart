@@ -86,6 +86,7 @@ class SyncBaselineStore {
       final result = await _backupService.exportToZip(
         zipPath: tmpPath,
         servers: servers,
+        maskServerEnvSecrets: true,
       );
       if (!result.ok) {
         await _safeDelete(tmpFile);

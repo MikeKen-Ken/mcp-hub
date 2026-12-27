@@ -11,6 +11,8 @@ import '../../features/hub_configuration/widgets/section_header.dart';
 import '../../models/mcp_runtime_phase.dart';
 import '../../models/mcp_server_entry.dart';
 import '../../screens/add_server_screen.dart';
+import '../../services/mcp_client_configurator.dart';
+import '../../widgets/client_logo_badge.dart';
 import '../../widgets/hub_notice/hub_notice.dart';
 import 'server_tile.dart';
 
@@ -28,6 +30,7 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
   final _searchController = TextEditingController();
   _McpFilter _filter = _McpFilter.all;
   String _query = '';
+  bool _cloningMissing = false;
 
   @override
   void dispose() {
@@ -71,6 +74,9 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
     final hasUpdatable = context.select<HubController, bool>(
       (hub) => hub.hasUpdatableServers,
     );
+    final missingCloneCount = context.select<HubController, int>(
+      (hub) => hub.servers.where(hub.isNeedsClone).length,
+    );
     final alignKey = context.select<HubController, String>(
       (hub) => [
         for (final platform in AgentPlatforms.mcpConfigurable)
@@ -91,6 +97,7 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
         : filteredIdsKey.split('\x00');
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
 
     final unalignedReasons = <String>[];
     var checking = false;
@@ -201,10 +208,14 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
                                         'All ${platforms.length} clients aligned with Hub',
                                       )
                                     : unalignedReasons.join(' · '),
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: unalignedReasons.isNotEmpty
-                                      ? AppTheme.warning(context)
-                                      : null,
+                                style: AppTypography.tabularFigures(
+                                  (theme.textTheme.bodySmall ??
+                                          const TextStyle(fontSize: 12))
+                                      .copyWith(
+                                        color: unalignedReasons.isNotEmpty
+                                            ? semantic.warning
+                                            : null,
+                                      ),
                                 ),
                               ),
                             ],
@@ -251,7 +262,7 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
                                 Icons.flash_on_outlined,
                                 size: 16,
                               ),
-                              label: Text(tr('一键写入全部', 'Write all')),
+                              label: Text(tr('写入全部客户端', 'Write to Clients')),
                             ),
                           ],
                         ),
@@ -264,9 +275,10 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
                       children: [
                         for (final platform in platforms)
                           _ClientChip(
+                            platform: platform.id,
                             label: platform.label,
                             report: hub.clientAlignReport(platform.id),
-                            onTap: !supported
+                            onWriteClient: !supported
                                 ? null
                                 : () async {
                                     final result = await hub.configureClient(
@@ -293,11 +305,19 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
                       ),
                       children: [
                         for (final platform in platforms)
-                          DirectoryPathRow(
-                            label: platform.label,
-                            displayPath: platform.mcpConfigFilePath,
-                            directoryPath: platform.mcpConfigDirectoryPath,
-                            enabled: supported,
+                          Row(
+                            children: [
+                              ClientLogoBadge(platform: platform.id, size: 16),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: DirectoryPathRow(
+                                  label: platform.label,
+                                  displayPath: platform.mcpConfigFilePath,
+                                  directoryPath: platform.mcpConfigDirectoryPath,
+                                  enabled: supported,
+                                ),
+                              ),
+                            ],
                           ),
                       ],
                     ),
@@ -305,6 +325,74 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
                 ),
               ),
             ),
+            if (missingCloneCount > 0) ...[
+              const SizedBox(height: 14),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.cloud_download_outlined,
+                        size: 18,
+                        color: semantic.warning,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          tr(
+                            '有 $missingCloneCount 个 Git MCP 尚未克隆到本地，已跳过自动启动。',
+                            '$missingCloneCount Git MCP(s) are not cloned locally yet; auto-start was skipped.',
+                          ),
+                          style: AppTypography.tabularFigures(
+                            (theme.textTheme.bodySmall ??
+                                    const TextStyle(fontSize: 12))
+                                .copyWith(color: scheme.onSurface),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      FilledButton.tonalIcon(
+                        onPressed: _cloningMissing
+                            ? null
+                            : () async {
+                                setState(() => _cloningMissing = true);
+                                try {
+                                  final res = await hub.cloneMissingRepos();
+                                  if (!context.mounted) return;
+                                  showHubNotice(
+                                    context,
+                                    message: res.message,
+                                    ok: res.ok,
+                                  );
+                                } finally {
+                                  if (mounted) {
+                                    setState(() => _cloningMissing = false);
+                                  }
+                                }
+                              },
+                        icon: _cloningMissing
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.cloud_download_outlined,
+                                size: 16,
+                              ),
+                        label: Text(tr('克隆缺失仓库', 'Clone missing repos')),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 20),
             SectionHeader(
               tr(
@@ -436,28 +524,32 @@ class _McpWorkbenchViewState extends State<McpWorkbenchView> {
 
 class _ClientChip extends StatefulWidget {
   const _ClientChip({
+    required this.platform,
     required this.label,
     required this.report,
-    required this.onTap,
+    required this.onWriteClient,
   });
 
+  final AgentPlatformId platform;
   final String label;
-  final dynamic report;
-  final Future<void> Function()? onTap;
+  final McpClientAlignReport? report;
+  final Future<void> Function()? onWriteClient;
 
   @override
   State<_ClientChip> createState() => _ClientChipState();
 }
 
 class _ClientChipState extends State<_ClientChip> {
+  final MenuController _menuController = MenuController();
   bool _busy = false;
 
-  Future<void> _handleTap() async {
-    final onTap = widget.onTap;
-    if (_busy || onTap == null) return;
+  Future<void> _handleWrite() async {
+    final onWrite = widget.onWriteClient;
+    if (_busy || onWrite == null) return;
+    _menuController.close();
     setState(() => _busy = true);
     try {
-      await onTap();
+      await onWrite();
     } finally {
       if (mounted) {
         setState(() => _busy = false);
@@ -465,48 +557,318 @@ class _ClientChipState extends State<_ClientChip> {
     }
   }
 
+  void _toggleMenu() {
+    if (_menuController.isOpen) {
+      _menuController.close();
+    } else {
+      _menuController.open();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final aligned = widget.report?.isAligned == true;
-    final checking = widget.report == null;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
+    final report = widget.report;
+    final aligned = report?.isAligned == true;
+    final checking = report == null;
     final dotColor = checking
         ? scheme.onSurfaceVariant
         : aligned
-        ? AppTheme.success(context)
-        : AppTheme.warning(context);
+        ? semantic.success
+        : semantic.warning;
     final statusText = checking
         ? tr('检测中…', 'Checking…')
-        : widget.report.shortLabel as String;
+        : report.shortLabel;
 
-    return OutlinedButton(
-      style: OutlinedButton.styleFrom(
-        minimumSize: const Size(0, 32),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+    final badgeBg = checking
+        ? semantic.subtleBg
+        : aligned
+        ? semantic.successContainer
+        : semantic.warningContainer;
+    final badgeFg = checking
+        ? scheme.onSurfaceVariant
+        : aligned
+        ? semantic.onSuccessContainer
+        : semantic.onWarningContainer;
+
+    return MenuAnchor(
+      controller: _menuController,
+      style: MenuStyle(
+        padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+        backgroundColor: WidgetStatePropertyAll(semantic.cardBg),
+        surfaceTintColor: WidgetStatePropertyAll(semantic.cardBg.withValues(alpha: 0)),
+        shape: WidgetStatePropertyAll(
+          RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppRadius.lg),
+            side: BorderSide(color: semantic.hairline),
+          ),
+        ),
       ),
-      onPressed: widget.onTap == null || _busy ? null : _handleTap,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (_busy)
-            const SizedBox(
-              width: 10,
-              height: 10,
-              child: CircularProgressIndicator(strokeWidth: 1.5),
-            )
-          else
-            Container(
-              width: 7,
-              height: 7,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: dotColor,
+      menuChildren: [
+        ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 290, maxWidth: 370),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    ClientLogoBadge(platform: widget.platform, size: 16),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        widget.label,
+                        style: theme.textTheme.titleSmall,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: badgeBg,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        statusText,
+                        style: AppTypography.tabularFigures(
+                          (theme.textTheme.labelSmall ??
+                                  const TextStyle(fontSize: 11))
+                              .copyWith(color: badgeFg),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (report?.configPath != null) ...[
+                  const SizedBox(height: 6),
+                  SelectableText(
+                    report!.configPath!,
+                    style: AppTypography.monoOf(
+                      context,
+                      fontSize: 11,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                const Divider(),
+                const SizedBox(height: 10),
+                _ClientDiagnosticBody(report: report),
+                const SizedBox(height: 12),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: _menuController.close,
+                      child: Text(tr('关闭', 'Close')),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      onPressed: widget.onWriteClient == null || _busy
+                          ? null
+                          : _handleWrite,
+                      icon: const Icon(Icons.sync_alt, size: 15),
+                      label: Text(
+                        tr('写入 ${widget.label}', 'Write to ${widget.label}'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+      child: OutlinedButton(
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(0, 32),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        ),
+        onPressed: _busy ? null : _toggleMenu,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ClientLogoBadge(platform: widget.platform, size: 16),
+            const SizedBox(width: 7),
+            if (_busy)
+              const SizedBox(
+                width: 10,
+                height: 10,
+                child: CircularProgressIndicator(strokeWidth: 1.5),
+              )
+            else
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: dotColor,
+                ),
+              ),
+            const SizedBox(width: 6),
+            Text(
+              '${widget.label} · $statusText',
+              style: AppTypography.tabularFigures(
+                theme.textTheme.labelMedium ?? const TextStyle(fontSize: 12),
               ),
             ),
-          const SizedBox(width: 7),
-          Text('${widget.label} · $statusText'),
-        ],
+            const SizedBox(width: 2),
+            Icon(
+              Icons.keyboard_arrow_down,
+              size: 15,
+              color: scheme.onSurfaceVariant,
+            ),
+          ],
+        ),
       ),
+    );
+  }
+}
+
+class _ClientDiagnosticBody extends StatelessWidget {
+  const _ClientDiagnosticBody({required this.report});
+
+  final McpClientAlignReport? report;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
+    final r = report;
+
+    if (r == null) {
+      return Text(
+        tr('正在检测客户端配置文件…', 'Checking client configuration file…'),
+        style: theme.textTheme.bodySmall,
+      );
+    }
+
+    if (r.isAligned) {
+      return Row(
+        children: [
+          Icon(Icons.check_circle_outline, size: 16, color: semantic.success),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              tr(
+                '当前客户端配置已与 Hub 全部服务一致。',
+                'Client config is aligned with all Hub servers.',
+              ),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurface,
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (r.status != McpClientAlignStatus.incomplete) {
+      return Text(
+        r.reasonText,
+        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface),
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (r.missingServerIds.isNotEmpty) ...[
+          Text(
+            tr(
+              '缺失服务 (${r.missingServerIds.length})',
+              'Missing servers (${r.missingServerIds.length})',
+            ),
+            style: AppTypography.tabularFigures(
+              (theme.textTheme.labelMedium ?? const TextStyle(fontSize: 12))
+                  .copyWith(color: semantic.warning),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            r.missingServerIds.join(', '),
+            style: AppTypography.monoOf(context, fontSize: 11.5),
+          ),
+          if (r.fieldDiffs.isNotEmpty ||
+              r.extraServerIds.isNotEmpty ||
+              r.rmcpClientMissing)
+            const SizedBox(height: 8),
+        ],
+        if (r.fieldDiffs.isNotEmpty) ...[
+          Text(
+            tr(
+              '字段差异 (${r.fieldDiffs.length})',
+              'Field differences (${r.fieldDiffs.length})',
+            ),
+            style: AppTypography.tabularFigures(
+              (theme.textTheme.labelMedium ?? const TextStyle(fontSize: 12))
+                  .copyWith(color: semantic.warning),
+            ),
+          ),
+          const SizedBox(height: 4),
+          for (final diff in r.fieldDiffs.take(5))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 2),
+              child: Text(
+                diff.expected != null || diff.actual != null
+                    ? '${diff.label}: ${diff.actual ?? '-'} → ${diff.expected ?? '-'}'
+                    : diff.label,
+                style: AppTypography.monoOf(context, fontSize: 11),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          if (r.fieldDiffs.length > 5)
+            Text(
+              tr(
+                '其余 ${r.fieldDiffs.length - 5} 项差异…',
+                'And ${r.fieldDiffs.length - 5} more…',
+              ),
+              style: AppTypography.tabularFigures(
+                theme.textTheme.labelSmall ?? const TextStyle(fontSize: 11),
+              ),
+            ),
+          if (r.extraServerIds.isNotEmpty || r.rmcpClientMissing)
+            const SizedBox(height: 8),
+        ],
+        if (r.extraServerIds.isNotEmpty) ...[
+          Text(
+            tr(
+              '客户端未登记服务 (${r.extraServerIds.length})',
+              'Unregistered in Hub (${r.extraServerIds.length})',
+            ),
+            style: AppTypography.tabularFigures(
+              (theme.textTheme.labelMedium ?? const TextStyle(fontSize: 12))
+                  .copyWith(color: scheme.onSurfaceVariant),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            r.extraServerIds.join(', '),
+            style: AppTypography.monoOf(context, fontSize: 11.5),
+          ),
+          if (r.rmcpClientMissing) const SizedBox(height: 8),
+        ],
+        if (r.rmcpClientMissing)
+          Text(
+            tr('缺少 rmcp_client = true', 'Missing rmcp_client = true'),
+            style: AppTypography.monoOf(
+              context,
+              fontSize: 11.5,
+              color: semantic.warning,
+            ),
+          ),
+      ],
     );
   }
 }

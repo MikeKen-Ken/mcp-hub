@@ -1,11 +1,12 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'last_sync_attempt.dart';
 
 /// Persists the last WebDAV attempt per package across app restarts.
-class LastSyncAttemptStore {
+class LastSyncAttemptStore extends ChangeNotifier {
   LastSyncAttemptStore({Future<SharedPreferences> Function()? prefsLoader})
     : _prefsLoader = prefsLoader ?? SharedPreferences.getInstance;
 
@@ -13,6 +14,17 @@ class LastSyncAttemptStore {
 
   final Future<SharedPreferences> Function() _prefsLoader;
   final Map<String, LastSyncAttempt> _attempts = {};
+  bool _disposed = false;
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   LastSyncAttempt? get(String key) => _attempts[key];
 
@@ -33,19 +45,29 @@ class LastSyncAttemptStore {
   }
 
   Future<void> load() async {
+    final hadEntries = _attempts.isNotEmpty;
     _attempts.clear();
     try {
       final prefs = await _prefsLoader();
       final raw = prefs.getString(_prefsKey);
-      if (raw == null || raw.isEmpty) return;
+      if (raw == null || raw.isEmpty) {
+        if (hadEntries) _notify();
+        return;
+      }
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) return;
+      if (decoded is! Map) {
+        if (hadEntries) _notify();
+        return;
+      }
       for (final entry in decoded.entries) {
         final attempt = LastSyncAttempt.fromJson(
           entry.key.toString(),
           entry.value,
         );
         if (attempt != null) _attempts[attempt.packageKey] = attempt;
+      }
+      if (hadEntries || _attempts.isNotEmpty) {
+        _notify();
       }
     } catch (_) {}
   }
@@ -57,6 +79,7 @@ class LastSyncAttemptStore {
       at: (at ?? DateTime.now()).toUtc(),
     );
     _attempts[key] = attempt;
+    _notify();
     try {
       final prefs = await _prefsLoader();
       await prefs.setString(

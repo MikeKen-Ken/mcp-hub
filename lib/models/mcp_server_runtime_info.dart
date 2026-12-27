@@ -10,6 +10,7 @@ class McpServerRuntimeInfo {
     required this.canStart,
     required this.canStop,
     required this.canUpdate,
+    this.needsClone = false,
     this.pid,
     this.lastError,
   });
@@ -19,6 +20,7 @@ class McpServerRuntimeInfo {
   final bool canStart;
   final bool canStop;
   final bool canUpdate;
+  final bool needsClone;
   final int? pid;
   final String? lastError;
 
@@ -28,6 +30,9 @@ class McpServerRuntimeInfo {
   bool get isRunning => phase == McpRuntimePhase.running;
 
   String get phaseBadgeLabel {
+    if (needsClone && phase == McpRuntimePhase.stopped) {
+      return tr('待克隆', 'Clone needed');
+    }
     if (phase == McpRuntimePhase.running && pid != null) {
       return tr('运行中 · pid $pid', 'Running · pid $pid');
     }
@@ -42,6 +47,7 @@ class McpServerRuntimeInfo {
     'canStart': canStart,
     'canStop': canStop,
     'canUpdate': canUpdate,
+    'needsClone': needsClone,
     if (pid != null) 'pid': pid,
     if (lastError != null) 'lastError': lastError,
   };
@@ -54,11 +60,20 @@ class McpServerRuntimeInfo {
         other.canStart == canStart &&
         other.canStop == canStop &&
         other.canUpdate == canUpdate &&
+        other.needsClone == needsClone &&
         other.pid == pid &&
         other.lastError == lastError;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(kind, phase, canStart, canStop, canUpdate, pid, lastError);
+  int get hashCode => Object.hash(
+    kind,
+    phase,
+    canStart,
+    canStop,
+    canUpdate,
+    needsClone,
+    pid,
+    lastError,
+  );
 }

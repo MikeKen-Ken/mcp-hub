@@ -9,9 +9,9 @@ Future<bool> confirmCatalogMerge(BuildContext context) {
     title: tr('确认合并 MCP 清单？', 'Merge the Catalog?'),
     body: tr(
       '这会下载远端 MCP 清单并立即与本地 Hub 列表合并。\n\n'
-          '客户端 MCP 配置暂不会改动。如需更新 Cursor / Codex / Open Code，请随后点击「写入客户端」。',
+          '客户端 MCP 配置暂不会改动。如需更新 Cursor / Codex / OpenCode，请随后点击「写入客户端」。',
       'This will download the remote Catalog and merge it with the Hub list now.\n\n'
-          'Client MCP config does not change. Use Write to Clients after this if you want Cursor / Codex / Open Code updated.',
+          'Client MCP config does not change. Use Write to Clients after this if you want Cursor / Codex / OpenCode updated.',
     ),
   );
 }

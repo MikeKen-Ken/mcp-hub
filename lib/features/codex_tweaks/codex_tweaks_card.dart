@@ -1,12 +1,18 @@
 import 'dart:io';
-import '../hub_configuration/tray_settings.dart';
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../common/app_locale.dart';
+import '../../common/app_theme.dart';
 import '../../controllers/hub_controller.dart';
+import '../../webdav/webdav_sync_service.dart';
+import '../../widgets/sync_resource_card_shell.dart';
+import '../antigravity_plugins/antigravity_plugins.dart';
+import '../hub_configuration/hub_configuration_session.dart';
+import '../hub_configuration/tray_settings.dart';
 import '../hub_configuration/widgets/directory_path_row.dart';
+import '../skill_sync/skill_sync.dart';
 import 'codex_tweaks_sync.dart';
 
 class CodexTweaksCard extends StatefulWidget {
@@ -116,7 +122,11 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
                   Text('${tr("云端", "Cloud")}   ${describe(item.cloud)}'),
                   SelectableText(
                     'SHA-256\n${item.source.fingerprint}',
-                    style: Theme.of(ctx).textTheme.bodySmall,
+                    style: AppTypography.monoOf(
+                      ctx,
+                      fontSize: 12,
+                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    ),
                   ),
                   const SizedBox(height: 10),
                 ],
@@ -201,39 +211,59 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
 
   @override
   Widget build(BuildContext context) {
-    final hub = context.watch<HubController>();
-    final ready = !busy && hub.isWebDavReady && !hub.isSyncBusy;
+    final webDavReady = context.select<HubController, bool>(
+      (h) => h.isWebDavReady,
+    );
+    final hubConfiguration =
+        context.select<HubController, HubConfigurationSession>(
+          (h) => h.hubConfiguration,
+        );
+    final webDavSync = context.select<HubController, WebDavSyncService>(
+      (h) => h.webDavSync,
+    );
+    final skillSync = context.select<HubController, SkillSyncService>(
+      (h) => h.skillSync,
+    );
+    final antigravityPlugins =
+        context.select<HubController, AntigravityPluginSyncService>(
+          (h) => h.antigravityPlugins,
+        );
+    final hub = context.read<HubController>();
     final theme = Theme.of(context);
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '${local.isEmpty ? 'ct-ken' : local.first.id}  ·  ${local.isEmpty ? tr("未安装", "Not installed") : describe(local.first)}',
-                    style: theme.textTheme.titleMedium,
-                  ),
-                ),
-                IconButton(
-                  tooltip: tr('刷新本机版本', 'Refresh local version'),
-                  onPressed: busy ? null : () => _run(),
-                  icon: const Icon(Icons.refresh, size: 18),
-                ),
-              ],
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        hubConfiguration,
+        webDavSync,
+        skillSync,
+        antigravityPlugins,
+      ]),
+      builder: (context, _) {
+        final ready = !busy && webDavReady && !hub.isSyncBusy;
+        return SyncResourceCardShell(
+          icon: Icons.auto_fix_high_outlined,
+          title:
+              '${local.isEmpty ? 'ct-ken' : local.first.id}  ·  ${local.isEmpty ? tr("未安装", "Not installed") : describe(local.first)}',
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+          badges: [
+            IconButton(
+              tooltip: tr('刷新本机版本', 'Refresh local version'),
+              onPressed: busy ? null : () => _run(),
+              icon: const Icon(Icons.refresh, size: 18),
             ),
+          ],
+          subtitle: Text(
+            tr(
+              '这里单独同步插件代码。迁移外观和托盘启动请用上方「上传 / 下载 Hub 配置」。账号与授权保留在本机。',
+              'Code only. Use Hub upload or download for appearance and tray startup. Accounts and permissions stay local.',
+            ),
+            style: theme.textTheme.bodySmall,
+          ),
+          beforeActions: [
             for (final pkg in local.skip(1))
-              Text("${pkg.id}  ·  ${describe(pkg)}"),
-            Text(
-              tr(
-                '这里单独同步插件代码。迁移外观和托盘启动请用上方「上传 / 下载 Hub 配置」。账号与授权保留在本机。',
-                'Code only. Use Hub upload or download for appearance and tray startup. Accounts and permissions stay local.',
+              Text(
+                '${pkg.id}  ·  ${describe(pkg)}',
+                style: AppTypography.tabularFigures(theme.textTheme.bodySmall!),
               ),
-            ),
-            const SizedBox(height: 8),
             DirectoryPathRow(
               label: tr('本机目录', 'Local folder'),
               displayPath: service.packages.path,
@@ -248,39 +278,41 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
                 enabled: true,
               ),
             if (busy && !confirming) const LinearProgressIndicator(),
-            if (!hub.isWebDavReady)
-              Text(tr('请先在同步中心启用 WebDAV。', 'Enable WebDAV in Sync Hub first.')),
+            if (!webDavReady)
+              Text(
+                tr('请先在同步中心启用 WebDAV。', 'Enable WebDAV in Sync Hub first.'),
+                style: theme.textTheme.bodySmall,
+              ),
             if (status != null)
               SelectableText(
                 status!,
-                style: TextStyle(
+                style: theme.textTheme.bodySmall?.copyWith(
                   color: failed
                       ? theme.colorScheme.error
                       : theme.colorScheme.primary,
                 ),
               ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: ready && local.isNotEmpty
-                      ? () => _run(upload: true)
-                      : null,
-                  icon: const Icon(Icons.cloud_upload_outlined, size: 17),
-                  label: Text(tr('上传到云端', 'Upload')),
-                ),
-                OutlinedButton.icon(
-                  onPressed: ready ? () => _run(upload: false) : null,
-                  icon: const Icon(Icons.cloud_download_outlined, size: 17),
-                  label: Text(tr('下载并应用', 'Download and apply')),
-                ),
-              ],
-            ),
           ],
-        ),
-      ),
+          actions: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                onPressed: ready && local.isNotEmpty
+                    ? () => _run(upload: true)
+                    : null,
+                icon: const Icon(Icons.cloud_upload_outlined, size: 17),
+                label: Text(tr('上传到云端', 'Upload')),
+              ),
+              OutlinedButton.icon(
+                onPressed: ready ? () => _run(upload: false) : null,
+                icon: const Icon(Icons.cloud_download_outlined, size: 17),
+                label: Text(tr('下载并应用', 'Download and apply')),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

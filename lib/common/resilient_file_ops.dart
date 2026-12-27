@@ -426,6 +426,7 @@ abstract final class ResilientFileOps {
   static Future<bool> writeStringIfChanged(
     File file,
     String content, {
+    bool keepBackup = false,
     List<int> delaysMs = defaultLockRetryDelaysMs,
   }) async {
     final type = await FileSystemEntity.type(file.path, followLinks: false);
@@ -436,7 +437,12 @@ abstract final class ResilientFileOps {
         }
       } catch (_) {}
     }
-    await writeStringAtomic(file, content, delaysMs: delaysMs);
+    await writeStringAtomic(
+      file,
+      content,
+      keepBackup: keepBackup,
+      delaysMs: delaysMs,
+    );
     return true;
   }
 

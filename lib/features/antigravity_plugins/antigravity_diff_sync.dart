@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'package:path/path.dart' as p;
 
 import '../../common/app_locale.dart';
+import '../../common/pruned_dir_walker.dart';
 import '../../common/resilient_file_ops.dart';
 import '../../common/sync_pack_filter.dart';
 
@@ -95,24 +96,8 @@ abstract final class AntigravityDiffSync {
 
   /// Returns `true` when [pluginDirPath] contains persistent process entries
   /// (`sidecars/`, `mcp_config.json`, or native binaries).
-  static Future<bool> isColdPluginDirectory(String pluginDirPath) async {
-    final dir = Directory(pluginDirPath);
-    if (!await dir.exists()) return false;
-    if (await Directory(p.join(pluginDirPath, 'sidecars')).exists()) return true;
-    if (await File(p.join(pluginDirPath, 'mcp_config.json')).exists()) return true;
-    try {
-      await for (final entity in dir.list(recursive: true, followLinks: false)) {
-        if (entity is! File) continue;
-        final lower = entity.path.toLowerCase();
-        for (final suffix in _binarySuffixes) {
-          if (lower.endsWith(suffix)) return true;
-        }
-      }
-    } catch (_) {
-      return true;
-    }
-    return false;
-  }
+  static Future<bool> isColdPluginDirectory(String pluginDirPath) =>
+      Isolate.run(() => _isColdPluginDirectorySync(pluginDirPath));
 
   /// Computes byte-level differences and cold/hot classification for an
   /// Antigravity plugin directory in a single background isolate pass.
@@ -159,45 +144,56 @@ abstract final class AntigravityDiffSync {
     isExcluded,
     bool useSyncIgnore = false,
   }) async {
-    final src = Directory(sourceDir);
-    final dst = Directory(targetDir);
-    final srcFiles = await _collectIncludedFiles(
-      src,
-      isExcluded,
-      useSyncIgnore: useSyncIgnore,
-      extraIgnoreRoot: useSyncIgnore ? dst : null,
-    );
-    final dstFiles = await _collectIncludedFiles(
-      dst,
-      isExcluded,
-      useSyncIgnore: useSyncIgnore,
-      extraIgnoreRoot: useSyncIgnore ? src : null,
-    );
+    try {
+      return await Isolate.run(
+        () => _computeDirectoryDiffSync(
+          sourceDir: sourceDir,
+          targetDir: targetDir,
+          isExcluded: isExcluded,
+          useSyncIgnore: useSyncIgnore,
+        ),
+      );
+    } on ArgumentError {
+      final src = Directory(sourceDir);
+      final dst = Directory(targetDir);
+      final srcFiles = await _collectIncludedFiles(
+        src,
+        isExcluded,
+        useSyncIgnore: useSyncIgnore,
+        extraIgnoreRoot: useSyncIgnore ? dst : null,
+      );
+      final dstFiles = await _collectIncludedFiles(
+        dst,
+        isExcluded,
+        useSyncIgnore: useSyncIgnore,
+        extraIgnoreRoot: useSyncIgnore ? src : null,
+      );
 
-    final toWrite = <String>[];
-    var unchanged = 0;
+      final toWrite = <String>[];
+      var unchanged = 0;
 
-    final sortedSrcKeys = srcFiles.keys.toList()..sort();
-    for (final rel in sortedSrcKeys) {
-      final srcFile = srcFiles[rel]!;
-      final dstFile = dstFiles[rel];
-      if (dstFile == null || !await _filesEqual(srcFile, dstFile)) {
-        toWrite.add(rel);
-      } else {
-        unchanged += 1;
+      final sortedSrcKeys = srcFiles.keys.toList()..sort();
+      for (final rel in sortedSrcKeys) {
+        final srcFile = srcFiles[rel]!;
+        final dstFile = dstFiles[rel];
+        if (dstFile == null || !await _filesEqual(srcFile, dstFile)) {
+          toWrite.add(rel);
+        } else {
+          unchanged += 1;
+        }
       }
+
+      final toDelete = <String>[
+        for (final rel in dstFiles.keys)
+          if (!srcFiles.containsKey(rel)) rel,
+      ]..sort();
+
+      return FileDiffPlan(
+        toWrite: toWrite,
+        toDelete: toDelete,
+        unchangedCount: unchanged,
+      );
     }
-
-    final toDelete = <String>[
-      for (final rel in dstFiles.keys)
-        if (!srcFiles.containsKey(rel)) rel,
-    ]..sort();
-
-    return FileDiffPlan(
-      toWrite: toWrite,
-      toDelete: toDelete,
-      unchangedCount: unchanged,
-    );
   }
 
   /// Applies [plan] per file, capturing every lock/permission error instead of
@@ -495,6 +491,137 @@ abstract final class AntigravityDiffSync {
   }
 }
 
+bool _isColdPluginDirectorySync(String pluginDirPath) {
+  final dir = Directory(pluginDirPath);
+  if (!dir.existsSync()) return false;
+  if (Directory(p.join(pluginDirPath, 'sidecars')).existsSync()) return true;
+  if (File(p.join(pluginDirPath, 'mcp_config.json')).existsSync()) return true;
+  return PrunedDirWalker.directoryContainsBinarySync(
+    dirPath: pluginDirPath,
+    binarySuffixes: AntigravityDiffSync._binarySuffixes,
+    useSyncPackFilter: true,
+  );
+}
+
+FileDiffPlan _computeDirectoryDiffSync({
+  required String sourceDir,
+  required String targetDir,
+  required bool Function(List<String> relParts, {required bool isDirectory})
+  isExcluded,
+  required bool useSyncIgnore,
+}) {
+  final src = Directory(sourceDir);
+  final dst = Directory(targetDir);
+  final srcFiles = _collectIncludedFilesSync(
+    src,
+    isExcluded,
+    useSyncIgnore: useSyncIgnore,
+    extraIgnoreRoot: useSyncIgnore ? dst : null,
+  );
+  final dstFiles = _collectIncludedFilesSync(
+    dst,
+    isExcluded,
+    useSyncIgnore: useSyncIgnore,
+    extraIgnoreRoot: useSyncIgnore ? src : null,
+  );
+
+  final toWrite = <String>[];
+  var unchanged = 0;
+
+  final sortedSrcKeys = srcFiles.keys.toList()..sort();
+  for (final rel in sortedSrcKeys) {
+    final srcFile = srcFiles[rel]!;
+    final dstFile = dstFiles[rel];
+    if (dstFile == null || !ResilientFileOps.filesEqualSync(srcFile, dstFile)) {
+      toWrite.add(rel);
+    } else {
+      unchanged += 1;
+    }
+  }
+
+  final toDelete = <String>[
+    for (final rel in dstFiles.keys)
+      if (!srcFiles.containsKey(rel)) rel,
+  ]..sort();
+
+  return FileDiffPlan(
+    toWrite: toWrite,
+    toDelete: toDelete,
+    unchangedCount: unchanged,
+  );
+}
+
+Map<String, File> _collectIncludedFilesSync(
+  Directory root,
+  bool Function(List<String> relParts, {required bool isDirectory}) isExcluded, {
+  required bool useSyncIgnore,
+  Directory? extraIgnoreRoot,
+}) {
+  final files = <String, File>{};
+  if (!root.existsSync()) return files;
+  final initialScope = useSyncIgnore
+      ? _enterCombinedScopeSync(
+          const SyncIgnoreScope.empty(),
+          primaryDir: root,
+          extraDir: extraIgnoreRoot,
+          relPosix: '',
+        )
+      : const SyncIgnoreScope.empty();
+  final stack = <({
+    Directory dir,
+    List<String> relParts,
+    SyncIgnoreScope scope,
+  })>[
+    (dir: root, relParts: const [], scope: initialScope),
+  ];
+
+  while (stack.isNotEmpty) {
+    final frame = stack.removeLast();
+    final List<FileSystemEntity> children;
+    try {
+      children = frame.dir.listSync(followLinks: false);
+    } catch (_) {
+      continue;
+    }
+    for (final entity in children) {
+      if (entity is Link) continue;
+      final name = p.basename(entity.path);
+      final nextParts = [...frame.relParts, name];
+      final relPosix = p.posix.joinAll(nextParts);
+      if (entity is Directory) {
+        if (isExcluded(nextParts, isDirectory: true)) continue;
+        if (useSyncIgnore && frame.scope.matches(relPosix, isDirectory: true)) {
+          continue;
+        }
+        final extraDir = extraIgnoreRoot == null
+            ? null
+            : Directory(p.joinAll([extraIgnoreRoot.path, ...nextParts]));
+        final nextScope = useSyncIgnore
+            ? _enterCombinedScopeSync(
+                frame.scope,
+                primaryDir: entity,
+                extraDir: extraDir,
+                relPosix: relPosix,
+              )
+            : frame.scope;
+        stack.add((dir: entity, relParts: nextParts, scope: nextScope));
+      } else if (entity is File) {
+        final allowSyncIgnore =
+            useSyncIgnore && SyncPackFilter.isAllowedDotEntry(name);
+        if (!allowSyncIgnore) {
+          if (isExcluded(nextParts, isDirectory: false)) continue;
+          if (useSyncIgnore &&
+              frame.scope.matches(relPosix, isDirectory: false)) {
+            continue;
+          }
+        }
+        files[relPosix] = entity;
+      }
+    }
+  }
+  return files;
+}
+
 bool _isPluginBinaryPath(String pathOrRel) {
   final lower = pathOrRel.toLowerCase();
   for (final suffix in AntigravityDiffSync._binarySuffixes) {
@@ -677,16 +804,11 @@ _scanExtraPluginsAndColdSync({
         Directory(p.join(entity.path, 'sidecars')).existsSync() ||
         File(p.join(entity.path, 'mcp_config.json')).existsSync();
     if (!isCold) {
-      try {
-        for (final sub in entity.listSync(recursive: true, followLinks: false)) {
-          if (sub is File && _isPluginBinaryPath(sub.path)) {
-            isCold = true;
-            break;
-          }
-        }
-      } catch (_) {
-        isCold = true;
-      }
+      isCold = PrunedDirWalker.directoryContainsBinarySync(
+        dirPath: entity.path,
+        binarySuffixes: AntigravityDiffSync._binarySuffixes,
+        useSyncPackFilter: true,
+      );
     }
     extras.add((
       dirName: dirName,

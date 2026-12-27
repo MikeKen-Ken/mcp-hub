@@ -11,6 +11,8 @@ import '../../models/mcp_transport.dart';
 import '../../services/hub_mcp_constants.dart';
 import '../../widgets/hub_notice/hub_notice.dart';
 import '../../widgets/status_badge.dart';
+import 'edit_server_dialog.dart';
+import 'server_logs_dialog.dart';
 
 class ServerTile extends StatelessWidget {
   const ServerTile({super.key, required this.serverId});
@@ -23,11 +25,21 @@ class ServerTile extends StatelessWidget {
       selector: (_, hub) {
         final server = hub.serverById(serverId);
         if (server == null) return null;
+        final lines = hub.processOutputFor(serverId);
+        String? lastStderr;
+        for (var i = lines.length - 1; i >= 0; i--) {
+          if (lines[i].startsWith('[stderr]')) {
+            lastStderr = lines[i];
+            break;
+          }
+        }
         return _ServerTileSnapshot(
           server: server,
           runtime: hub.runtimeInfoFor(server),
           hubEndpointUrl: hub.hubEndpointUrl,
           hubHostError: hub.hubMcpHost.lastError,
+          outputCount: lines.length,
+          lastStderr: lastStderr,
         );
       },
       builder: (context, snapshot, _) {
@@ -38,13 +50,21 @@ class ServerTile extends StatelessWidget {
   }
 }
 
-class _ServerTileContent extends StatelessWidget {
+class _ServerTileContent extends StatefulWidget {
   const _ServerTileContent({required this.snapshot});
 
   final _ServerTileSnapshot snapshot;
 
   @override
+  State<_ServerTileContent> createState() => _ServerTileContentState();
+}
+
+class _ServerTileContentState extends State<_ServerTileContent> {
+  bool _cloning = false;
+
+  @override
   Widget build(BuildContext context) {
+    final snapshot = widget.snapshot;
     final hub = context.read<HubController>();
     final server = snapshot.server;
     final runtime = snapshot.runtime;
@@ -54,10 +74,13 @@ class _ServerTileContent extends StatelessWidget {
         : 'stdio';
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     final dotColor = runtime.phase == McpRuntimePhase.error
         ? scheme.error
         : runtime.phase.isActive
-        ? AppTheme.success(context)
+        ? semantic.success
+        : runtime.needsClone
+        ? semantic.warning
         : scheme.onSurfaceVariant.withValues(alpha: 0.45);
 
     final endpointOrCmd = server.transport == McpTransport.http
@@ -66,6 +89,18 @@ class _ServerTileContent extends StatelessWidget {
             server.command ?? tr('(未设置命令)', '(command not set)'),
             ...server.args,
           ].join(' ');
+
+    final hasError = runtime.phase == McpRuntimePhase.error;
+    final canRestartOnError =
+        hasError &&
+        ((server.canHubStartProcess && !runtime.needsClone) || isHub);
+    final showActionBar =
+        runtime.needsClone ||
+        runtime.canStart ||
+        runtime.canStop ||
+        runtime.canUpdate ||
+        snapshot.outputCount > 0 ||
+        !isHub;
 
     return Card(
       margin: EdgeInsets.zero,
@@ -105,7 +140,8 @@ class _ServerTileContent extends StatelessWidget {
                           StatusBadge(
                             label: runtime.phaseBadgeLabel,
                             active: runtime.phase.isActive,
-                            error: runtime.phase == McpRuntimePhase.error,
+                            error: hasError,
+                            tonal: runtime.needsClone && !hasError,
                           ),
                           if (server.shouldAutoStartByHub) ...[
                             const SizedBox(width: 6),
@@ -135,9 +171,9 @@ class _ServerTileContent extends StatelessWidget {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
               decoration: BoxDecoration(
-                color: AppTheme.subtleBg(context),
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: AppTheme.hairline(context)),
+                color: semantic.subtleBg,
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+                border: Border.all(color: semantic.hairline),
               ),
               child: Row(
                 children: [
@@ -152,8 +188,10 @@ class _ServerTileContent extends StatelessWidget {
                   Expanded(
                     child: SelectableText(
                       endpointOrCmd,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        fontFamily: 'Consolas',
+                      style: AppTypography.monoOf(
+                        context,
+                        fontSize: 11,
+                        height: 1.4,
                         color: scheme.onSurface,
                       ),
                       maxLines: 2,
@@ -162,25 +200,84 @@ class _ServerTileContent extends StatelessWidget {
                 ],
               ),
             ),
-            if (runtime.lastError != null &&
-                runtime.phase == McpRuntimePhase.error) ...[
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Icon(Icons.error_outline, size: 15, color: scheme.error),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      runtime.lastError!,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.error,
-                      ),
-                    ),
+            if (hasError) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
+                decoration: BoxDecoration(
+                  color: scheme.errorContainer.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(AppRadius.md),
+                  border: Border.all(
+                    color: scheme.error.withValues(alpha: 0.35),
                   ),
-                ],
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.error_outline,
+                          size: 16,
+                          color: scheme.error,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: SelectableText(
+                            runtime.lastError ??
+                                tr('进程异常退出', 'Process exited abnormally'),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onErrorContainer,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (snapshot.lastStderr != null &&
+                        snapshot.lastStderr != runtime.lastError) ...[
+                      const SizedBox(height: 4),
+                      SelectableText(
+                        snapshot.lastStderr!,
+                        style: AppTypography.monoOf(
+                          context,
+                          fontSize: 11,
+                          height: 1.4,
+                          color: scheme.onErrorContainer,
+                        ),
+                        maxLines: 2,
+                      ),
+                    ],
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      alignment: WrapAlignment.end,
+                      children: [
+                        TextButton.icon(
+                          onPressed: () => showServerLogsDialog(
+                            context,
+                            hub: hub,
+                            serverId: server.id,
+                            serverName: server.name,
+                            initialError: runtime.lastError,
+                          ),
+                          icon: const Icon(Icons.article_outlined, size: 16),
+                          label: Text(tr('查看输出日志', 'View Output')),
+                        ),
+                        if (canRestartOnError)
+                          TextButton.icon(
+                            onPressed: () => hub.startServer(server.id),
+                            icon: const Icon(Icons.restart_alt, size: 16),
+                            label: Text(tr('重启', 'Restart')),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ],
-            if (isHub && snapshot.hubHostError != null) ...[
+            ] else if (isHub && snapshot.hubHostError != null) ...[
               const SizedBox(height: 6),
               Text(
                 snapshot.hubHostError!,
@@ -214,17 +311,34 @@ class _ServerTileContent extends StatelessWidget {
                 ],
               ),
             ],
-            if (runtime.canStart ||
-                runtime.canStop ||
-                runtime.canUpdate ||
-                !isHub) ...[
+            if (showActionBar) ...[
               const SizedBox(height: 6),
               Align(
                 alignment: Alignment.centerRight,
                 child: Wrap(
                   spacing: 4,
+                  runSpacing: 4,
                   children: [
-                    if (runtime.canStart)
+                    if (runtime.needsClone)
+                      FilledButton.tonalIcon(
+                        onPressed: _cloning
+                            ? null
+                            : () => _clone(context, hub, server),
+                        icon: _cloning
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.cloud_download_outlined,
+                                size: 16,
+                              ),
+                        label: Text(tr('克隆仓库', 'Clone')),
+                      ),
+                    if (runtime.canStart && !hasError)
                       TextButton.icon(
                         onPressed: () => hub.startServer(server.id),
                         icon: const Icon(Icons.play_arrow, size: 16),
@@ -242,6 +356,28 @@ class _ServerTileContent extends StatelessWidget {
                         icon: const Icon(Icons.cloud_download_outlined, size: 16),
                         label: Text(tr('更新', 'Update')),
                       ),
+                    if (!hasError && snapshot.outputCount > 0)
+                      TextButton.icon(
+                        onPressed: () => showServerLogsDialog(
+                          context,
+                          hub: hub,
+                          serverId: server.id,
+                          serverName: server.name,
+                          initialError: runtime.lastError,
+                        ),
+                        icon: const Icon(Icons.article_outlined, size: 16),
+                        label: Text(tr('查看输出日志', 'View Output')),
+                      ),
+                    if (!isHub)
+                      TextButton.icon(
+                        onPressed: () => showEditServerDialog(
+                          context,
+                          hub: hub,
+                          server: server,
+                        ),
+                        icon: const Icon(Icons.edit_outlined, size: 16),
+                        label: Text(tr('编辑', 'Edit')),
+                      ),
                     if (!isHub)
                       TextButton.icon(
                         onPressed: () => _remove(context, hub, server),
@@ -256,6 +392,24 @@ class _ServerTileContent extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  Future<void> _clone(
+    BuildContext context,
+    HubController hub,
+    McpServerEntry server,
+  ) async {
+    setState(() => _cloning = true);
+    try {
+      final result = await hub.cloneServer(server.id);
+      if (!context.mounted) return;
+      showHubNotice(context, message: result.message, ok: result.ok);
+    } catch (error) {
+      if (!context.mounted) return;
+      showHubNotice(context, message: '$error', ok: false);
+    } finally {
+      if (mounted) setState(() => _cloning = false);
+    }
   }
 
   Future<void> _update(
@@ -298,6 +452,7 @@ class _ServerTileContent extends StatelessWidget {
             child: Text(tr('取消', 'Cancel')),
           ),
           FilledButton(
+            style: AppTheme.destructiveButtonStyle(dialogContext),
             onPressed: () => Navigator.pop(dialogContext, true),
             child: Text(tr('移除', 'Remove')),
           ),
@@ -326,12 +481,16 @@ class _ServerTileSnapshot {
     required this.runtime,
     required this.hubEndpointUrl,
     required this.hubHostError,
+    required this.outputCount,
+    required this.lastStderr,
   });
 
   final McpServerEntry server;
   final McpServerRuntimeInfo runtime;
   final String hubEndpointUrl;
   final String? hubHostError;
+  final int outputCount;
+  final String? lastStderr;
 
   @override
   bool operator ==(Object other) {
@@ -339,10 +498,18 @@ class _ServerTileSnapshot {
         identical(other.server, server) &&
         other.runtime == runtime &&
         other.hubEndpointUrl == hubEndpointUrl &&
-        other.hubHostError == hubHostError;
+        other.hubHostError == hubHostError &&
+        other.outputCount == outputCount &&
+        other.lastStderr == lastStderr;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(server, runtime, hubEndpointUrl, hubHostError);
+  int get hashCode => Object.hash(
+    server,
+    runtime,
+    hubEndpointUrl,
+    hubHostError,
+    outputCount,
+    lastStderr,
+  );
 }

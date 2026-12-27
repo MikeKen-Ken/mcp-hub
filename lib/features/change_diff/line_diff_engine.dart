@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 enum DiffLineKind { context, added, removed }
 
 class DiffLine {
@@ -333,20 +335,39 @@ abstract final class LineDiffEngine {
     ];
   }
 
+  @visibleForTesting
+  static int measureMyersTraceIntsForTest(
+    List<String> a,
+    List<String> b, {
+    int maxEditDistance = 2000,
+  }) {
+    var total = 0;
+    _myersDiff(
+      a,
+      b,
+      maxEditDistance: maxEditDistance,
+      onTraceRowLength: (len) => total += len,
+    );
+    return total;
+  }
+
   static List<_DiffOp>? _myersDiff(
     List<String> a,
     List<String> b, {
     required int maxEditDistance,
+    void Function(int length)? onTraceRowLength,
   }) {
     final n = a.length;
     final m = b.length;
     final maxD = math.min(n + m, maxEditDistance);
     final offset = maxD;
-    var v = Int32List(2 * maxD + 1);
+    final v = Int32List(2 * maxD + 1);
     final trace = <Int32List>[];
 
     for (var d = 0; d <= maxD; d++) {
-      trace.add(Int32List.fromList(v));
+      final slice = v.sublist(offset - d, offset + d + 1);
+      onTraceRowLength?.call(slice.length);
+      trace.add(slice);
       for (var k = -d; k <= d; k += 2) {
         final kIdx = k + offset;
         int x;
@@ -362,7 +383,7 @@ abstract final class LineDiffEngine {
         }
         v[kIdx] = x;
         if (x >= n && y >= m) {
-          return _backtrackMyers(a, b, trace, offset);
+          return _backtrackMyers(a, b, trace);
         }
       }
     }
@@ -373,22 +394,30 @@ abstract final class LineDiffEngine {
     List<String> a,
     List<String> b,
     List<Int32List> trace,
-    int offset,
   ) {
     var x = a.length;
     var y = b.length;
     final reversedOps = <_DiffOp>[];
 
     for (var d = trace.length - 1; d >= 0; d--) {
+      if (d == 0) {
+        while (x > 0 && y > 0) {
+          x--;
+          y--;
+          reversedOps.add(_DiffOp(DiffLineKind.context, a[x]));
+        }
+        continue;
+      }
+
       final v = trace[d];
       final k = x - y;
       int prevK;
-      if (k == -d || (k != d && v[k - 1 + offset] < v[k + 1 + offset])) {
+      if (k == -d || (k != d && v[k - 1 + d] < v[k + 1 + d])) {
         prevK = k + 1;
       } else {
         prevK = k - 1;
       }
-      final prevX = v[prevK + offset];
+      final prevX = v[prevK + d];
       final prevY = prevX - prevK;
 
       while (x > prevX && y > prevY) {
@@ -397,14 +426,12 @@ abstract final class LineDiffEngine {
         reversedOps.add(_DiffOp(DiffLineKind.context, a[x]));
       }
 
-      if (d > 0) {
-        if (x == prevX) {
-          y--;
-          reversedOps.add(_DiffOp(DiffLineKind.added, b[y]));
-        } else {
-          x--;
-          reversedOps.add(_DiffOp(DiffLineKind.removed, a[x]));
-        }
+      if (x == prevX) {
+        y--;
+        reversedOps.add(_DiffOp(DiffLineKind.added, b[y]));
+      } else {
+        x--;
+        reversedOps.add(_DiffOp(DiffLineKind.removed, a[x]));
       }
     }
 

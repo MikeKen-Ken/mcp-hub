@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -182,11 +184,13 @@ void main() {
     await tester.pumpAndSettle();
 
     final ctx = tester.element(find.byType(Navigator).first);
-    pushAppPage<void>(
-      ctx,
-      const PopScope(
-        canPop: false,
-        child: Scaffold(body: Center(child: Text('LOCKED_ROUTE'))),
+    unawaited(
+      pushAppPage<void>(
+        ctx,
+        const PopScope(
+          canPop: false,
+          child: Scaffold(body: Center(child: Text('LOCKED_ROUTE'))),
+        ),
       ),
     );
     await tester.pumpAndSettle();

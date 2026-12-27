@@ -766,6 +766,7 @@ class _FakeConfigBackupService extends ConfigBackupService {
     required List<McpServerEntry> servers,
     String? contentFingerprint,
     List<ZipSourceEntry>? precollectedEntries,
+    bool maskServerEnvSecrets = false,
   }) async {
     exportCalls += 1;
     lastPath = zipPath;

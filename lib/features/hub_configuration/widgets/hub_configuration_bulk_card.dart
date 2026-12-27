@@ -5,6 +5,7 @@ import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
 import '../../../common/package_time.dart';
 import '../../../controllers/hub_controller.dart';
+import '../../../features/antigravity_plugins/antigravity_plugins.dart';
 import '../../../features/change_diff/change_diff.dart';
 import '../../../features/skill_sync/skill_sync.dart';
 import '../../../services/mcp_paths.dart';
@@ -12,9 +13,10 @@ import '../../../webdav/webdav_sync_service.dart';
 import '../../../widgets/hub_notice/hub_notice.dart';
 import '../../../widgets/op_status/op_status.dart';
 import '../../../widgets/sync_confirm/sync_confirm.dart';
+import '../hub_configuration_session.dart';
 import 'directory_path_row.dart';
 
-/// 同步中心顶部的三步可视化工作流卡片：云端同步 → 应用到本地（Cursor）→ 分发全平台。
+/// 同步中心顶部的批量同步卡片：按 ADR 0004 分为「云端同步」与「本机落地与分发」两区。
 class HubConfigurationBulkCard extends StatelessWidget {
   const HubConfigurationBulkCard({super.key, this.onInspectChanges});
 
@@ -31,318 +33,361 @@ class HubConfigurationBulkCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final hub = context.watch<HubController>();
-    final supported = hub.isDesktopSupported;
-    final webDavReady = hub.isWebDavReady;
-    final busy = hub.isSyncBusy;
+    final supported = context.select<HubController, bool>(
+      (h) => h.isDesktopSupported,
+    );
+    final webDavReady = context.select<HubController, bool>(
+      (h) => h.isWebDavReady,
+    );
+    final missingEnvKey = context.select<HubController, String>((h) {
+      final buf = StringBuffer();
+      for (final s in h.servers) {
+        if (s.builtIn) continue;
+        for (final name in s.requiredEnvNames) {
+          if ((s.env[name] ?? '').isEmpty) {
+            buf.write('${s.id}\x00${s.name}\x00$name\n');
+          }
+        }
+      }
+      return buf.toString();
+    });
+    assert(missingEnvKey.isNotEmpty || missingEnvKey.isEmpty);
+    final hubConfiguration =
+        context.select<HubController, HubConfigurationSession>(
+          (h) => h.hubConfiguration,
+        );
+    final webDavSync = context.select<HubController, WebDavSyncService>(
+      (h) => h.webDavSync,
+    );
+    final skillSync = context.select<HubController, SkillSyncService>(
+      (h) => h.skillSync,
+    );
+    final antigravityPlugins =
+        context.select<HubController, AntigravityPluginSyncService>(
+          (h) => h.antigravityPlugins,
+        );
+    final hub = context.read<HubController>();
+    final theme = Theme.of(context);
 
-    final step1 = _PipelineStage(
-      stepNumber: '1',
-      title: tr('云端同步（WebDAV）', 'Cloud Sync (WebDAV)'),
-      subtitle: tr('云端 ↔ 本地缓存', 'Remote ↔ Local cache'),
-      child: Wrap(
-        spacing: 6,
-        runSpacing: 6,
-        children: [
-          FilledButton.tonalIcon(
-            onPressed: !supported || !webDavReady || busy
-                ? null
-                : () async {
-                    final confirmed = await confirmHubConfigurationDownload(
-                      context,
-                      loadCatalogUploadedAt: hub.peekRemoteCatalogUploadedAt,
-                      folderPackages: [
-                        for (final resource in AgentResourceKind.values)
-                          RemotePackageDateQuery(
-                            label: resource.label,
-                            load: () =>
-                                hub.peekRemoteResourceUploadedAt(resource),
-                          ),
-                        RemotePackageDateQuery(
-                          label: tr(
-                            'Antigravity 插件与配置',
-                            'Antigravity Plugins & Config',
-                          ),
-                          load: hub.antigravityPlugins.peekRemoteUploadedAt,
-                        ),
-                      ],
-                    );
-                    if (!confirmed || !context.mounted) return;
-                    await _run(context, () async {
-                      final result = await hub.hubConfiguration.download();
-                      return (ok: result.ok, message: result.message);
-                    });
-                  },
-            icon: const Icon(Icons.cloud_download_outlined, size: 16),
-            label: Text(tr('下载 Hub 配置', 'Download Hub configuration')),
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        hubConfiguration,
+        webDavSync,
+        skillSync,
+        antigravityPlugins,
+      ]),
+      builder: (context, _) {
+        final busy = hub.isSyncBusy;
+
+        final cloudZone = _SyncActionZone(
+          icon: Icons.cloud_sync_outlined,
+          title: tr('云端同步', 'Cloud Sync'),
+          subtitle: tr(
+            'WebDAV 云端 ↔ 本机（清单即时生效，资源先入缓存）',
+            'WebDAV Remote ↔ Local (Catalog is live; resources stage in cache)',
           ),
-          OutlinedButton.icon(
-            onPressed: !supported || !webDavReady || busy
-                ? null
-                : () async {
-                    final confirmed = await confirmHubConfigurationMerge(
-                      context,
-                    );
-                    if (!confirmed || !context.mounted) return;
-                    await _run(context, () async {
-                      final result = await hub.hubConfiguration.merge();
-                      return (ok: result.ok, message: result.message);
-                    });
-                  },
-            icon: const Icon(Icons.merge_outlined, size: 16),
-            label: Text(tr('合并 Hub 配置', 'Merge Hub configuration')),
-          ),
-          OutlinedButton.icon(
-            onPressed: !supported || !webDavReady || busy
-                ? null
-                : () async {
-                    final confirmed = await confirmRemoteOverwrite(
-                      context,
-                      scope: tr(
-                        'Hub 配置、服务开关和路径、客户端资源、Antigravity 和 Codex 插件。环境变量只传名称。命令参数、URL 和文件内容会原样上传，请先确认没有写入密钥。',
-                        'Hub settings, service flags and paths, client files, Antigravity and Codex plugins. Only environment names are sent. Check arguments, URLs and files for secrets.',
-                      ),
-                      onInspectChanges: onInspectChanges == null
-                          ? null
-                          : () =>
-                                onInspectChanges!(DiffCompareMode.uncommitted),
-                      loadWarningBanner: () async {
-                        final remoteCatAt = await hub
-                            .peekRemoteCatalogUploadedAt();
-                        final localCatAt = hub.webDavSync.catalogUploadedAt;
-                        if (remoteCatAt != null &&
-                            (localCatAt == null ||
-                                remoteCatAt.isAfter(localCatAt))) {
-                          return tr(
-                            '远端 MCP 清单似乎比本机更新（${formatPackageTime(remoteCatAt)}），建议先点「合并 Hub 配置」再上传。',
-                            'Remote Catalog appears newer (${formatPackageTime(remoteCatAt)}). Consider running “Merge Hub configuration” before uploading.',
-                          );
-                        }
-                        return null;
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: !supported || !webDavReady || busy
+                    ? null
+                    : () async {
+                        final confirmed =
+                            await confirmHubConfigurationDownload(
+                              context,
+                              loadCatalogUploadedAt:
+                                  hub.peekRemoteCatalogUploadedAt,
+                              folderPackages: [
+                                for (final resource in AgentResourceKind.values)
+                                  RemotePackageDateQuery(
+                                    label: resource.label,
+                                    load: () =>
+                                        hub.peekRemoteResourceUploadedAt(
+                                          resource,
+                                        ),
+                                  ),
+                                RemotePackageDateQuery(
+                                  label: tr(
+                                    'Antigravity 插件与配置',
+                                    'Antigravity Plugins & Config',
+                                  ),
+                                  load: hub
+                                      .antigravityPlugins
+                                      .peekRemoteUploadedAt,
+                                ),
+                              ],
+                            );
+                        if (!confirmed || !context.mounted) return;
+                        await _run(context, () async {
+                          final result = await hub.hubConfiguration.download();
+                          return (ok: result.ok, message: result.message);
+                        });
                       },
-                    );
-                    if (!confirmed || !context.mounted) return;
-                    await _run(context, () async {
-                      final result = await hub.hubConfiguration.upload();
-                      return (ok: result.ok, message: result.message);
-                    });
-                  },
-            icon: const Icon(Icons.cloud_upload_outlined, size: 16),
-            label: Text(tr('上传 Hub 配置', 'Upload Hub configuration')),
+                icon: const Icon(Icons.cloud_download_outlined, size: 16),
+                label: Text(tr('下载 Hub 配置', 'Download Hub configuration')),
+              ),
+              OutlinedButton.icon(
+                onPressed: !supported || !webDavReady || busy
+                    ? null
+                    : () async {
+                        final confirmed = await confirmHubConfigurationMerge(
+                          context,
+                        );
+                        if (!confirmed || !context.mounted) return;
+                        await _run(context, () async {
+                          final result = await hub.hubConfiguration.merge();
+                          return (ok: result.ok, message: result.message);
+                        });
+                      },
+                icon: const Icon(Icons.merge_outlined, size: 16),
+                label: Text(tr('合并 Hub 配置', 'Merge Hub configuration')),
+              ),
+              OutlinedButton.icon(
+                onPressed: !supported || !webDavReady || busy
+                    ? null
+                    : () async {
+                        final confirmed = await confirmRemoteOverwrite(
+                          context,
+                          scope: tr(
+                            'Hub 配置、服务开关和路径、客户端资源、Antigravity 和 Codex 插件。环境变量只传名称。命令参数、URL 和文件内容会原样上传，请先确认没有写入密钥。',
+                            'Hub settings, service flags and paths, client files, Antigravity and Codex plugins. Only environment names are sent. Check arguments, URLs and files for secrets.',
+                          ),
+                          onInspectChanges: onInspectChanges == null
+                              ? null
+                              : () => onInspectChanges!(
+                                  DiffCompareMode.uncommitted,
+                                ),
+                          loadWarningBanner: () async {
+                            final remoteCatAt = await hub
+                                .peekRemoteCatalogUploadedAt();
+                            final localCatAt = hub.webDavSync.catalogUploadedAt;
+                            if (remoteCatAt != null &&
+                                (localCatAt == null ||
+                                    remoteCatAt.isAfter(localCatAt))) {
+                              return tr(
+                                '远端 MCP 清单似乎比本机更新（${formatPackageTime(remoteCatAt)}），建议先点「合并 Hub 配置」再上传。',
+                                'Remote Catalog appears newer (${formatPackageTime(remoteCatAt)}). Consider running “Merge Hub configuration” before uploading.',
+                              );
+                            }
+                            return null;
+                          },
+                        );
+                        if (!confirmed || !context.mounted) return;
+                        await _run(context, () async {
+                          final result = await hub.hubConfiguration.upload();
+                          return (ok: result.ok, message: result.message);
+                        });
+                      },
+                icon: const Icon(Icons.cloud_upload_outlined, size: 16),
+                label: Text(tr('上传 Hub 配置', 'Upload Hub configuration')),
+              ),
+            ],
           ),
-        ],
-      ),
-    );
+        );
 
-    final step2 = _PipelineStage(
-      stepNumber: '2',
-      title: tr('应用到本地（Antigravity）', 'Apply Locally (Antigravity)'),
-      subtitle: tr('本地缓存 → ~/.gemini', 'Cache → ~/.gemini'),
-      child: FilledButton.icon(
-        onPressed: !supported || busy
-            ? null
-            : () async {
-                final confirmed = await confirmFolderResourcesApply(
-                  context,
-                  onInspectChanges: onInspectChanges == null
-                      ? null
-                      : () => onInspectChanges!(DiffCompareMode.pendingApply),
-                );
-                if (!confirmed || !context.mounted) return;
-                await _run(context, () async {
-                  final result = await hub.applyAllResourcesFromCache();
-                  return (ok: result.ok, message: result.message);
-                });
-              },
-        icon: const Icon(Icons.install_desktop_outlined, size: 16),
-        label: Text(tr('应用文件夹资源', 'Apply Folder resources')),
-      ),
-    );
+        final localZone = _SyncActionZone(
+          icon: Icons.devices_outlined,
+          title: tr('本机落地与分发', 'Local Apply & Distribute'),
+          subtitle: tr(
+            '本地缓存 → ~/.gemini → Cursor / Codex / OpenCode',
+            'Local cache → ~/.gemini → Cursor / Codex / OpenCode',
+          ),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.icon(
+                onPressed: !supported || busy
+                    ? null
+                    : () async {
+                        final confirmed = await confirmFolderResourcesApply(
+                          context,
+                          onInspectChanges: onInspectChanges == null
+                              ? null
+                              : () => onInspectChanges!(
+                                  DiffCompareMode.pendingApply,
+                                ),
+                        );
+                        if (!confirmed || !context.mounted) return;
+                        await _run(context, () async {
+                          final result = await hub.applyAllResourcesFromCache();
+                          return (ok: result.ok, message: result.message);
+                        });
+                      },
+                icon: const Icon(Icons.install_desktop_outlined, size: 16),
+                label: Text(tr('应用文件夹资源', 'Apply Folder resources')),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: !supported || busy
+                    ? null
+                    : () => _run(context, () async {
+                        final result = await hub
+                            .convertAllResourcesFromCursor();
+                        return (ok: result.ok, message: result.message);
+                      }),
+                icon: const Icon(Icons.transform_outlined, size: 16),
+                label: Text(tr('转换文件夹资源', 'Convert Folder resources')),
+              ),
+            ],
+          ),
+        );
 
-    final step3 = _PipelineStage(
-      stepNumber: '3',
-      title: tr('分发全平台', 'Distribute to Clients'),
-      subtitle: tr(
-        'Antigravity → Cursor / Codex / OpenCode 等',
-        'Antigravity → Cursor / Codex / OpenCode',
-      ),
-      child: FilledButton.icon(
-        onPressed: !supported || busy
-            ? null
-            : () => _run(context, () async {
-                final result = await hub.convertAllResourcesFromCursor();
-                return (ok: result.ok, message: result.message);
-              }),
-        icon: const Icon(Icons.transform_outlined, size: 16),
-        label: Text(tr('转换文件夹资源', 'Convert Folder resources')),
-      ),
-    );
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+        return Card(
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        tr('三步批量同步流程', 'Three-Step Sync Pipeline'),
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        tr(
-                          '第 1 步同步 MCP 清单与文件夹资源缓存；第 2、3 步将文件夹资源落地到 Antigravity 并分发给其他客户端。',
-                          'Step 1 syncs Catalog & Folder caches; Steps 2–3 apply Folder resources to Antigravity (~/.gemini) and distribute across clients.',
-                        ),
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    ],
-                  ),
+                Text(
+                  tr('批量同步与分发', 'Bulk Sync & Distribute'),
+                  style: theme.textTheme.titleMedium,
                 ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            LayoutBuilder(
-              builder: (context, constraints) {
-                if (constraints.maxWidth >= 780) {
-                  return IntrinsicHeight(
-                    child: Row(
+                const SizedBox(height: 2),
+                Text(
+                  tr(
+                    '按操作域拆分为云端同步与本机落地分发：清单下载与合并直接生效，文件夹资源先入缓存再按需应用与转换。',
+                    'Organized into Cloud Sync and Local Apply & Distribute: Catalog download/merge is live; Folder resources stage in cache before apply and conversion.',
+                  ),
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 14),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    if (constraints.maxWidth >= 780) {
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(flex: 6, child: cloudZone),
+                          const SizedBox(width: 12),
+                          Expanded(flex: 5, child: localZone),
+                        ],
+                      );
+                    }
+                    return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Expanded(flex: 5, child: step1),
-                        const _PipelineArrow(horizontal: true),
-                        Expanded(flex: 3, child: step2),
-                        const _PipelineArrow(horizontal: true),
-                        Expanded(flex: 3, child: step3),
+                        cloudZone,
+                        const SizedBox(height: 10),
+                        localZone,
                       ],
-                    ),
-                  );
-                }
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    step1,
-                    const _PipelineArrow(horizontal: false),
-                    step2,
-                    const _PipelineArrow(horizontal: false),
-                    step3,
-                  ],
-                );
-              },
-            ),
-            OpStatusBar(
-              progress: hub.hubConfiguration.busy
-                  ? (hub.isWebDavSyncing
-                        ? hub.webDavSync.progress
-                        : (hub.skillSync.status == SkillSyncStatus.syncing
-                              ? hub.skillSync.progress
-                              : (hub.antigravityPlugins.status ==
-                                        SkillSyncStatus.syncing
-                                    ? hub.antigravityPlugins.progress
-                                    : null)))
-                  : (hub.skillSync.status == SkillSyncStatus.syncing &&
-                            hub.skillSync.lastResource == null
-                        ? hub.skillSync.progress
-                        : null),
-              errorMessage: busy
-                  ? null
-                  : [
-                      if (hub.webDavSync.status == CatalogSyncStatus.error)
-                        hub.webDavSync.lastError,
-                      hub.skillSync.failureFor(null),
-                    ].whereType<String>().join('\n'),
-            ),
-            const SizedBox(height: 10),
-            const Divider(),
-            Text(
-              tr(
-                '上传和下载包含 Hub 偏好、客户端资源和插件。WebDAV 设置与 MCP 环境变量值保留在本机。合并仅处理原有清单与资源。',
-                'Upload and download include preferences, client files and plugins. WebDAV and environment values stay local. Merge handles only the original catalog and resources.',
-              ),
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            for (final server in hub.servers.where((s) => !s.builtIn))
-              for (final name in server.requiredEnvNames)
-                if ((server.env[name] ?? '').isEmpty)
-                  TextButton(
-                    onPressed: busy
-                        ? null
-                        : () async {
-                            final value = await showDialog<String>(
-                              context: context,
-                              builder: (_) => LocalVariableDialog(
-                                label: '${server.name} · $name',
-                              ),
-                            );
-                            if (value == null ||
-                                value.isEmpty ||
-                                !context.mounted) {
-                              return;
-                            }
-                            try {
-                              await hub.saveLocalVariable(
-                                server.id,
-                                name,
-                                value,
-                              );
-                            } catch (_) {
-                              if (context.mounted) {
-                                showHubNotice(
-                                  context,
-                                  message: tr('保存失败，请重试', 'Could not save'),
-                                  ok: false,
-                                );
-                              }
-                            }
-                          },
-                    child: Text(
-                      '${tr("本机待填写", "Missing locally")} · ${server.name} · $name',
-                    ),
-                  ),
-            ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              childrenPadding: const EdgeInsets.only(bottom: 6),
-              title: Text(
-                tr('查看缓存目录', 'View Cache Directories'),
-                style: Theme.of(context).textTheme.labelLarge,
-              ),
-              children: [
-                DirectoryPathRow(
-                  label: tr('Skill 缓存根目录', 'Skill cache root'),
-                  displayPath: McpPaths.skillsCacheRoot,
-                  directoryPath: McpPaths.skillsCacheRoot,
-                  enabled: supported,
+                    );
+                  },
                 ),
-                DirectoryPathRow(
-                  label: tr('其他资源缓存根目录', 'Other resource cache root'),
-                  displayPath: McpPaths.agentResourcesCacheRoot,
-                  directoryPath: McpPaths.agentResourcesCacheRoot,
-                  enabled: supported,
+                OpStatusBar(
+                  progress: hub.hubConfiguration.busy
+                      ? (hub.isWebDavSyncing
+                            ? hub.webDavSync.progress
+                            : (hub.skillSync.status == SkillSyncStatus.syncing
+                                  ? hub.skillSync.progress
+                                  : (hub.antigravityPlugins.status ==
+                                            SkillSyncStatus.syncing
+                                        ? hub.antigravityPlugins.progress
+                                        : null)))
+                      : (hub.skillSync.status == SkillSyncStatus.syncing &&
+                                hub.skillSync.lastResource == null
+                            ? hub.skillSync.progress
+                            : null),
+                  errorMessage: busy
+                      ? null
+                      : [
+                          if (hub.webDavSync.status == CatalogSyncStatus.error)
+                            hub.webDavSync.lastError,
+                          hub.skillSync.failureFor(null),
+                        ].whereType<String>().join('\n'),
+                ),
+                const SizedBox(height: 10),
+                const Divider(),
+                Text(
+                  tr(
+                    '上传和下载包含 Hub 偏好、客户端资源和插件。WebDAV 设置与 MCP 环境变量值保留在本机。合并仅处理原有清单与资源。',
+                    'Upload and download include preferences, client files and plugins. WebDAV and environment values stay local. Merge handles only the original catalog and resources.',
+                  ),
+                  style: theme.textTheme.bodySmall,
+                ),
+                for (final server in hub.servers.where((s) => !s.builtIn))
+                  for (final name in server.requiredEnvNames)
+                    if ((server.env[name] ?? '').isEmpty)
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () async {
+                                final value = await showDialog<String>(
+                                  context: context,
+                                  builder: (_) => LocalVariableDialog(
+                                    label: '${server.name} · $name',
+                                  ),
+                                );
+                                if (value == null ||
+                                    value.isEmpty ||
+                                    !context.mounted) {
+                                  return;
+                                }
+                                try {
+                                  await hub.saveLocalVariable(
+                                    server.id,
+                                    name,
+                                    value,
+                                  );
+                                } catch (_) {
+                                  if (context.mounted) {
+                                    showHubNotice(
+                                      context,
+                                      message: tr(
+                                        '保存失败，请重试',
+                                        'Could not save',
+                                      ),
+                                      ok: false,
+                                    );
+                                  }
+                                }
+                              },
+                        child: Text(
+                          '${tr("本机待填写", "Missing locally")} · ${server.name} · $name',
+                        ),
+                      ),
+                ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  childrenPadding: const EdgeInsets.only(bottom: 6),
+                  title: Text(
+                    tr('查看缓存目录', 'View Cache Directories'),
+                    style: theme.textTheme.labelLarge,
+                  ),
+                  children: [
+                    DirectoryPathRow(
+                      label: tr('Skill 缓存根目录', 'Skill cache root'),
+                      displayPath: McpPaths.skillsCacheRoot,
+                      directoryPath: McpPaths.skillsCacheRoot,
+                      enabled: supported,
+                    ),
+                    DirectoryPathRow(
+                      label: tr('其他资源缓存根目录', 'Other resource cache root'),
+                      displayPath: McpPaths.agentResourcesCacheRoot,
+                      directoryPath: McpPaths.agentResourcesCacheRoot,
+                      enabled: supported,
+                    ),
+                  ],
                 ),
               ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }
 
-class _PipelineStage extends StatelessWidget {
-  const _PipelineStage({
-    required this.stepNumber,
+class _SyncActionZone extends StatelessWidget {
+  const _SyncActionZone({
+    required this.icon,
     required this.title,
     required this.subtitle,
     required this.child,
   });
 
-  final String stepNumber;
+  final IconData icon;
   final String title;
   final String subtitle;
   final Widget child;
@@ -351,35 +396,21 @@ class _PipelineStage extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: AppTheme.subtleBg(context),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: AppTheme.hairline(context)),
+        color: semantic.subtleBg,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        border: Border.all(color: semantic.hairline),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Container(
-                width: 20,
-                height: 20,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: scheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  stepNumber,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: scheme.onPrimaryContainer,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
+              Icon(icon, size: 16, color: scheme.primary),
+              const SizedBox(width: 6),
               Expanded(
                 child: Text(
                   title,
@@ -394,32 +425,6 @@ class _PipelineStage extends StatelessWidget {
           const SizedBox(height: 10),
           child,
         ],
-      ),
-    );
-  }
-}
-
-class _PipelineArrow extends StatelessWidget {
-  const _PipelineArrow({required this.horizontal});
-
-  final bool horizontal;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = Theme.of(
-      context,
-    ).colorScheme.onSurfaceVariant.withValues(alpha: 0.45);
-    return Padding(
-      padding: EdgeInsets.symmetric(
-        horizontal: horizontal ? 4 : 0,
-        vertical: horizontal ? 0 : 4,
-      ),
-      child: Center(
-        child: Icon(
-          horizontal ? Icons.arrow_forward : Icons.arrow_downward,
-          size: 16,
-          color: color,
-        ),
       ),
     );
   }

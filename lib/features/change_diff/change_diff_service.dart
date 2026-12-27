@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -9,10 +10,11 @@ import 'package:path/path.dart' as p;
 import '../../common/agent_platforms.dart';
 import '../../common/app_locale.dart';
 import '../../common/package_time.dart';
+import '../../common/pruned_dir_walker.dart';
 import '../../common/resilient_file_ops.dart';
 import '../../models/mcp_server_entry.dart';
 import '../../services/mcp_paths.dart';
-import '../../webdav/zip_directory_codec.dart';
+import '../../webdav/zip_package_meta.dart';
 import '../antigravity_plugins/antigravity_plugins.dart';
 import '../config_backup/config_backup.dart';
 import '../skill_sync/agent_resource_kind.dart';
@@ -132,8 +134,24 @@ class ChangeDiffService extends ChangeNotifier {
   final DiffZipSnapshotStore _snapshotStore = DiffZipSnapshotStore();
   Future<void>? _badgeInFlight;
   bool _badgeRerun = false;
+  Timer? _badgeDebounceTimer;
+
+  void scheduleUncommittedBadgeRefresh({
+    Duration delay = const Duration(milliseconds: 200),
+  }) {
+    if (_disposed) return;
+    _badgeDebounceTimer?.cancel();
+    _badgeDebounceTimer = Timer(delay, () {
+      _badgeDebounceTimer = null;
+      if (!_disposed) {
+        unawaited(refreshUncommittedBadge());
+      }
+    });
+  }
 
   Future<void> refreshUncommittedBadge() {
+    _badgeDebounceTimer?.cancel();
+    _badgeDebounceTimer = null;
     final active = _badgeInFlight;
     if (active != null) {
       _badgeRerun = true;
@@ -221,7 +239,11 @@ class ChangeDiffService extends ChangeNotifier {
       capturedAt ??= (await baselineFile.lastModified()).toUtc();
       final before = zipResult.snapshot;
       final servers = await _loadServers();
-      final after = await _collectLiveSnapshot(servers);
+      final maskServerEnvSecrets = await _baselineCatalogUsesMaskedEnv(before);
+      final after = await _collectLiveSnapshot(
+        servers,
+        maskServerEnvSecrets: maskServerEnvSecrets,
+      );
       final items = _diffMaps(before, after, canRestoreFromBefore: true);
 
       if (startEpoch == _baselineEpoch) {
@@ -683,6 +705,19 @@ class ChangeDiffService extends ChangeNotifier {
         ? Uint8List(0)
         : (await item.after!.loadBytes() ?? Uint8List(0));
 
+    Map<String, String> unmaskEnvHashes = const {};
+    if (!maskSecrets && item.key == ConfigBackupPaths.catalogFile) {
+      final servers = await _loadServers();
+      unmaskEnvHashes = {
+        for (final server in servers)
+          for (final entry in server.env.entries)
+            ConfigBackupService.maskEnvValueDeterministic(
+              entry.key,
+              entry.value,
+            ): entry.value,
+      };
+    }
+
     final itemKey = item.key;
     return Isolate.run(
       () => _computeTextDiffIsolate(
@@ -691,6 +726,7 @@ class ChangeDiffService extends ChangeNotifier {
         afterBytes: afterBytes,
         maskSecrets: maskSecrets,
         contextLines: contextLines,
+        unmaskEnvHashes: unmaskEnvHashes,
       ),
     );
   }
@@ -739,7 +775,7 @@ class ChangeDiffService extends ChangeNotifier {
             await ResilientFileOps.deleteEntityResilient(targetFile);
           } else {
             await ResilientFileOps.writeStringAtomic(targetFile, keptRaw);
-            await refreshUncommittedBadge();
+            scheduleUncommittedBadgeRefresh();
             return (
               ok: true,
               message: tr(
@@ -751,7 +787,7 @@ class ChangeDiffService extends ChangeNotifier {
         } else if (await targetFile.exists()) {
           await ResilientFileOps.deleteEntityResilient(targetFile);
         }
-        await refreshUncommittedBadge();
+        scheduleUncommittedBadgeRefresh();
         return (
           ok: true,
           message: tr(
@@ -786,7 +822,7 @@ class ChangeDiffService extends ChangeNotifier {
         await ResilientFileOps.writeBytesAtomic(targetFile, bytes);
       }
 
-      await refreshUncommittedBadge();
+      scheduleUncommittedBadgeRefresh();
       return (
         ok: true,
         message: tr(
@@ -802,17 +838,47 @@ class ChangeDiffService extends ChangeNotifier {
     }
   }
 
-  Future<Map<String, SnapshotFileEntry>> _collectLiveSnapshot(
-    List<McpServerEntry> servers,
+  static final RegExp _sha256EnvPattern = RegExp(r'^sha256:[0-9a-f]{64}$');
+
+  Future<bool> _baselineCatalogUsesMaskedEnv(
+    Map<String, SnapshotFileEntry> before,
   ) async {
+    final catalogEntry = before[ConfigBackupPaths.catalogFile];
+    if (catalogEntry == null) return true;
+    try {
+      final bytes = await catalogEntry.loadBytes();
+      if (bytes == null) return true;
+      final decoded = jsonDecode(utf8.decode(bytes, allowMalformed: true));
+      if (decoded is! Map<String, dynamic>) return true;
+      final rawServers = decoded['servers'];
+      if (rawServers is! List) return true;
+      for (final item in rawServers) {
+        if (item is! Map) continue;
+        final env = item['env'];
+        if (env is! Map || env.isEmpty) continue;
+        for (final value in env.values) {
+          if (value is String && !_sha256EnvPattern.hasMatch(value)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<Map<String, SnapshotFileEntry>> _collectLiveSnapshot(
+    List<McpServerEntry> servers, {
+    bool maskServerEnvSecrets = false,
+  }) async {
     final map = <String, SnapshotFileEntry>{};
 
     // 1) MCP Catalog (matches ConfigBackupService.exportToZip format)
-    final catalogText = const JsonEncoder.withIndent('  ').convert({
-      'version': 1,
-      'servers': servers.map((s) => s.toJson()).toList(),
-    });
-    final catalogBytes = Uint8List.fromList(utf8.encode(catalogText));
+    final catalogBytes = ConfigBackupService.serializeCatalogJsonBytes(
+      servers,
+      maskServerEnvSecrets: maskServerEnvSecrets,
+    );
     map[ConfigBackupPaths.catalogFile] = SnapshotFileEntry(
       key: ConfigBackupPaths.catalogFile,
       section: DiffSection.catalog,
@@ -823,132 +889,88 @@ class ChangeDiffService extends ChangeNotifier {
       localAbsolutePath: McpPaths.catalogPath,
     );
 
-    // 2) Primary Skill / Rule resources (Antigravity; supports single-file GEMINI.md or directory)
+    final resourceSpecs =
+        <({String livePath, String zipPrefix, DiffSection section})>[];
     for (final resource in AgentResourceKind.values) {
       if (resource == AgentResourceKind.hook) continue;
       for (final target in resource.webDavTargets) {
         final livePath = _liveResourcePathProvider(resource, target);
         if (livePath == null) continue;
-        final zipPrefix = ConfigBackupPaths.resourceZipDir(resource, target);
-        final section = _sectionForResource(resource);
-        final type = FileSystemEntity.typeSync(livePath, followLinks: false);
-        if (type == FileSystemEntityType.notFound) continue;
-        if (type == FileSystemEntityType.file) {
-          await _addFileEntry(
-            file: File(livePath),
-            key: '$zipPrefix/${p.basename(livePath)}',
-            displayPath: p.basename(livePath),
-            section: section,
-            targetMap: map,
-            attachLocalPath: true,
-          );
-          continue;
-        }
-        await _collectDirectoryFiles(
-          dirPath: livePath,
-          keyPrefix: zipPrefix,
-          displayPrefix: '',
-          section: section,
-          targetMap: map,
-          skipDotSegments: true,
-          attachLocalPath: true,
-        );
+        resourceSpecs.add((
+          livePath: livePath,
+          zipPrefix: ConfigBackupPaths.resourceZipDir(resource, target),
+          section: _sectionForResource(resource),
+        ));
       }
     }
 
-    // 3) Primary Hooks (`hooks.json` + `hooks/`)
     final hooksLayout = _cursorHooksLayoutProvider();
     final hookTarget = AgentResourceKind.hook.webDavTargets.firstOrNull;
-    if (hooksLayout != null && hookTarget != null) {
-      final hookZipPrefix = ConfigBackupPaths.resourceZipDir(
-        AgentResourceKind.hook,
-        hookTarget,
-      );
-      final jsonFile = File(hooksLayout.hooksJsonPath);
-      if (await jsonFile.exists()) {
-        await _addFileEntry(
-          file: jsonFile,
-          key: '$hookZipPrefix/${CursorHooksBundle.jsonFileName}',
-          displayPath: CursorHooksBundle.jsonFileName,
-          section: DiffSection.hook,
-          targetMap: map,
-          attachLocalPath: true,
-        );
-      }
-      if (await Directory(hooksLayout.hooksDirectoryPath).exists()) {
-        await _collectDirectoryFiles(
-          dirPath: hooksLayout.hooksDirectoryPath,
-          keyPrefix: '$hookZipPrefix/${CursorHooksBundle.scriptsDirName}',
-          displayPrefix: '${CursorHooksBundle.scriptsDirName}/',
-          section: DiffSection.hook,
-          targetMap: map,
-          skipDotSegments: true,
-          attachLocalPath: true,
-        );
-      }
-    }
-
-    // 4) Codex AGENTS.md
-    final agentsMd = _codexAgentsMdPathProvider();
-    if (agentsMd != null) {
-      final agentsFile = File(agentsMd);
-      if (await agentsFile.exists()) {
-        await _addFileEntry(
-          file: agentsFile,
-          key: ConfigBackupPaths.codexAgentsMdZipPath,
-          displayPath: 'AGENTS.md',
-          section: DiffSection.codexAgents,
-          targetMap: map,
-          attachLocalPath: true,
-        );
-      }
-    }
-
-    // 5) Antigravity custom plugins + filtered `.antigravity-config`
+    final hookZipPrefix = hookTarget == null
+        ? null
+        : ConfigBackupPaths.resourceZipDir(AgentResourceKind.hook, hookTarget);
+    final codexAgentsMd = _codexAgentsMdPathProvider();
     final pluginsRoot = _antigravityPluginsPathProvider();
-    if (pluginsRoot != null && await Directory(pluginsRoot).exists()) {
-      final discovered = await AntigravityPluginInfo.scanDirectory(pluginsRoot);
-      for (final plugin in discovered) {
-        if (plugin.isExternalOrMarketplace) continue;
-        await _collectAntigravityPluginFiles(
-          pluginDirPath: plugin.path,
-          keyPrefix:
-              '${ConfigBackupPaths.antigravityPluginsZipDir}/${plugin.dirName}',
-          displayPrefix: '${plugin.dirName}/',
-          targetMap: map,
-          attachLocalPath: true,
-        );
-      }
+    final configLayout = _antigravityConfigLayoutProvider();
+    final knownStats = _snapshotStore.snapshotKnownFileStats();
+
+    final collected = await Isolate.run(
+      () => _collectLiveSnapshotIsolate((
+        resourceSpecs: resourceSpecs,
+        hooksJsonPath: hooksLayout?.hooksJsonPath,
+        hooksDirectoryPath: hooksLayout?.hooksDirectoryPath,
+        hookZipPrefix: hookZipPrefix,
+        codexAgentsMdPath: codexAgentsMd,
+        pluginsRoot: pluginsRoot,
+        configLayout: configLayout == null
+            ? null
+            : (
+                homeDir: configLayout.homeDir,
+                configJsonPath: configLayout.configJsonPath,
+                sidecarsDir: configLayout.sidecarsDir,
+                pluginDataDir: configLayout.pluginDataDir,
+              ),
+        knownStats: knownStats,
+      )),
+    );
+
+    for (final item in collected.diskItems) {
+      final path = item.filePath;
+      final hashMeta =
+          collected.updatedHashes[path] ??
+          _snapshotStore.getCachedFileHash(path);
+      if (hashMeta == null) continue;
+      map[item.key] = SnapshotFileEntry(
+        key: item.key,
+        section: item.section,
+        displayPath: item.displayPath,
+        sizeBytes: hashMeta.size,
+        sha256Hex: hashMeta.sha256,
+        loadBytes: () async {
+          final f = File(path);
+          if (!await f.exists()) return null;
+          return f.readAsBytes();
+        },
+        localAbsolutePath: path,
+      );
     }
 
-    final configLayout = _antigravityConfigLayoutProvider();
-    if (configLayout != null &&
-        await AntigravityConfigSync.hasLocalConfig(configLayout)) {
-      await AntigravityConfigSync.visitFilteredFiles(
-        layout: configLayout,
-        zipPrefix: ConfigBackupPaths.antigravityPluginsZipDir,
-        onEntry: (zipPath, bytes) async {
-          final byteList = Uint8List.fromList(bytes);
-          final relDisplay = zipPath.startsWith(
-            '${ConfigBackupPaths.antigravityPluginsZipDir}/',
-          )
-              ? zipPath.substring(
-                  ConfigBackupPaths.antigravityPluginsZipDir.length + 1,
-                )
-              : zipPath;
-          map[zipPath] = SnapshotFileEntry(
-            key: zipPath,
-            section: DiffSection.antigravityPlugins,
-            displayPath: relDisplay,
-            sizeBytes: byteList.length,
-            sha256Hex: sha256.convert(byteList).toString(),
-            loadBytes: () async => byteList,
-            localAbsolutePath: _resolveAntigravityConfigDiskPath(
-              zipPath,
-              configLayout,
-            ),
-          );
-        },
+    _snapshotStore.applyFileHashUpdates(
+      updated: collected.updatedHashes,
+      hits: collected.cacheHitPaths,
+      missing: collected.missingPaths,
+    );
+
+    for (final item in collected.memoryItems) {
+      final bytes = item.bytes;
+      map[item.key] = SnapshotFileEntry(
+        key: item.key,
+        section: item.section,
+        displayPath: item.displayPath,
+        sizeBytes: bytes.length,
+        sha256Hex: item.sha256Hex,
+        loadBytes: () async => bytes,
+        localAbsolutePath: item.localAbsolutePath,
       );
     }
 
@@ -1134,19 +1156,22 @@ class ChangeDiffService extends ChangeNotifier {
     required bool attachLocalPath,
     bool useSyncPackFilter = true,
   }) async {
-    final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
-      sourceDir: dirPath,
+    final entries = await PrunedDirWalker.collectFiles(
+      rootDir: dirPath,
       skipDotEntries: skipDotSegments,
       useSyncPackFilter: useSyncPackFilter,
+      useSyncIgnore: useSyncPackFilter,
+      sortByRelativePath: true,
     );
     await _addFileEntriesBatch(
       items: [
         for (final entry in entries)
-          (
-            path: entry.filePath!,
-            key: '$keyPrefix/${entry.relativePath}',
-            displayPath: '$displayPrefix${entry.relativePath}',
-          ),
+          if (!ZipPackageMeta.isReservedEntry(entry.relativePosix))
+            (
+              path: entry.filePath,
+              key: '$keyPrefix/${entry.relativePosix}',
+              displayPath: '$displayPrefix${entry.relativePosix}',
+            ),
       ],
       section: section,
       targetMap: targetMap,
@@ -1161,19 +1186,22 @@ class ChangeDiffService extends ChangeNotifier {
     required Map<String, SnapshotFileEntry> targetMap,
     required bool attachLocalPath,
   }) async {
-    final entries = await const ZipDirectoryCodec().collectDirectoryEntries(
-      sourceDir: pluginDirPath,
+    final entries = await PrunedDirWalker.collectFiles(
+      rootDir: pluginDirPath,
       skipDotEntries: false,
       useSyncPackFilter: true,
+      useSyncIgnore: true,
+      sortByRelativePath: true,
     );
     await _addFileEntriesBatch(
       items: [
         for (final entry in entries)
-          (
-            path: entry.filePath!,
-            key: '$keyPrefix/${entry.relativePath}',
-            displayPath: '$displayPrefix${entry.relativePath}',
-          ),
+          if (!ZipPackageMeta.isReservedEntry(entry.relativePosix))
+            (
+              path: entry.filePath,
+              key: '$keyPrefix/${entry.relativePosix}',
+              displayPath: '$displayPrefix${entry.relativePosix}',
+            ),
       ],
       section: DiffSection.antigravityPlugins,
       targetMap: targetMap,
@@ -1191,20 +1219,19 @@ class ChangeDiffService extends ChangeNotifier {
     isExcluded,
     required bool attachLocalPath,
   }) async {
-    final root = Directory(dirPath);
-    if (!await root.exists()) return;
-    final items = <({String path, String key, String displayPath})>[];
-    await for (final entity in root.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final relSegments = p.split(p.relative(entity.path, from: root.path));
-      if (isExcluded(relSegments, isDirectory: false)) continue;
-      final relPosix = p.posix.joinAll(relSegments);
-      items.add((
-        path: entity.path,
-        key: '$keyPrefix/$relPosix',
-        displayPath: '$displayPrefix$relPosix',
-      ));
-    }
+    final collected = await PrunedDirWalker.collectFiles(
+      rootDir: dirPath,
+      isExcluded: isExcluded,
+    );
+    if (collected.isEmpty) return;
+    final items = [
+      for (final entry in collected)
+        (
+          path: entry.filePath,
+          key: '$keyPrefix/${entry.relativePosix}',
+          displayPath: '$displayPrefix${entry.relativePosix}',
+        ),
+    ];
     await _addFileEntriesBatch(
       items: items,
       section: section,
@@ -1483,17 +1510,12 @@ class ChangeDiffService extends ChangeNotifier {
     return joinedNorm;
   }
 
-  Future<bool> _dirHasAnyRealFile(String dirPath) async {
-    final dir = Directory(dirPath);
-    if (!await dir.exists()) return false;
-    await for (final entity in dir.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final name = p.basename(entity.path);
-      if (name.startsWith('.') && name != '.syncignore') continue;
-      return true;
-    }
-    return false;
-  }
+  Future<bool> _dirHasAnyRealFile(String dirPath) =>
+      PrunedDirWalker.hasAnyIncludedFile(
+        dirPath: dirPath,
+        skipDotEntries: true,
+        useSyncPackFilter: true,
+      );
 
   DiffSection _sectionForResource(AgentResourceKind resource) =>
       switch (resource) {
@@ -1522,8 +1544,297 @@ class ChangeDiffService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _badgeDebounceTimer?.cancel();
+    _badgeDebounceTimer = null;
     super.dispose();
   }
+}
+
+typedef _LiveSnapshotIsolateInput = ({
+  List<({String livePath, String zipPrefix, DiffSection section})>
+  resourceSpecs,
+  String? hooksJsonPath,
+  String? hooksDirectoryPath,
+  String? hookZipPrefix,
+  String? codexAgentsMdPath,
+  String? pluginsRoot,
+  ({
+    String homeDir,
+    String configJsonPath,
+    String sidecarsDir,
+    String pluginDataDir,
+  })?
+  configLayout,
+  Map<String, ({int size, int mtimeMs})> knownStats,
+});
+
+typedef _LiveSnapshotDiskItem = ({
+  String key,
+  DiffSection section,
+  String displayPath,
+  String filePath,
+});
+
+typedef _LiveSnapshotMemoryItem = ({
+  String key,
+  DiffSection section,
+  String displayPath,
+  Uint8List bytes,
+  String sha256Hex,
+  String localAbsolutePath,
+});
+
+typedef _LiveSnapshotIsolateOutput = ({
+  List<_LiveSnapshotDiskItem> diskItems,
+  List<_LiveSnapshotMemoryItem> memoryItems,
+  Map<String, ({int size, int mtimeMs, String sha256})> updatedHashes,
+  List<String> cacheHitPaths,
+  List<String> missingPaths,
+});
+
+_LiveSnapshotIsolateOutput _collectLiveSnapshotIsolate(
+  _LiveSnapshotIsolateInput input,
+) {
+  final diskItems = <_LiveSnapshotDiskItem>[];
+  final memoryItems = <_LiveSnapshotMemoryItem>[];
+
+  // Primary Skill / Rule / Command resources
+  for (final spec in input.resourceSpecs) {
+    final type = FileSystemEntity.typeSync(spec.livePath, followLinks: false);
+    if (type == FileSystemEntityType.notFound) continue;
+    if (type == FileSystemEntityType.file) {
+      final base = p.basename(spec.livePath);
+      diskItems.add((
+        key: '${spec.zipPrefix}/$base',
+        section: spec.section,
+        displayPath: base,
+        filePath: spec.livePath,
+      ));
+      continue;
+    }
+    if (type == FileSystemEntityType.directory) {
+      final entries = PrunedDirWalker.collectFilesSync(
+        rootDir: spec.livePath,
+        skipDotEntries: true,
+        useSyncPackFilter: true,
+        useSyncIgnore: true,
+        sortByRelativePath: true,
+      );
+      for (final entry in entries) {
+        if (ZipPackageMeta.isReservedEntry(entry.relativePosix)) continue;
+        diskItems.add((
+          key: '${spec.zipPrefix}/${entry.relativePosix}',
+          section: spec.section,
+          displayPath: entry.relativePosix,
+          filePath: entry.filePath,
+        ));
+      }
+    }
+  }
+
+  // Primary Hooks (`hooks.json` + `hooks/`)
+  final hookPrefix = input.hookZipPrefix;
+  if (hookPrefix != null) {
+    final jsonPath = input.hooksJsonPath;
+    if (jsonPath != null &&
+        FileSystemEntity.typeSync(jsonPath, followLinks: false) ==
+            FileSystemEntityType.file) {
+      diskItems.add((
+        key: '$hookPrefix/${CursorHooksBundle.jsonFileName}',
+        section: DiffSection.hook,
+        displayPath: CursorHooksBundle.jsonFileName,
+        filePath: jsonPath,
+      ));
+    }
+    final hooksDir = input.hooksDirectoryPath;
+    if (hooksDir != null &&
+        FileSystemEntity.typeSync(hooksDir, followLinks: false) ==
+            FileSystemEntityType.directory) {
+      final entries = PrunedDirWalker.collectFilesSync(
+        rootDir: hooksDir,
+        skipDotEntries: true,
+        useSyncPackFilter: true,
+        useSyncIgnore: true,
+        sortByRelativePath: true,
+      );
+      for (final entry in entries) {
+        if (ZipPackageMeta.isReservedEntry(entry.relativePosix)) continue;
+        diskItems.add((
+          key:
+              '$hookPrefix/${CursorHooksBundle.scriptsDirName}/${entry.relativePosix}',
+          section: DiffSection.hook,
+          displayPath:
+              '${CursorHooksBundle.scriptsDirName}/${entry.relativePosix}',
+          filePath: entry.filePath,
+        ));
+      }
+    }
+  }
+
+  // Codex AGENTS.md
+  final agentsPath = input.codexAgentsMdPath;
+  if (agentsPath != null &&
+      FileSystemEntity.typeSync(agentsPath, followLinks: false) ==
+          FileSystemEntityType.file) {
+    diskItems.add((
+      key: ConfigBackupPaths.codexAgentsMdZipPath,
+      section: DiffSection.codexAgents,
+      displayPath: 'AGENTS.md',
+      filePath: agentsPath,
+    ));
+  }
+
+  // Antigravity custom plugins
+  final pluginsRoot = input.pluginsRoot;
+  if (pluginsRoot != null &&
+      FileSystemEntity.typeSync(pluginsRoot, followLinks: false) ==
+          FileSystemEntityType.directory) {
+    final pluginDirs = <({String dirName, String path})>[];
+    try {
+      for (final entity in Directory(pluginsRoot).listSync(followLinks: false)) {
+        if (entity is! Directory) continue;
+        final dirName = p.basename(entity.path);
+        if (dirName.startsWith('.')) continue;
+        if (!File(p.join(entity.path, 'plugin.json')).existsSync()) continue;
+        final hasReceipt = File(
+          p.join(entity.path, '.agy-install.json'),
+        ).existsSync();
+        if (AntigravityPluginInfo.detectExternalOrMarketplace(
+          dirName: dirName,
+          hasInstallReceipt: hasReceipt,
+        )) {
+          continue;
+        }
+        pluginDirs.add((dirName: dirName, path: entity.path));
+      }
+    } catch (_) {}
+    pluginDirs.sort(
+      (a, b) => a.dirName.toLowerCase().compareTo(b.dirName.toLowerCase()),
+    );
+    for (final plugin in pluginDirs) {
+      final entries = PrunedDirWalker.collectFilesSync(
+        rootDir: plugin.path,
+        skipDotEntries: false,
+        useSyncPackFilter: true,
+        useSyncIgnore: true,
+        sortByRelativePath: true,
+      );
+      for (final entry in entries) {
+        if (ZipPackageMeta.isReservedEntry(entry.relativePosix)) continue;
+        diskItems.add((
+          key:
+              '${ConfigBackupPaths.antigravityPluginsZipDir}/${plugin.dirName}/${entry.relativePosix}',
+          section: DiffSection.antigravityPlugins,
+          displayPath: '${plugin.dirName}/${entry.relativePosix}',
+          filePath: entry.filePath,
+        ));
+      }
+    }
+  }
+
+  // Filtered `.antigravity-config`
+  final cfg = input.configLayout;
+  if (cfg != null) {
+    final cfgFile = File(cfg.configJsonPath);
+    if (cfgFile.existsSync()) {
+      try {
+        final sanitized = AntigravityConfigSync.sanitizeConfigJsonForExport(
+          cfgFile.readAsStringSync(),
+        );
+        final bytes = Uint8List.fromList(utf8.encode(sanitized));
+        memoryItems.add((
+          key:
+              '${ConfigBackupPaths.antigravityPluginsZipDir}/${AntigravityConfigSync.bundleDirName}/${AntigravityConfigSync.configJsonRelative}',
+          section: DiffSection.antigravityPlugins,
+          displayPath:
+              '${AntigravityConfigSync.bundleDirName}/${AntigravityConfigSync.configJsonRelative}',
+          bytes: bytes,
+          sha256Hex: sha256.convert(bytes).toString(),
+          localAbsolutePath: cfg.configJsonPath,
+        ));
+      } on FormatException catch (error) {
+        debugPrint('跳过语法无效的 Antigravity config.json：$error');
+      }
+    }
+
+    for (final spec in [
+      (
+        dirPath: cfg.sidecarsDir,
+        relPrefix:
+            '${AntigravityConfigSync.bundleDirName}/${AntigravityConfigSync.sidecarsRelative}',
+        isExcluded: AntigravityConfigSync.isSidecarExcluded,
+      ),
+      (
+        dirPath: cfg.pluginDataDir,
+        relPrefix:
+            '${AntigravityConfigSync.bundleDirName}/${AntigravityConfigSync.pluginDataRelative}',
+        isExcluded: AntigravityConfigSync.isPluginDataExcluded,
+      ),
+    ]) {
+      final entries = PrunedDirWalker.collectFilesSync(
+        rootDir: spec.dirPath,
+        isExcluded: spec.isExcluded,
+        sortByRelativePath: true,
+      );
+      for (final entry in entries) {
+        diskItems.add((
+          key:
+              '${ConfigBackupPaths.antigravityPluginsZipDir}/${spec.relPrefix}/${entry.relativePosix}',
+          section: DiffSection.antigravityPlugins,
+          displayPath: '${spec.relPrefix}/${entry.relativePosix}',
+          filePath: entry.filePath,
+        ));
+      }
+    }
+  }
+
+  // Stat & hash all collected disk files against knownStats in the same isolate pass
+  final updatedHashes = <String, ({int size, int mtimeMs, String sha256})>{};
+  final cacheHitPaths = <String>[];
+  final missingPaths = <String>[];
+  final keptDiskItems = <_LiveSnapshotDiskItem>[];
+  final statsByPath = PrunedDirWalker.statFilesBatchSync([
+    for (final item in diskItems) item.filePath,
+  ]);
+
+  for (final item in diskItems) {
+    final path = item.filePath;
+    final stat = statsByPath[path];
+    if (stat == null) {
+      missingPaths.add(path);
+      continue;
+    }
+    final known = input.knownStats[path];
+    if (known != null &&
+        known.size == stat.size &&
+        known.mtimeMs == stat.mtimeMs) {
+      cacheHitPaths.add(path);
+      keptDiskItems.add(item);
+      continue;
+    }
+    if (!updatedHashes.containsKey(path)) {
+      try {
+        final bytes = File(path).readAsBytesSync();
+        updatedHashes[path] = (
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          sha256: sha256.convert(bytes).toString(),
+        );
+      } catch (_) {
+        missingPaths.add(path);
+        continue;
+      }
+    }
+    keptDiskItems.add(item);
+  }
+
+  return (
+    diskItems: keptDiskItems,
+    memoryItems: memoryItems,
+    updatedHashes: updatedHashes,
+    cacheHitPaths: cacheHitPaths,
+    missingPaths: missingPaths,
+  );
 }
 
 TextDiffResult? _computeTextDiffIsolate({
@@ -1532,6 +1843,7 @@ TextDiffResult? _computeTextDiffIsolate({
   required Uint8List afterBytes,
   required bool maskSecrets,
   required int contextLines,
+  Map<String, String> unmaskEnvHashes = const {},
 }) {
   bool looksBinaryBytes(Uint8List bytes) {
     final probeLen = bytes.length < 4096 ? bytes.length : 4096;
@@ -1552,6 +1864,13 @@ TextDiffResult? _computeTextDiffIsolate({
   if (maskSecrets) {
     beforeText = SecretMasker.maskSensitiveText(itemKey, beforeText);
     afterText = SecretMasker.maskSensitiveText(itemKey, afterText);
+  } else if (unmaskEnvHashes.isNotEmpty) {
+    for (final entry in unmaskEnvHashes.entries) {
+      final maskedLiteral = jsonEncode(entry.key);
+      final plainLiteral = jsonEncode(entry.value);
+      beforeText = beforeText.replaceAll(maskedLiteral, plainLiteral);
+      afterText = afterText.replaceAll(maskedLiteral, plainLiteral);
+    }
   }
   return LineDiffEngine.diff(
     beforeText,

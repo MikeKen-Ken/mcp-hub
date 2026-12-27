@@ -4,6 +4,7 @@ import '../models/mcp_server_entry.dart';
 import '../models/mcp_transport.dart';
 import 'codex_mcp_toml_rewriter.dart';
 import 'mcp_json_config_codec.dart';
+import 'open_code_jsonc_editor.dart';
 
 export 'mcp_json_config_codec.dart'
     show McpClientFieldDiff, McpServerConfigDiagnosis;
@@ -22,6 +23,7 @@ abstract final class McpClientConfig {
     required List<McpServerEntry> servers,
     Set<String> managedIds = const {},
     Set<String> removeIds = const {},
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
   }) => McpJsonConfigCodec.upsertMcpServersJson(
     existing,
     formatErrorMessage: 'Cursor mcp.json 根节点必须是对象',
@@ -29,15 +31,21 @@ abstract final class McpClientConfig {
     managedIds: managedIds,
     removeIds: removeIds,
     includeDisabled: false,
-    entryBuilder: _cursorEntry,
+    entryBuilder: (server) => _cursorEntry(
+      server,
+      extraHeaders: extraHeadersByServerId[server.id] ?? const {},
+    ),
   );
 
-  static Map<String, dynamic> _cursorEntry(McpServerEntry server) =>
-      McpJsonConfigCodec.isHttp(server)
+  static Map<String, dynamic> _cursorEntry(
+    McpServerEntry server, {
+    Map<String, String> extraHeaders = const {},
+  }) => McpJsonConfigCodec.isHttp(server)
       ? McpJsonConfigCodec.buildHttpEntry(
           server,
           urlField: 'url',
           typeValue: 'http',
+          extraHeaders: extraHeaders,
         )
       : McpJsonConfigCodec.buildStdioFields(server);
 
@@ -47,6 +55,7 @@ abstract final class McpClientConfig {
     required List<McpServerEntry> servers,
     Set<String> managedIds = const {},
     Set<String> removeIds = const {},
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
   }) {
     var text = existing ?? '';
     final nestedById = <String, String>{};
@@ -80,11 +89,12 @@ abstract final class McpClientConfig {
 
     final blocks = <String>[];
     for (final server in servers) {
+      final extraHeaders = extraHeadersByServerId[server.id] ?? const {};
       final nested = nestedById[server.id];
       if (nested == null || nested.isEmpty) {
-        blocks.add(_codexBlock(server));
+        blocks.add(_codexBlock(server, extraHeaders: extraHeaders));
       } else {
-        blocks.add('${_codexBlock(server)}\n\n$nested');
+        blocks.add('${_codexBlock(server, extraHeaders: extraHeaders)}\n\n$nested');
       }
     }
     if (blocks.isEmpty) {
@@ -98,18 +108,25 @@ abstract final class McpClientConfig {
     return '$trimmed\n\n$appended\n';
   }
 
-  static String _formatTomlKey(String key) {
-    if (RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(key)) return key;
-    return '"${_escapeToml(key)}"';
-  }
+  static String _formatTomlKey(String key) =>
+      CodexMcpTomlRewriter.formatTomlKey(key);
 
-  static String _codexBlock(McpServerEntry server) {
+  static String _codexBlock(
+    McpServerEntry server, {
+    Map<String, String> extraHeaders = const {},
+  }) {
     final tableKey = _formatTomlKey(server.id);
     final buffer = StringBuffer('[mcp_servers.$tableKey]\n');
     buffer.writeln('enabled = ${server.enabled}');
     switch (server.transport) {
       case McpTransport.http:
         buffer.writeln('url = "${_escapeToml(server.url ?? '')}"');
+        if (extraHeaders.isNotEmpty) {
+          final pairs = extraHeaders.entries
+              .map((e) => '${_formatTomlKey(e.key)} = "${_escapeToml(e.value)}"')
+              .join(', ');
+          buffer.writeln('http_headers = { $pairs }');
+        }
       case McpTransport.stdio:
         buffer.writeln('command = "${_escapeToml(server.command ?? '')}"');
         if (server.args.isNotEmpty) {
@@ -132,29 +149,14 @@ abstract final class McpClientConfig {
     return buffer.toString().trimRight();
   }
 
-  static String _escapeToml(String value) => value
-      .replaceAll(r'\', r'\\')
-      .replaceAll('"', r'\"')
-      .replaceAll('\r', r'\r')
-      .replaceAll('\n', r'\n')
-      .replaceAll('\t', r'\t');
-
-  static String _unescapeToml(String value) => value.replaceAllMapped(
-    RegExp(r'\\([\\"nrt])'),
-    (m) => switch (m.group(1)) {
-      r'\' => r'\',
-      '"' => '"',
-      'n' => '\n',
-      'r' => '\r',
-      't' => '\t',
-      _ => m.group(0)!,
-    },
-  );
+  static String _escapeToml(String value) =>
+      CodexMcpTomlRewriter.escapeTomlString(value);
 
   /// 诊断 Cursor 配置中单个服务器是否与 Hub 期望一致。
   static McpServerConfigDiagnosis diagnoseCursorServer(
     String? existing, {
     required McpServerEntry server,
+    Map<String, String> expectedHeaders = const {},
     Map<dynamic, dynamic>? decodedRoot,
   }) {
     if (decodedRoot == null && (existing == null || existing.trim().isEmpty)) {
@@ -199,7 +201,11 @@ abstract final class McpClientConfig {
       return McpServerConfigDiagnosis(
         serverId: server.id,
         missing: false,
-        diffs: _cursorFieldDiffs(server, map),
+        diffs: _cursorFieldDiffs(
+          server,
+          map,
+          expectedHeaders: expectedHeaders,
+        ),
       );
     } on FormatException {
       rethrow;
@@ -210,8 +216,9 @@ abstract final class McpClientConfig {
 
   static List<McpClientFieldDiff> _cursorFieldDiffs(
     McpServerEntry server,
-    Map<String, dynamic> entry,
-  ) {
+    Map<String, dynamic> entry, {
+    Map<String, String> expectedHeaders = const {},
+  }) {
     final diffs = <McpClientFieldDiff>[];
     switch (server.transport) {
       case McpTransport.http:
@@ -238,6 +245,13 @@ abstract final class McpClientConfig {
             ),
           );
         }
+        diffs.addAll(
+          McpJsonConfigCodec.headerFieldDiffs(
+            server.id,
+            entry,
+            expectedHeaders: expectedHeaders,
+          ),
+        );
       case McpTransport.stdio:
         diffs.addAll(McpJsonConfigCodec.stdioFieldDiffs(server, entry));
     }
@@ -248,6 +262,7 @@ abstract final class McpClientConfig {
   static McpServerConfigDiagnosis diagnoseCodexServer(
     String? existing, {
     required McpServerEntry server,
+    Map<String, String> expectedHeaders = const {},
   }) {
     if (existing == null || existing.trim().isEmpty) {
       return McpServerConfigDiagnosis(serverId: server.id, missing: true);
@@ -259,14 +274,19 @@ abstract final class McpClientConfig {
     return McpServerConfigDiagnosis(
       serverId: server.id,
       missing: false,
-      diffs: _codexFieldDiffs(server, table),
+      diffs: _codexFieldDiffs(
+        server,
+        table,
+        expectedHeaders: expectedHeaders,
+      ),
     );
   }
 
   static List<McpClientFieldDiff> _codexFieldDiffs(
     McpServerEntry server,
-    _CodexServerTable table,
-  ) {
+    _CodexServerTable table, {
+    Map<String, String> expectedHeaders = const {},
+  }) {
     final diffs = <McpClientFieldDiff>[];
     final actualEnabled = table.enabled ?? true;
     if (actualEnabled != server.enabled) {
@@ -289,6 +309,19 @@ abstract final class McpClientConfig {
               field: 'url',
               expected: expectedUrl,
               actual: table.url,
+            ),
+          );
+        }
+        if (expectedHeaders.isNotEmpty &&
+            !_mapEquals(table.httpHeaders, expectedHeaders)) {
+          diffs.add(
+            McpClientFieldDiff(
+              serverId: server.id,
+              field: 'http_headers',
+              expected: _formatMap(expectedHeaders),
+              actual: table.httpHeaders == null
+                  ? null
+                  : _formatMap(table.httpHeaders!),
             ),
           );
         }
@@ -345,9 +378,14 @@ abstract final class McpClientConfig {
   static bool isCursorServerConfigured(
     String? existing, {
     required McpServerEntry server,
+    Map<String, String> expectedHeaders = const {},
   }) {
     try {
-      return diagnoseCursorServer(existing, server: server).isAligned;
+      return diagnoseCursorServer(
+        existing,
+        server: server,
+        expectedHeaders: expectedHeaders,
+      ).isAligned;
     } catch (_) {
       return false;
     }
@@ -356,8 +394,13 @@ abstract final class McpClientConfig {
   static bool isCodexServerConfigured(
     String? existing, {
     required McpServerEntry server,
+    Map<String, String> expectedHeaders = const {},
   }) {
-    return diagnoseCodexServer(existing, server: server).isAligned;
+    return diagnoseCodexServer(
+      existing,
+      server: server,
+      expectedHeaders: expectedHeaders,
+    ).isAligned;
   }
 
   /// Codex 已在最新 Schema 中移除 `rmcp_client`；保留此方法仅作兼容。
@@ -475,13 +518,41 @@ abstract final class McpClientConfig {
   /// - 整值占位符 `${env:NAME}` → `{env:NAME}`（留给 OpenCode 运行时展开，适合密钥）
   /// - 嵌在路径等字符串中的占位符会用 [environment] 立即展开，避免 Windows
   ///   反斜杠在 OpenCode 文本替换后破坏 JSON（例如 `\Users`）
+  static String upsertOpenCodeJsonc(
+    String? existing, {
+    required List<McpServerEntry> servers,
+    Set<String> managedIds = const {},
+    Set<String> removeIds = const {},
+    Map<String, String> environment = const {},
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
+  }) => OpenCodeJsoncEditor.upsert(
+    existing,
+    servers: servers,
+    managedIds: managedIds,
+    removeIds: removeIds,
+    environment: environment,
+    extraHeadersByServerId: extraHeadersByServerId,
+  );
+
   static String upsertOpenCodeJson(
     String? existing, {
     required List<McpServerEntry> servers,
     Set<String> managedIds = const {},
     Set<String> removeIds = const {},
     Map<String, String> environment = const {},
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
+    bool preserveComments = false,
   }) {
+    if (preserveComments) {
+      return OpenCodeJsoncEditor.upsert(
+        existing,
+        servers: servers,
+        managedIds: managedIds,
+        removeIds: removeIds,
+        environment: environment,
+        extraHeadersByServerId: extraHeadersByServerId,
+      );
+    }
     Map<String, dynamic> root;
     if (existing == null || existing.trim().isEmpty) {
       root = {};
@@ -520,7 +591,11 @@ abstract final class McpClientConfig {
     );
 
     for (final server in servers) {
-      serversMap[server.id] = _openCodeEntry(server, environment: environment);
+      serversMap[server.id] = _openCodeEntry(
+        server,
+        environment: environment,
+        extraHeaders: extraHeadersByServerId[server.id] ?? const {},
+      );
     }
 
     mcpMap['servers'] = serversMap;
@@ -587,9 +662,20 @@ abstract final class McpClientConfig {
     return type == 'local' || type == 'remote';
   }
 
+  static Map<String, dynamic> buildOpenCodeServerEntry(
+    McpServerEntry server, {
+    Map<String, String> environment = const {},
+    Map<String, String> extraHeaders = const {},
+  }) => _openCodeEntry(
+    server,
+    environment: environment,
+    extraHeaders: extraHeaders,
+  );
+
   static Map<String, dynamic> _openCodeEntry(
     McpServerEntry server, {
     Map<String, String> environment = const {},
+    Map<String, String> extraHeaders = const {},
   }) {
     String map(String value) =>
         _toOpenCodeString(value, environment: environment);
@@ -597,6 +683,10 @@ abstract final class McpClientConfig {
       McpTransport.http => {
           'type': 'remote',
           'url': map(server.url ?? ''),
+          if (extraHeaders.isNotEmpty)
+            'headers': {
+              for (final e in extraHeaders.entries) e.key: map(e.value),
+            },
           if (!server.enabled) 'disabled': true,
         },
       McpTransport.stdio => {
@@ -650,6 +740,7 @@ abstract final class McpClientConfig {
     String? existing, {
     required McpServerEntry server,
     Map<String, String> environment = const {},
+    Map<String, String> expectedHeaders = const {},
     Map<dynamic, dynamic>? decodedRoot,
   }) {
     if (decodedRoot == null && (existing == null || existing.trim().isEmpty)) {
@@ -688,7 +779,12 @@ abstract final class McpClientConfig {
       return McpServerConfigDiagnosis(
         serverId: server.id,
         missing: false,
-        diffs: _openCodeFieldDiffs(server, map, environment: environment),
+        diffs: _openCodeFieldDiffs(
+          server,
+          map,
+          environment: environment,
+          expectedHeaders: expectedHeaders,
+        ),
       );
     } on FormatException {
       rethrow;
@@ -714,6 +810,7 @@ abstract final class McpClientConfig {
     McpServerEntry server,
     Map<String, dynamic> entry, {
     Map<String, String> environment = const {},
+    Map<String, String> expectedHeaders = const {},
   }) {
     final diffs = <McpClientFieldDiff>[];
     final actualEnabled = entry['disabled'] is bool
@@ -764,6 +861,26 @@ abstract final class McpClientConfig {
               actual: actualUrl,
             ),
           );
+        }
+        if (expectedHeaders.isNotEmpty) {
+          final mappedExpected = {
+            for (final e in expectedHeaders.entries) e.key: map(e.value),
+          };
+          final rawHeaders = entry['headers'];
+          final actualHeaders =
+              rawHeaders == null ? null : _asStringMap(rawHeaders);
+          if (!_mapEquals(actualHeaders, mappedExpected)) {
+            diffs.add(
+              McpClientFieldDiff(
+                serverId: server.id,
+                field: 'headers',
+                expected: _formatMap(mappedExpected),
+                actual: actualHeaders == null
+                    ? null
+                    : _formatMap(actualHeaders),
+              ),
+            );
+          }
         }
       case McpTransport.stdio:
         if (type != 'local') {
@@ -830,12 +947,14 @@ abstract final class McpClientConfig {
     String? existing, {
     required McpServerEntry server,
     Map<String, String> environment = const {},
+    Map<String, String> expectedHeaders = const {},
   }) {
     try {
       return diagnoseOpenCodeServer(
         existing,
         server: server,
         environment: environment,
+        expectedHeaders: expectedHeaders,
       ).isAligned;
     } catch (_) {
       return false;
@@ -856,6 +975,7 @@ abstract final class McpClientConfig {
     required List<McpServerEntry> servers,
     Set<String> managedIds = const {},
     Set<String> removeIds = const {},
+    Map<String, Map<String, String>> extraHeadersByServerId = const {},
   }) => McpJsonConfigCodec.upsertMcpServersJson(
     existing,
     formatErrorMessage: 'Antigravity mcp_config.json 根节点必须是对象',
@@ -863,15 +983,21 @@ abstract final class McpClientConfig {
     managedIds: managedIds,
     removeIds: removeIds,
     includeDisabled: true,
-    entryBuilder: _antigravityEntry,
+    entryBuilder: (server) => _antigravityEntry(
+      server,
+      extraHeaders: extraHeadersByServerId[server.id] ?? const {},
+    ),
   );
 
-  static Map<String, dynamic> _antigravityEntry(McpServerEntry server) =>
-      McpJsonConfigCodec.isHttp(server)
+  static Map<String, dynamic> _antigravityEntry(
+    McpServerEntry server, {
+    Map<String, String> extraHeaders = const {},
+  }) => McpJsonConfigCodec.isHttp(server)
       ? McpJsonConfigCodec.buildHttpEntry(
           server,
           urlField: 'serverUrl',
           includeDisabledFlag: true,
+          extraHeaders: extraHeaders,
         )
       : McpJsonConfigCodec.buildStdioFields(
           server,
@@ -882,6 +1008,7 @@ abstract final class McpClientConfig {
   static McpServerConfigDiagnosis diagnoseAntigravityServer(
     String? existing, {
     required McpServerEntry server,
+    Map<String, String> expectedHeaders = const {},
     Map<dynamic, dynamic>? decodedRoot,
   }) {
     if (decodedRoot == null && (existing == null || existing.trim().isEmpty)) {
@@ -899,7 +1026,11 @@ abstract final class McpClientConfig {
       return McpServerConfigDiagnosis(
         serverId: server.id,
         missing: false,
-        diffs: _antigravityFieldDiffs(server, lookup.entry!),
+        diffs: _antigravityFieldDiffs(
+          server,
+          lookup.entry!,
+          expectedHeaders: expectedHeaders,
+        ),
       );
     } on FormatException {
       rethrow;
@@ -910,8 +1041,9 @@ abstract final class McpClientConfig {
 
   static List<McpClientFieldDiff> _antigravityFieldDiffs(
     McpServerEntry server,
-    Map<String, dynamic> entry,
-  ) {
+    Map<String, dynamic> entry, {
+    Map<String, String> expectedHeaders = const {},
+  }) {
     final diffs = <McpClientFieldDiff>[];
     final actualEnabled = entry['disabled'] != true;
     if (actualEnabled != server.enabled) {
@@ -948,6 +1080,13 @@ abstract final class McpClientConfig {
             ),
           );
         }
+        diffs.addAll(
+          McpJsonConfigCodec.headerFieldDiffs(
+            server.id,
+            entry,
+            expectedHeaders: expectedHeaders,
+          ),
+        );
       case McpTransport.stdio:
         diffs.addAll(McpJsonConfigCodec.stdioFieldDiffs(server, entry));
     }
@@ -957,9 +1096,14 @@ abstract final class McpClientConfig {
   static bool isAntigravityServerConfigured(
     String? existing, {
     required McpServerEntry server,
+    Map<String, String> expectedHeaders = const {},
   }) {
     try {
-      return diagnoseAntigravityServer(existing, server: server).isAligned;
+      return diagnoseAntigravityServer(
+        existing,
+        server: server,
+        expectedHeaders: expectedHeaders,
+      ).isAligned;
     } catch (_) {
       return false;
     }
@@ -980,85 +1124,85 @@ abstract final class McpClientConfig {
       _isOpenCodeServerEntry(value);
 
   static _CodexServerTable? _extractCodexServerTable(String source, String id) {
-    final tableKey = _formatTomlKey(id);
-    // 必须整行精确匹配，避免命中 `[mcp_servers.id.env]`
-    final exact = RegExp(
-      '^\\[mcp_servers\\.${RegExp.escape(tableKey)}\\]\\s*\$',
-      multiLine: true,
-    ).firstMatch(source);
-    if (exact == null) return null;
-    return _parseCodexServerTable(source, id, exact.end);
-  }
-
-  static _CodexServerTable _parseCodexServerTable(
-    String source,
-    String id,
-    int bodyStart,
-  ) {
-    final rest = source.substring(bodyStart);
-    final nextTable = RegExp(r'^\[', multiLine: true).firstMatch(rest);
-    final body = nextTable == null ? rest : rest.substring(0, nextTable.start);
-
-    String? readString(String key) {
-      final match = RegExp(
-        '$key\\s*=\\s*"((?:\\\\.|[^"\\\\])*)"',
-      ).firstMatch(body);
-      if (match != null) return _unescapeToml(match.group(1)!);
-      final single = RegExp(
-        "$key\\s*=\\s*'([^']*)'",
-      ).firstMatch(body);
-      return single?.group(1);
+    final sections = CodexMcpTomlRewriter.scanTables(source);
+    CodexTomlTableSection? primary;
+    for (final section in sections) {
+      if (!section.isArrayTable &&
+          section.serverId == id &&
+          section.suffixSegments.isEmpty) {
+        primary = section;
+        break;
+      }
     }
+    if (primary == null) return null;
 
-    List<String>? args;
-    final argsMatch = RegExp(r'args\s*=\s*\[([\s\S]*?)\]').firstMatch(body);
-    if (argsMatch != null) {
-      args = RegExp(r'"((?:\\.|[^"\\])*)"')
-          .allMatches(argsMatch.group(1)!)
-          .map((m) => _unescapeToml(m.group(1)!))
-          .toList();
-    }
+    final entries = CodexMcpTomlRewriter.parseTableEntries(
+      source.substring(primary.bodyStart, primary.bodyEnd),
+    );
+    final command = entries['command'] is String
+        ? entries['command'] as String
+        : null;
+    final url = entries['url'] is String ? entries['url'] as String : null;
+    final cwd = entries['cwd'] is String ? entries['cwd'] as String : null;
+    final args = entries['args'] is List<String>
+        ? entries['args'] as List<String>
+        : null;
+    final enabled = entries['enabled'] is bool
+        ? entries['enabled'] as bool
+        : null;
 
-    Map<String, String>? env;
-    final tableKey = _formatTomlKey(id);
-    final envMatch = RegExp(
-      '^\\[mcp_servers\\.${RegExp.escape(tableKey)}\\.env\\]\\s*\$',
-      multiLine: true,
-    ).firstMatch(source);
-    if (envMatch != null) {
-      final envRest = source.substring(envMatch.end);
-      final envNext = RegExp(r'^\[', multiLine: true).firstMatch(envRest);
-      final envBody =
-          envNext == null ? envRest : envRest.substring(0, envNext.start);
-      env = {};
-      for (final match in RegExp(
-        r'''^(?:"((?:\\.|[^"\\])+)"|([A-Za-z0-9_-]+))\s*=\s*"((?:\\.|[^"\\])*)"''',
-        multiLine: true,
-      ).allMatches(envBody)) {
-        final key = match.group(1) != null
-            ? _unescapeToml(match.group(1)!)
-            : match.group(2)!;
-        env[key] = _unescapeToml(match.group(3)!);
+    Map<String, String>? env = _asTomlStringMap(entries['env']);
+    for (final section in sections) {
+      if (!section.isArrayTable &&
+          section.serverId == id &&
+          section.suffixSegments.length == 1 &&
+          section.suffixSegments.first == 'env') {
+        final subEntries = CodexMcpTomlRewriter.parseTableEntries(
+          source.substring(section.bodyStart, section.bodyEnd),
+        );
+        final subMap = _asTomlStringMap(subEntries) ?? <String, String>{};
+        env = {...?env, ...subMap};
       }
     }
 
-    bool? enabled;
-    final enabledMatch = RegExp(
-      r'^\s*enabled\s*=\s*(true|false)\s*$',
-      multiLine: true,
-    ).firstMatch(body);
-    if (enabledMatch != null) {
-      enabled = enabledMatch.group(1) == 'true';
+    Map<String, String>? httpHeaders = _asTomlStringMap(
+      entries['http_headers'],
+    );
+    for (final section in sections) {
+      if (!section.isArrayTable &&
+          section.serverId == id &&
+          section.suffixSegments.length == 1 &&
+          section.suffixSegments.first == 'http_headers') {
+        final subEntries = CodexMcpTomlRewriter.parseTableEntries(
+          source.substring(section.bodyStart, section.bodyEnd),
+        );
+        final subMap = _asTomlStringMap(subEntries);
+        if (subMap != null) {
+          httpHeaders = {...?httpHeaders, ...subMap};
+        }
+      }
     }
 
     return _CodexServerTable(
-      command: readString('command'),
-      url: readString('url'),
-      cwd: readString('cwd'),
+      command: command,
+      url: url,
+      cwd: cwd,
       args: args,
       env: env,
+      httpHeaders: httpHeaders,
       enabled: enabled,
     );
+  }
+
+  static Map<String, String>? _asTomlStringMap(Object? raw) {
+    if (raw is! Map) return null;
+    final out = <String, String>{};
+    for (final entry in raw.entries) {
+      if (entry.value is String) {
+        out[entry.key.toString()] = entry.value as String;
+      }
+    }
+    return out;
   }
 
   static List<String>? _asStringList(Object? value) {
@@ -1151,6 +1295,7 @@ class CodexServerTable {
     this.cwd,
     this.args,
     this.env,
+    this.httpHeaders,
     this.enabled,
   });
 
@@ -1159,6 +1304,7 @@ class CodexServerTable {
   final String? cwd;
   final List<String>? args;
   final Map<String, String>? env;
+  final Map<String, String>? httpHeaders;
   final bool? enabled;
 }
 

@@ -173,19 +173,18 @@ class ClientResources {
         File? old;
         if (await dst.exists()) {
           final path = p.joinAll([backup.path, ...e.key.split('/')]);
-          await Directory(p.dirname(path)).create(recursive: true);
-          old = await dst.copy(path);
+          old = File(path);
+          await ResilientFileOps.copyFileAtomic(dst, old);
         }
-        await dst.parent.create(recursive: true);
         done[dst] = old;
-        await dst.writeAsBytes(files[e.key]!, flush: true);
+        await ResilientFileOps.writeBytesAtomic(dst, files[e.key]!);
       }
     } catch (_) {
       for (final pair in done.entries.toList().reversed) {
         if (pair.value != null) {
-          await pair.value!.copy(pair.key.path);
+          await ResilientFileOps.copyFileAtomic(pair.value!, pair.key);
         } else if (await pair.key.exists()) {
-          await pair.key.delete();
+          await ResilientFileOps.deleteEntityResilient(pair.key);
         }
       }
       rethrow;

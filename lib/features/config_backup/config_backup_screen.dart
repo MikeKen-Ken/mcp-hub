@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 
 import '../../common/app_locale.dart';
+import '../../common/app_theme.dart';
 import '../../controllers/hub_controller.dart';
 import '../../services/directory_opener.dart';
 import '../../services/mcp_paths.dart';
@@ -91,6 +92,7 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
             child: Text(tr('取消', 'Cancel')),
           ),
           FilledButton(
+            style: AppTheme.destructiveButtonStyle(ctx),
             onPressed: () => Navigator.pop(ctx, true),
             child: Text(tr('确认恢复', 'Restore')),
           ),
@@ -315,15 +317,21 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final hub = context.watch<HubController>();
-    final supported = hub.isDesktopSupported;
-    final automatic = hub.autoConfigBackup;
+    final supported = context.select<HubController, bool>(
+      (h) => h.isDesktopSupported,
+    );
+    final automatic = context
+        .select<HubController, AutoConfigBackupService>(
+          (h) => h.autoConfigBackup,
+        );
 
-    final content = ListView(
-      shrinkWrap: widget.embedded,
-      physics: widget.embedded ? const NeverScrollableScrollPhysics() : null,
-      padding: widget.embedded ? EdgeInsets.zero : const EdgeInsets.all(16),
-      children: [
+    final content = ListenableBuilder(
+      listenable: automatic,
+      builder: (context, _) => ListView(
+        shrinkWrap: widget.embedded,
+        physics: widget.embedded ? const NeverScrollableScrollPhysics() : null,
+        padding: widget.embedded ? EdgeInsets.zero : const EdgeInsets.all(16),
+        children: [
           Text(
             tr(
               '定期把本地 MCP 清单、文件夹资源（Skill / Command / Rule / Hook）与 Antigravity 插件/配置导出为 zip，'
@@ -513,7 +521,9 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
                         '最近备份：${_formatLocalTime(automatic.lastBackupAt!)}',
                         'Last backup: ${_formatLocalTime(automatic.lastBackupAt!)}',
                       ),
-                      style: Theme.of(context).textTheme.labelSmall,
+                      style: AppTypography.tabularFigures(
+                        Theme.of(context).textTheme.labelSmall!,
+                      ),
                     ),
                   ],
                   if (automatic.lastCheckAt != null &&
@@ -524,7 +534,9 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
                         '最近检查：${_formatLocalTime(automatic.lastCheckAt!)}（配置未变化，已跳过）',
                         'Last check: ${_formatLocalTime(automatic.lastCheckAt!)} (unchanged, skipped)',
                       ),
-                      style: Theme.of(context).textTheme.labelSmall,
+                      style: AppTypography.tabularFigures(
+                        Theme.of(context).textTheme.labelSmall!,
+                      ),
                     ),
                   ],
                   if (automatic.lastError != null) ...[
@@ -549,7 +561,8 @@ class _ConfigBackupScreenState extends State<ConfigBackupScreen> {
             style: Theme.of(context).textTheme.labelSmall,
           ),
         ],
-      );
+      ),
+    );
 
     if (widget.embedded) return content;
     return Scaffold(

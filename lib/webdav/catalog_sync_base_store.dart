@@ -11,6 +11,7 @@ class CatalogSyncBaseStore {
     : _pathProvider = pathProvider ?? (() => McpPaths.syncBasePath);
 
   final String? Function() _pathProvider;
+  Future<void> _baseWriteChain = Future<void>.value();
   Future<void> _pendingWriteChain = Future<void>.value();
 
   String? get _pendingTombstonesPath {
@@ -33,7 +34,13 @@ class CatalogSyncBaseStore {
     }
   }
 
-  Future<void> save(CatalogSyncDocument doc) async {
+  Future<void> save(CatalogSyncDocument doc) {
+    final next = _baseWriteChain.then((_) => _writeBase(doc));
+    _baseWriteChain = next.catchError((_) {});
+    return next;
+  }
+
+  Future<void> _writeBase(CatalogSyncDocument doc) async {
     final path = _pathProvider();
     if (path == null) return;
     await ResilientFileOps.writeStringAtomic(

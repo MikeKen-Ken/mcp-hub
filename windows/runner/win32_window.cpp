@@ -144,7 +144,11 @@ bool Win32Window::Create(const std::wstring& title,
     return false;
   }
 
-  UpdateTheme(window);
+  if (dark_mode_override_.has_value()) {
+    ApplyDarkMode(window, *dark_mode_override_);
+  } else {
+    UpdateTheme(window);
+  }
 
   return OnCreate();
 }
@@ -207,6 +211,25 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
     }
 
+    case WM_GETMINMAXINFO: {
+      if (minimum_size_.width > 0 || minimum_size_.height > 0) {
+        auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+        double scale_factor = dpi > 0 ? (dpi / 96.0) : 1.0;
+        if (minimum_size_.width > 0) {
+          info->ptMinTrackSize.x =
+              Scale(static_cast<int>(minimum_size_.width), scale_factor);
+        }
+        if (minimum_size_.height > 0) {
+          info->ptMinTrackSize.y =
+              Scale(static_cast<int>(minimum_size_.height), scale_factor);
+        }
+        return 0;
+      }
+      break;
+    }
+
     case WM_ACTIVATE:
       if (child_content_ != nullptr) {
         SetFocus(child_content_);
@@ -214,7 +237,11 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
 
     case WM_DWMCOLORIZATIONCOLORCHANGED:
-      UpdateTheme(hwnd);
+      if (dark_mode_override_.has_value()) {
+        ApplyDarkMode(hwnd, *dark_mode_override_);
+      } else {
+        UpdateTheme(hwnd);
+      }
       return 0;
   }
 
@@ -263,6 +290,17 @@ void Win32Window::SetQuitOnClose(bool quit_on_close) {
   quit_on_close_ = quit_on_close;
 }
 
+void Win32Window::SetMinimumSize(const Size& min_size) {
+  minimum_size_ = min_size;
+}
+
+void Win32Window::SetDarkMode(bool enabled) {
+  dark_mode_override_ = enabled;
+  if (window_handle_ != nullptr) {
+    ApplyDarkMode(window_handle_, enabled);
+  }
+}
+
 bool Win32Window::OnCreate() {
   // No-op; provided for subclasses.
   return true;
@@ -281,8 +319,16 @@ void Win32Window::UpdateTheme(HWND const window) {
                                &light_mode_size);
 
   if (result == ERROR_SUCCESS) {
-    BOOL enable_dark_mode = light_mode == 0;
-    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                          &enable_dark_mode, sizeof(enable_dark_mode));
+    ApplyDarkMode(window, light_mode == 0);
+  }
+}
+
+void Win32Window::ApplyDarkMode(HWND const window, bool enable_dark_mode) {
+  BOOL value = enable_dark_mode ? TRUE : FALSE;
+  constexpr DWORD kDwmwaUseImmersiveDarkModeLegacy = 19;
+  if (FAILED(DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                                   &value, sizeof(value)))) {
+    DwmSetWindowAttribute(window, kDwmwaUseImmersiveDarkModeLegacy, &value,
+                          sizeof(value));
   }
 }

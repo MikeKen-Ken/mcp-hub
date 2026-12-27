@@ -1,15 +1,17 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
-import 'package:archive/archive_io.dart';
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../../common/app_locale.dart';
+import '../../common/resilient_file_ops.dart';
 import '../../common/writable_temp.dart';
+import '../../webdav/zip_directory_codec.dart';
 
 /// 平台安装：Android 调起 APK 安装器；Windows 写 updater 并退出替换。
 class AppUpdateInstaller {
@@ -25,12 +27,37 @@ class AppUpdateInstaller {
     return Platform.isAndroid || Platform.isWindows;
   }
 
+  static const int maxUpdateEntries = 5000;
+  static const int maxUpdateTotalBytes = 512 * 1024 * 1024;
+
   /// 将 [zipFile] 解压到临时目录并返回有效载荷根目录。
-  Future<Directory> extractZip(File zipFile) async {
-    final tempRoot = await getTemporaryDirectory();
-    final out = await tempRoot.createTemp('mcp_hub_update_');
-    await extractFileToDisk(zipFile.path, out.path);
-    return resolveWindowsPayloadRoot(out);
+  Future<Directory> extractZip(
+    File zipFile, {
+    @visibleForTesting int maxEntries = maxUpdateEntries,
+    @visibleForTesting int maxTotalBytes = maxUpdateTotalBytes,
+  }) async {
+    final out = await WritableTemp.createDir('mcp_hub_update');
+    try {
+      await Isolate.run(
+        () => _extractZipSafeSync(
+          zipFile.path,
+          out.path,
+          maxEntries: maxEntries,
+          maxTotalBytes: maxTotalBytes,
+        ),
+      );
+      return resolveWindowsPayloadRoot(out);
+    } catch (_) {
+      try {
+        if (await out.exists()) {
+          await ResilientFileOps.deleteEntityResilient(
+            out,
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+        }
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   /// 若 zip 多包了一层目录，定位含可执行文件的实际根目录。
@@ -120,10 +147,40 @@ class AppUpdateInstaller {
     });
   }
 
+  /// 解析 Windows 上 PowerShell 的绝对路径，未找到时再回退 `'powershell.exe'`。
+  @visibleForTesting
+  static String resolveWindowsPowerShellPath({
+    Map<String, String>? environment,
+    bool Function(String path)? fileExistsSync,
+  }) {
+    final env = environment ?? Platform.environment;
+    final systemRoot =
+        env['SystemRoot'] ?? env['SYSTEMROOT'] ?? r'C:\Windows';
+    final candidate = p.join(
+      systemRoot,
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe',
+    );
+    final exists = fileExistsSync ?? ((path) => File(path).existsSync());
+    return exists(candidate) ? candidate : 'powershell.exe';
+  }
+
   /// 启动 PowerShell updater，等待本进程退出后覆盖安装目录并重启。
   Future<void> applyWindowsZipUpdate(
     Directory extractedDir, {
     DateTime? publishedAt,
+    Future<void> Function()? onBeforeExit,
+    @visibleForTesting void Function(int code)? exitProcess,
+    @visibleForTesting
+    Future<Process> Function(
+      String executable,
+      List<String> arguments, {
+      ProcessStartMode mode,
+      bool runInShell,
+    })?
+    startProcess,
   }) async {
     if (!Platform.isWindows) {
       throw UnsupportedError(
@@ -138,14 +195,33 @@ class AppUpdateInstaller {
     final payloadDir = await resolveWindowsPayloadRoot(extractedDir);
     final scriptFile = await WritableTemp.createFile('mcp_hub_updater_', '.ps1');
     // UTF-8 BOM：降低 PS 5.1 误用系统 ANSI 码页的风险；脚本本身保持 ASCII。
-    await scriptFile.writeAsBytes(
+    await ResilientFileOps.writeBytesAtomic(
+      scriptFile,
       utf8.encode('\uFEFF$windowsUpdaterScript'),
-      flush: true,
     );
 
-    // 直接脱离拉起 powershell.exe，绕开 cmd.exe 的 & / | / ^ / % 元字符解析。
-    await Process.start(
-      'powershell.exe',
+    if (onBeforeExit != null) {
+      await onBeforeExit();
+    }
+
+    final powershellExe = resolveWindowsPowerShellPath();
+    final starter =
+        startProcess ??
+        ((
+          String executable,
+          List<String> arguments, {
+          ProcessStartMode mode = ProcessStartMode.normal,
+          bool runInShell = false,
+        }) => Process.start(
+          executable,
+          arguments,
+          mode: mode,
+          runInShell: runInShell,
+        ));
+
+    // 直接脱离拉起绝对路径 powershell.exe，绕开 cmd.exe 的 & / | / ^ / % 元字符解析。
+    await starter(
+      powershellExe,
       [
         '-NoProfile',
         '-ExecutionPolicy',
@@ -173,7 +249,85 @@ class AppUpdateInstaller {
 
     // 给 updater 一点启动时间，再退出以释放文件锁
     await Future<void>.delayed(const Duration(milliseconds: 800));
-    exit(0);
+    (exitProcess ?? exit)(0);
+  }
+}
+
+void _extractZipSafeSync(
+  String zipPath,
+  String outPath, {
+  required int maxEntries,
+  required int maxTotalBytes,
+}) {
+  if (FileSystemEntity.isLinkSync(outPath)) {
+    throw FormatException('Linked destination: $outPath');
+  }
+  final outDir = Directory(outPath);
+  if (!outDir.existsSync()) {
+    outDir.createSync(recursive: true);
+  }
+  final canonicalOut = p.canonicalize(outPath);
+  final input = InputFileStream(zipPath);
+  try {
+    final archive = decodeZipSafe(
+      input,
+      maxEntries: maxEntries,
+      maxTotalBytes: maxTotalBytes,
+      rejectSymlinks: true,
+    );
+    var files = 0;
+    var totalBytes = 0;
+    final createdDirs = <String>{};
+    for (final entry in archive.files) {
+      if (entry.isSymbolicLink || (entry.mode & 0xf000) == 0xa000) {
+        throw FormatException(
+          'Archive contains unsupported symlink entry: ${entry.name}',
+        );
+      }
+      if (!entry.isFile) {
+        final rawDir = entry.name.replaceAll('\\', '/');
+        final trimmedDir = rawDir.endsWith('/')
+            ? rawDir.substring(0, rawDir.length - 1)
+            : rawDir;
+        if (trimmedDir.isNotEmpty && safeZipRelativeSegments(trimmedDir) == null) {
+          throw FormatException('Unsafe archive entry path: ${entry.name}');
+        }
+        continue;
+      }
+      final segments = safeZipRelativeSegments(entry.name);
+      if (segments == null) {
+        throw FormatException('Unsafe archive entry path: ${entry.name}');
+      }
+      final dest = File(p.joinAll([outPath, ...segments]));
+      ResilientFileOps.assertNoSymlinkBetweenSync(
+        rootDir: outPath,
+        targetPath: dest.path,
+      );
+      if (!p.isWithin(canonicalOut, p.canonicalize(dest.path))) {
+        throw FormatException(
+          'Archive entry escapes destination: ${entry.name}',
+        );
+      }
+      if (entry.size < 0 ||
+          files + 1 > maxEntries ||
+          totalBytes + entry.size > maxTotalBytes) {
+        throw const FormatException('Archive exceeds extraction safety limits');
+      }
+      final remaining = maxTotalBytes - totalBytes;
+      final content = readZipEntryBounded(entry, remaining);
+      totalBytes += content.length;
+      if (totalBytes > maxTotalBytes) {
+        throw const FormatException('Archive exceeds extraction safety limits');
+      }
+      final parentPath = dest.parent.path;
+      if (createdDirs.add(parentPath)) {
+        dest.parent.createSync(recursive: true);
+      }
+      dest.writeAsBytesSync(content, flush: false);
+      files += 1;
+    }
+  } finally {
+    input.closeSync();
   }
 }
 

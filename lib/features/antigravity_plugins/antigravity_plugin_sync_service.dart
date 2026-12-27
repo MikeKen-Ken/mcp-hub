@@ -160,6 +160,38 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     _notify();
   }
 
+  Future<void> setAllPluginsSelected(bool selected) async {
+    if (plugins.isEmpty) return;
+    await _selectionStore.setAllSelected({
+      for (final plugin in plugins) plugin.dirName: selected,
+    });
+    _notify();
+  }
+
+  /// Returns local plugin directories under [pluginsDir] that are absent from
+  /// [cacheDir] and would be deleted by [applyFromCache].
+  Future<List<({String dirName, String title, String path, bool isCold})>>
+  previewExtraPluginsToDelete() async {
+    final pDir = _pluginsDirProvider();
+    final cDir = _cacheDirProvider();
+    if (pDir == null || cDir == null) return const [];
+    final cached = await AntigravityPluginInfo.scanDirectory(cDir);
+    final cachedHasConfig = await Directory(
+      p.join(cDir, AntigravityConfigSync.bundleDirName),
+    ).exists();
+    if (cached.isEmpty && !cachedHasConfig) return const [];
+    final cachedDirNames = {for (final item in cached) item.dirName};
+    final localByDir = {
+      for (final item in await AntigravityPluginInfo.scanDirectory(pDir))
+        item.dirName: item.title,
+    };
+    return AntigravityDiffSync.scanExtraPluginsAndCold(
+      pluginsDir: pDir,
+      cachedDirNames: cachedDirNames,
+      titlesByDir: localByDir,
+    );
+  }
+
   Future<DateTime?> peekRemoteUploadedAt() async {
     final config = await loadConfig();
     if (!config.enabled || !config.isConfigured) return null;
@@ -1107,7 +1139,9 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     }
     status = SkillSyncStatus.syncing;
     lastError = null;
-    progress = SyncProgress(label: '$activity Antigravity 插件');
+    progress = SyncProgress(
+      label: tr('$activity Antigravity 插件', '$activity Antigravity plugins'),
+    );
     _notify();
 
     try {

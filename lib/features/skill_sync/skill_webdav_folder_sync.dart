@@ -1,11 +1,15 @@
 import '../../common/portable_json.dart';
 import 'dart:io' as io;
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:webdav_client/webdav_client.dart';
 
+import '../../common/resilient_file_ops.dart';
 import '../../common/sync_pack_filter.dart';
+import '../../common/sync_progress.dart';
+import '../../common/writable_temp.dart';
 import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
@@ -98,11 +102,14 @@ class SkillWebDavFolderSync {
     required String localDir,
     bool force = false,
     void Function(int done, int total)? onProgress,
+    SyncCancellationToken? cancellationToken,
   }) async {
+    cancellationToken?.throwIfCancelled();
     onProgress?.call(0, 1);
     final zipRemote = remoteResourceZip(config, resourceWireName);
     final scope = PackageSyncStateStore.scopeFor(config);
     final remoteStat = await _safeReadRemoteStat(client, zipRemote);
+    cancellationToken?.throwIfCancelled();
     final saved = _syncStateStore.get(resourceWireName);
 
     if (!force &&
@@ -136,6 +143,7 @@ class SkillWebDavFolderSync {
       remoteStat: remoteStat,
       localDir: localDir,
       wipeTarget: true,
+      cancellationToken: cancellationToken,
     );
     if (extracted != null) {
       final newCacheHash =
@@ -168,6 +176,7 @@ class SkillWebDavFolderSync {
       remoteDir: remoteResourceDir(config, resourceWireName, targetWireName),
       localDir: localDir,
       onProgress: onProgress,
+      cancellationToken: cancellationToken,
     );
     return SkillFolderTransferResult(fileCount: files);
   }
@@ -182,11 +191,14 @@ class SkillWebDavFolderSync {
     bool force = false,
     bool allowSkipIfRemoteUnchanged = true,
     void Function(int done, int total)? onProgress,
+    SyncCancellationToken? cancellationToken,
   }) async {
+    cancellationToken?.throwIfCancelled();
     onProgress?.call(0, 1);
     final zipRemote = remoteResourceZip(config, resourceWireName);
     final scope = PackageSyncStateStore.scopeFor(config);
     final remoteStat = await _safeReadRemoteStat(client, zipRemote);
+    cancellationToken?.throwIfCancelled();
     final saved = _syncStateStore.get(resourceWireName);
 
     if (!force &&
@@ -214,6 +226,7 @@ class SkillWebDavFolderSync {
       remoteStat: remoteStat,
       localDir: localDir,
       wipeTarget: false,
+      cancellationToken: cancellationToken,
     );
     if (extracted != null) {
       final mergedEntries = await _zipCodec.collectDirectoryEntries(
@@ -238,7 +251,7 @@ class SkillWebDavFolderSync {
     }
 
     debugPrint('未找到 $zipRemote，回退旧目录树合并');
-    final staging = await io.Directory.systemTemp.createTemp(
+    final staging = await WritableTemp.createDir(
       'mcp_hub_merge_legacy_$resourceWireName',
     );
     try {
@@ -247,6 +260,7 @@ class SkillWebDavFolderSync {
         remoteDir: remoteResourceDir(config, resourceWireName, targetWireName),
         localDir: staging.path,
         onProgress: onProgress,
+        cancellationToken: cancellationToken,
       );
       await io.Directory(localDir).create(recursive: true);
       if (!await staging.exists()) {
@@ -273,6 +287,7 @@ class SkillWebDavFolderSync {
     required String resourceWireName,
     required String localDir,
     void Function(int done, int total)? onProgress,
+    SyncCancellationToken? cancellationToken,
   }) async {
     final result = await pushFolderDetailed(
       client: client,
@@ -280,6 +295,7 @@ class SkillWebDavFolderSync {
       resourceWireName: resourceWireName,
       localDir: localDir,
       onProgress: onProgress,
+      cancellationToken: cancellationToken,
     );
     return result.fileCount;
   }
@@ -291,7 +307,9 @@ class SkillWebDavFolderSync {
     required String localDir,
     bool force = false,
     void Function(int done, int total)? onProgress,
+    SyncCancellationToken? cancellationToken,
   }) async {
+    cancellationToken?.throwIfCancelled();
     _lastPushSkippedByResource.remove(resourceWireName);
     onProgress?.call(0, 2);
     final local = io.Directory(localDir);
@@ -303,6 +321,7 @@ class SkillWebDavFolderSync {
       sourceDir: localDir,
       useSyncPackFilter: true,
     );
+    cancellationToken?.throwIfCancelled();
     for (var i = 0; i < entries.length; i++) {
       final e = entries[i];
       if (e.relativePath.split('/').last.toLowerCase() == 'hooks.json') {
@@ -319,6 +338,7 @@ class SkillWebDavFolderSync {
       return const SkillFolderPushResult(fileCount: 0, skipped: true);
     }
     final localHash = await _zipCodec.computeEntriesHash(entries);
+    cancellationToken?.throwIfCancelled();
     final scope = PackageSyncStateStore.scopeFor(config);
     final remoteZip = remoteResourceZip(config, resourceWireName);
     final saved = _syncStateStore.get(resourceWireName);
@@ -329,6 +349,7 @@ class SkillWebDavFolderSync {
         saved.lastUploadedHash == localHash &&
         saved.remoteFingerprint != null) {
       final remoteStat = await _safeReadRemoteStat(client, remoteZip);
+      cancellationToken?.throwIfCancelled();
       if (remoteStat?.fingerprint != null &&
           remoteStat!.fingerprint == saved.remoteFingerprint) {
         _lastPushSkippedByResource[resourceWireName] = true;
@@ -342,6 +363,7 @@ class SkillWebDavFolderSync {
       entries: entries,
       extraEntries: {ZipPackageMeta.entryName: meta.toUtf8Json()},
     );
+    cancellationToken?.throwIfCancelled();
     onProgress?.call(1, 2);
     await _zipTransfer.uploadBytes(
       client: client,
@@ -378,17 +400,21 @@ class SkillWebDavFolderSync {
     required RemoteFileStat? remoteStat,
     required String localDir,
     required bool wipeTarget,
+    SyncCancellationToken? cancellationToken,
   }) async {
+    cancellationToken?.throwIfCancelled();
     final remoteModified =
         remoteStat?.modifiedAt ??
         await _zipTransfer.readRemoteModifiedAt(
           client: client,
           remotePath: remoteZip,
         );
+    cancellationToken?.throwIfCancelled();
     final bytes = await _zipTransfer.downloadBytes(
       client: client,
       remotePath: remoteZip,
     );
+    cancellationToken?.throwIfCancelled();
     if (bytes == null) return null;
     final extracted = await _zipCodec.extractBytesWithMeta(
       zipBytes: bytes,
@@ -426,66 +452,188 @@ class SkillWebDavFolderSync {
     required String remoteDir,
     required String localDir,
     void Function(int done, int total)? onProgress,
+    SyncCancellationToken? cancellationToken,
   }) async {
-    final local = io.Directory(localDir);
-    if (await local.exists()) {
-      await local.delete(recursive: true);
+    if (await io.FileSystemEntity.isLink(localDir)) {
+      throw FormatException('Linked destination: $localDir');
     }
-    await local.create(recursive: true);
-
-    final files = <({String remote, String local})>[];
+    final target = io.Directory(localDir);
+    await target.parent.create(recursive: true);
+    final suffix =
+        '${DateTime.now().microsecondsSinceEpoch}_${Random().nextInt(1 << 30)}';
+    io.Directory staging;
     try {
-      await _collectRemoteFiles(client, remoteDir, localDir, files);
-    } catch (error) {
-      final message = error.toString().toLowerCase();
-      if (message.contains('404') ||
-          message.contains('not found') ||
-          message.contains('no such file')) {
-        debugPrint('Skill 远端目录不存在，已创建空缓存：$remoteDir');
-        onProgress?.call(0, 0);
-        return 0;
-      }
-      rethrow;
+      staging = io.Directory(
+        p.join(target.parent.path, '.mcp_hub_legacy_$suffix'),
+      )..createSync(recursive: true);
+    } on io.FileSystemException {
+      staging = await WritableTemp.createDir('mcp_hub_legacy_stage');
     }
 
-    onProgress?.call(0, files.length);
-    var done = 0;
-    for (final file in files) {
-      await io.File(file.local).parent.create(recursive: true);
-      await client.read2File(file.remote, file.local);
-      done += 1;
-      onProgress?.call(done, files.length);
+    io.Directory? bak;
+    try {
+      final files = <({String remote, String local})>[];
+      var remoteNotFound = false;
+      try {
+        await _collectRemoteFiles(
+          client,
+          remoteDir,
+          staging.path,
+          staging.path,
+          files,
+        );
+      } catch (error) {
+        final message = error.toString().toLowerCase();
+        if (message.contains('404') ||
+            message.contains('not found') ||
+            message.contains('no such file')) {
+          debugPrint('Skill 远端目录不存在，已创建空缓存：$remoteDir');
+          remoteNotFound = true;
+        } else {
+          rethrow;
+        }
+      }
+
+      if (!remoteNotFound) {
+        onProgress?.call(0, files.length);
+        var done = 0;
+        for (final file in files) {
+          cancellationToken?.throwIfCancelled();
+          await ResilientFileOps.assertNoSymlinkBetween(
+            rootDir: staging.path,
+            targetPath: file.local,
+          );
+          await io.File(file.local).parent.create(recursive: true);
+          await client.read2File(file.remote, file.local);
+          done += 1;
+          onProgress?.call(done, files.length);
+        }
+      } else {
+        onProgress?.call(0, 0);
+      }
+
+      final targetExists = await target.exists();
+      if (targetExists) {
+        bak = io.Directory(
+          p.join(target.parent.path, '.mcp_hub_legacy_bak_$suffix'),
+        );
+        await ResilientFileOps.withLockRetry(
+          () => target.rename(bak!.path),
+          delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+        );
+      }
+      try {
+        await ResilientFileOps.withLockRetry(
+          () => staging.rename(target.path),
+          delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+        );
+      } on io.FileSystemException {
+        try {
+          await _copyStagingTree(staging.path, target.path);
+        } catch (_) {
+          if (bak != null && await bak.exists()) {
+            try {
+              if (await target.exists()) {
+                await ResilientFileOps.deleteEntityResilient(
+                  target,
+                  delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+                );
+              }
+              await bak.rename(target.path);
+            } catch (_) {}
+          }
+          rethrow;
+        }
+      }
+      if (bak != null && await bak.exists()) {
+        try {
+          await ResilientFileOps.deleteEntityResilient(
+            bak,
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+        } catch (_) {}
+      }
+      return remoteNotFound ? 0 : files.length;
+    } finally {
+      try {
+        if (await staging.exists()) {
+          await ResilientFileOps.deleteEntityResilient(
+            staging,
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+        }
+      } catch (_) {}
     }
-    return files.length;
+  }
+
+  Future<void> _copyStagingTree(String srcDir, String dstDir) async {
+    await io.Directory(dstDir).create(recursive: true);
+    final copied = await _folderCopy.copyContents(
+      sourceDir: srcDir,
+      targetDir: dstDir,
+    );
+    if (copied.copiedFiles < 0) {
+      throw const io.FileSystemException('Failed to copy staged tree');
+    }
   }
 
   Future<void> _collectRemoteFiles(
     Client client,
     String remoteDir,
+    String localRoot,
     String localDir,
     List<({String remote, String local})> files,
   ) async {
+    final canonicalLocalRoot = p.canonicalize(localRoot);
     final entries = await client.readDir(remoteDir);
     for (final entry in entries) {
       final name = entry.name;
       if (name == null || name.isEmpty || name == '.' || name == '..') {
         continue;
       }
-      if (name.startsWith('.') &&
-          !(entry.isDir != true && SyncPackFilter.isAllowedDotEntry(name))) {
+      final trimmedName = entry.isDir == true && name.endsWith('/')
+          ? name.substring(0, name.length - 1)
+          : name;
+      final segments = safeZipRelativeSegments(trimmedName);
+      if (segments == null) {
+        throw FormatException('Unsafe remote path: $name');
+      }
+      final hasDisallowedDot = segments.asMap().entries.any((item) {
+        final isLast = item.key == segments.length - 1;
+        final seg = item.value;
+        if (!seg.startsWith('.')) return false;
+        return !(isLast &&
+            entry.isDir != true &&
+            SyncPackFilter.isAllowedDotEntry(seg));
+      });
+      if (hasDisallowedDot) {
         continue;
       }
 
-      final remotePath = entry.path ?? _joinRemote(remoteDir, name);
-      final localPath = p.join(localDir, name);
+      final remotePath = entry.path ?? _joinRemote(remoteDir, trimmedName);
+      final localPath = p.joinAll([localDir, ...segments]);
+      if (!p.isWithin(canonicalLocalRoot, p.canonicalize(localPath))) {
+        throw FormatException('Remote entry escapes local root: $name');
+      }
+      await ResilientFileOps.assertNoSymlinkBetween(
+        rootDir: localRoot,
+        targetPath: localPath,
+      );
 
       if (entry.isDir == true) {
-        if (SyncPackFilter.shouldSkipSegment(name)) continue;
+        if (segments.any(SyncPackFilter.shouldSkipSegment)) continue;
         await io.Directory(localPath).create(recursive: true);
-        await _collectRemoteFiles(client, remotePath, localPath, files);
+        await _collectRemoteFiles(
+          client,
+          remotePath,
+          localRoot,
+          localPath,
+          files,
+        );
       } else {
-        if (!SyncPackFilter.isAllowedDotEntry(name) &&
-            SyncPackFilter.shouldSkipFileName(name)) {
+        final fileName = segments.last;
+        if (!SyncPackFilter.isAllowedDotEntry(fileName) &&
+            SyncPackFilter.shouldSkipFileName(fileName)) {
           continue;
         }
         files.add((remote: remotePath, local: localPath));

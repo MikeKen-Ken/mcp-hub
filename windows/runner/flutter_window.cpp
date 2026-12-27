@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <optional>
+#include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
 #include <flutter_windows.h>
@@ -10,8 +11,8 @@ namespace {
 constexpr wchar_t kWindowSettingsKey[] = L"Software\\Agent Hub";
 constexpr wchar_t kWindowWidthValue[] = L"WindowWidth";
 constexpr wchar_t kWindowHeightValue[] = L"WindowHeight";
-constexpr DWORD kMinimumWindowWidth = 400;
-constexpr DWORD kMinimumWindowHeight = 300;
+constexpr DWORD kMinimumWindowWidth = 680;
+constexpr DWORD kMinimumWindowHeight = 520;
 constexpr DWORD kMaximumWindowWidth = 7680;
 constexpr DWORD kMaximumWindowHeight = 4320;
 
@@ -29,7 +30,10 @@ bool IsValidWindowSize(DWORD width, DWORD height) {
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+    : project_(project) {
+  SetMinimumSize(
+      Win32Window::Size(kMinimumWindowWidth, kMinimumWindowHeight));
+}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -61,6 +65,29 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+
+  window_theme_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "com.mikeken.mcphub/window_theme",
+          &flutter::StandardMethodCodec::GetInstance());
+  window_theme_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "setDarkMode") {
+          if (call.arguments() != nullptr &&
+              std::holds_alternative<bool>(*call.arguments())) {
+            SetDarkMode(std::get<bool>(*call.arguments()));
+            result->Success();
+            return;
+          }
+          result->Error("invalid_args", "Expected boolean argument");
+          return;
+        }
+        result->NotImplemented();
+      });
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -76,6 +103,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  window_theme_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

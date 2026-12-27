@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/common/agent_platforms.dart';
@@ -9,6 +10,7 @@ import 'package:mcp_hub/services/codex_mcp_toml_rewriter.dart';
 import 'package:mcp_hub/services/mcp_client_config.dart';
 import 'package:mcp_hub/services/mcp_client_config_reader.dart';
 import 'package:mcp_hub/services/mcp_client_configurator.dart';
+import 'package:mcp_hub/services/mcp_paths_io.dart';
 
 void main() {
   final httpServer = McpServerEntry(
@@ -915,6 +917,204 @@ title = "keep-me"
         ),
         isFalse,
       );
+    });
+  });
+
+  group('W1-M1 extraHeadersByServerId across all 4 clients', () {
+    const hubEntry = McpServerEntry(
+      id: 'hubMCP',
+      name: 'Agent Hub',
+      transport: McpTransport.http,
+      url: 'http://127.0.0.1:18766/mcp',
+      enabled: true,
+      builtIn: true,
+    );
+    const headers = {'Authorization': 'Bearer tok_abc_123'};
+    const extraHeaders = {'hubMCP': headers};
+
+    test('Cursor, Antigravity, OpenCode, and Codex inject and diagnose headers without leaking into reader', () {
+      // Cursor
+      final cursorText = McpClientConfig.upsertCursorJson(
+        null,
+        servers: [hubEntry],
+        managedIds: {'hubMCP'},
+        extraHeadersByServerId: extraHeaders,
+      );
+      final cursorJson = jsonDecode(cursorText) as Map<String, dynamic>;
+      expect(
+        ((cursorJson['mcpServers'] as Map)['hubMCP'] as Map)['headers'],
+        headers,
+      );
+      expect(
+        McpClientConfig.diagnoseCursorServer(
+          cursorText,
+          server: hubEntry,
+          expectedHeaders: headers,
+        ).isAligned,
+        isTrue,
+      );
+      expect(
+        McpClientConfig.diagnoseCursorServer(
+          cursorText,
+          server: hubEntry,
+          expectedHeaders: const {'Authorization': 'Bearer rotated'},
+        ).diffs.map((d) => d.field),
+        contains('headers'),
+      );
+
+      // Antigravity
+      final agyText = McpClientConfig.upsertAntigravityJson(
+        null,
+        servers: [hubEntry],
+        managedIds: {'hubMCP'},
+        extraHeadersByServerId: extraHeaders,
+      );
+      final agyJson = jsonDecode(agyText) as Map<String, dynamic>;
+      expect(
+        ((agyJson['mcpServers'] as Map)['hubMCP'] as Map)['headers'],
+        headers,
+      );
+      expect(
+        McpClientConfig.diagnoseAntigravityServer(
+          agyText,
+          server: hubEntry,
+          expectedHeaders: headers,
+        ).isAligned,
+        isTrue,
+      );
+      expect(
+        McpClientConfig.diagnoseAntigravityServer(
+          agyText,
+          server: hubEntry,
+          expectedHeaders: const {'Authorization': 'Bearer rotated'},
+        ).diffs.map((d) => d.field),
+        contains('headers'),
+      );
+
+      // OpenCode
+      final ocText = McpClientConfig.upsertOpenCodeJson(
+        null,
+        servers: [hubEntry],
+        managedIds: {'hubMCP'},
+        extraHeadersByServerId: extraHeaders,
+      );
+      final ocJson = jsonDecode(ocText) as Map<String, dynamic>;
+      expect(
+        (((ocJson['mcp'] as Map)['servers'] as Map)['hubMCP'] as Map)['headers'],
+        headers,
+      );
+      expect(
+        McpClientConfig.diagnoseOpenCodeServer(
+          ocText,
+          server: hubEntry,
+          expectedHeaders: headers,
+        ).isAligned,
+        isTrue,
+      );
+      expect(
+        McpClientConfig.diagnoseOpenCodeServer(
+          ocText,
+          server: hubEntry,
+          expectedHeaders: const {'Authorization': 'Bearer rotated'},
+        ).diffs.map((d) => d.field),
+        contains('headers'),
+      );
+
+      // Codex
+      final codexText = McpClientConfig.upsertCodexToml(
+        null,
+        servers: [hubEntry],
+        managedIds: {'hubMCP'},
+        extraHeadersByServerId: extraHeaders,
+      );
+      expect(codexText, contains('http_headers = { Authorization = "Bearer tok_abc_123" }'));
+      expect(
+        McpClientConfig.diagnoseCodexServer(
+          codexText,
+          server: hubEntry,
+          expectedHeaders: headers,
+        ).isAligned,
+        isTrue,
+      );
+      expect(
+        McpClientConfig.diagnoseCodexServer(
+          codexText,
+          server: hubEntry,
+          expectedHeaders: const {'Authorization': 'Bearer rotated'},
+        ).diffs.map((d) => d.field),
+        contains('http_headers'),
+      );
+
+      // Reader ignores ephemeral headers on non-hubMCP servers too
+      final customHttp = httpServer.copyWith(id: 'customRemote');
+      final customCursor = McpClientConfig.upsertCursorJson(
+        null,
+        servers: [customHttp],
+        extraHeadersByServerId: const {'customRemote': headers},
+      );
+      final customCodex = McpClientConfig.upsertCodexToml(
+        null,
+        servers: [customHttp],
+        extraHeadersByServerId: const {'customRemote': headers},
+      );
+      final customOc = McpClientConfig.upsertOpenCodeJson(
+        null,
+        servers: [customHttp],
+        extraHeadersByServerId: const {'customRemote': headers},
+      );
+      final customAgy = McpClientConfig.upsertAntigravityJson(
+        null,
+        servers: [customHttp],
+        extraHeadersByServerId: const {'customRemote': headers},
+      );
+      expect(McpClientConfigReader.parseCursorServers(customCursor).single.toJson().containsKey('headers'), isFalse);
+      expect(McpClientConfigReader.parseCodexServers(customCodex).single.toJson().containsKey('headers'), isFalse);
+      expect(McpClientConfigReader.parseOpenCodeServers(customOc).single.toJson().containsKey('headers'), isFalse);
+      expect(McpClientConfigReader.parseAntigravityServers(customAgy).single.toJson().containsKey('headers'), isFalse);
+    });
+
+    test('McpClientConfigurator configure and diagnoseAll propagate extraHeadersByServerId in isolated profile', () async {
+      final tempHome = await Directory.systemTemp.createTemp('cfg_headers_');
+      addTearDown(() async {
+        McpPaths.resetOpenCodePathCache();
+        if (await tempHome.exists()) {
+          await tempHome.delete(recursive: true);
+        }
+      });
+
+      await McpPaths.withProfile(tempHome, () async {
+        McpPaths.resetOpenCodePathCache();
+        for (final platform in const [
+          AgentPlatformId.cursor,
+          AgentPlatformId.antigravity,
+          AgentPlatformId.openCode,
+          AgentPlatformId.codex,
+        ]) {
+          final writeResult = await McpClientConfigurator.configure(
+            platform,
+            servers: const [hubEntry],
+            extraHeadersByServerId: extraHeaders,
+          );
+          expect(writeResult.ok, isTrue, reason: '${platform.name}: ${writeResult.message}');
+
+          final alignedReport = await McpClientConfigurator.diagnoseAll(
+            platform,
+            servers: const [hubEntry],
+            extraHeadersByServerId: extraHeaders,
+          );
+          expect(alignedReport.isAligned, isTrue, reason: platform.name);
+
+          final rotatedReport = await McpClientConfigurator.diagnoseAll(
+            platform,
+            servers: const [hubEntry],
+            extraHeadersByServerId: const {
+              'hubMCP': {'Authorization': 'Bearer new-rotated-token'},
+            },
+          );
+          expect(rotatedReport.isAligned, isFalse, reason: platform.name);
+          expect(rotatedReport.fieldDiffs, isNotEmpty, reason: platform.name);
+        }
+      });
     });
   });
 }

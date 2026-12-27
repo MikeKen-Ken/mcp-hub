@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'webdav_credential_store.dart';
+
 /// WebDAV connection (credentials stay on this machine only).
 class WebDavConfig {
   static const minPollIntervalSeconds = 60;
@@ -22,6 +24,7 @@ class WebDavConfig {
     required this.autoPull,
     required this.pollIntervalSeconds,
     required this.pushDebounceSeconds,
+    this.allowInsecureHttp = false,
   });
 
   final bool enabled;
@@ -33,6 +36,7 @@ class WebDavConfig {
   final bool autoPull;
   final int pollIntervalSeconds;
   final int pushDebounceSeconds;
+  final bool allowInsecureHttp;
 
   static int clampPollIntervalSeconds(int seconds) => seconds.clamp(
         minPollIntervalSeconds,
@@ -43,6 +47,19 @@ class WebDavConfig {
         minPushDebounceSeconds,
         maxPushDebounceSeconds,
       );
+
+  /// Returns `true` when [url] uses `http://` targeting a non-loopback host.
+  static bool isNonLoopbackHttpUrl(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.scheme.toLowerCase() != 'http') return false;
+    final host = uri.host.toLowerCase();
+    return host != '127.0.0.1' &&
+        host != 'localhost' &&
+        host != '::1' &&
+        host != '[::1]';
+  }
 
   bool get isConfigured =>
       serverUrl.trim().isNotEmpty &&
@@ -59,6 +76,7 @@ class WebDavConfig {
     bool? autoPull,
     int? pollIntervalSeconds,
     int? pushDebounceSeconds,
+    bool? allowInsecureHttp,
   }) {
     return WebDavConfig(
       enabled: enabled ?? this.enabled,
@@ -74,19 +92,21 @@ class WebDavConfig {
       pushDebounceSeconds: clampPushDebounceSeconds(
         pushDebounceSeconds ?? this.pushDebounceSeconds,
       ),
+      allowInsecureHttp: allowInsecureHttp ?? this.allowInsecureHttp,
     );
   }
 
+  /// Non-secret configuration JSON; passwords are never serialized here.
   Map<String, dynamic> toJson() => {
         'enabled': enabled,
         'serverUrl': serverUrl,
         'username': username,
-        'password': password,
         'remotePath': remotePath,
         'autoSync': autoSync,
         'autoPull': autoPull,
         'pollIntervalSeconds': pollIntervalSeconds,
         'pushDebounceSeconds': pushDebounceSeconds,
+        'allowInsecureHttp': allowInsecureHttp,
       };
 
   factory WebDavConfig.fromJson(Map<String, dynamic> json) {
@@ -104,6 +124,7 @@ class WebDavConfig {
       pushDebounceSeconds: clampPushDebounceSeconds(
         json['pushDebounceSeconds'] as int? ?? defaultPushDebounceSeconds,
       ),
+      allowInsecureHttp: json['allowInsecureHttp'] as bool? ?? false,
     );
   }
 
@@ -117,11 +138,22 @@ class WebDavConfig {
     autoPull: true,
     pollIntervalSeconds: defaultPollIntervalSeconds,
     pushDebounceSeconds: defaultPushDebounceSeconds,
+    allowInsecureHttp: false,
   );
 }
 
 class WebDavConfigStore {
+  WebDavConfigStore({
+    WebDavCredentialStore? credentialStore,
+    this.accountKey = defaultAccountKey,
+  }) : _credentialStore =
+           credentialStore ?? WebDavCredentialStore.createDefault();
+
   static const _key = 'mcp_hub_webdav_config';
+  static const defaultAccountKey = 'default';
+
+  final WebDavCredentialStore _credentialStore;
+  final String accountKey;
 
   Future<WebDavConfig> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -130,14 +162,35 @@ class WebDavConfigStore {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return WebDavConfig.empty;
-      return WebDavConfig.fromJson(decoded);
+      final base = WebDavConfig.fromJson(decoded);
+
+      if (decoded.containsKey('password')) {
+        final legacyPassword = decoded['password'];
+        if (legacyPassword is String && legacyPassword.isNotEmpty) {
+          await _credentialStore.writePassword(accountKey, legacyPassword);
+          final cleaned = Map<String, dynamic>.from(decoded)..remove('password');
+          await prefs.setString(_key, jsonEncode(cleaned));
+          return base.copyWith(password: legacyPassword);
+        }
+        final cleaned = Map<String, dynamic>.from(decoded)..remove('password');
+        await prefs.setString(_key, jsonEncode(cleaned));
+      }
+
+      final storedPassword = await _credentialStore.readPassword(accountKey);
+      return base.copyWith(password: storedPassword ?? '');
     } catch (_) {
       return WebDavConfig.empty;
     }
   }
 
   Future<void> save(WebDavConfig config) async {
+    if (config.password.isEmpty) {
+      await _credentialStore.deletePassword(accountKey);
+    } else {
+      await _credentialStore.writePassword(accountKey, config.password);
+    }
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_key, jsonEncode(config.toJson()));
+    final payload = config.toJson()..remove('password');
+    await prefs.setString(_key, jsonEncode(payload));
   }
 }

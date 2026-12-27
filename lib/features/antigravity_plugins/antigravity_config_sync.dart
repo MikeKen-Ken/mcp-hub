@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path/path.dart' as p;
 
 import '../../common/portable_json.dart';
+import '../../common/pruned_dir_walker.dart';
 import '../../common/resilient_file_ops.dart';
 import '../../common/sync_pack_filter.dart';
 import '../../services/mcp_paths.dart';
@@ -150,7 +152,8 @@ abstract final class AntigravityConfigSync {
     required Set<String> excludedFileNames,
     required List<String> excludedSuffixes,
   }) {
-    if (relativeSegments.isNotEmpty &&
+    if (!isDirectory &&
+        relativeSegments.isNotEmpty &&
         SyncPackFilter.shouldSkipFileName(relativeSegments.last)) {
       return true;
     }
@@ -177,28 +180,24 @@ abstract final class AntigravityConfigSync {
   }
 
   /// 是否存在可同步的本机配置或插件数据。
-  static Future<bool> hasLocalConfig(AntigravityConfigLayout? layout) async {
-    if (layout == null) return false;
-    if (await File(layout.configJsonPath).exists()) return true;
-    if (await _hasAnyIncludedFile(layout.sidecarsDir, isSidecarExcluded)) {
-      return true;
-    }
-    return _hasAnyIncludedFile(layout.pluginDataDir, isPluginDataExcluded);
-  }
-
-  static Future<bool> _hasAnyIncludedFile(
-    String dirPath,
-    bool Function(List<String> segments, {required bool isDirectory})
-    isExcluded,
-  ) async {
-    final dir = Directory(dirPath);
-    if (!await dir.exists()) return false;
-    await for (final entity in dir.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final rel = p.split(p.relative(entity.path, from: dir.path));
-      if (!isExcluded(rel, isDirectory: false)) return true;
-    }
-    return false;
+  static Future<bool> hasLocalConfig(AntigravityConfigLayout? layout) {
+    if (layout == null) return Future.value(false);
+    final configJsonPath = layout.configJsonPath;
+    final sidecarsDir = layout.sidecarsDir;
+    final pluginDataDir = layout.pluginDataDir;
+    return Isolate.run(() {
+      if (File(configJsonPath).existsSync()) return true;
+      if (PrunedDirWalker.hasAnyIncludedFileSync(
+        dirPath: sidecarsDir,
+        isExcluded: isSidecarExcluded,
+      )) {
+        return true;
+      }
+      return PrunedDirWalker.hasAnyIncludedFileSync(
+        dirPath: pluginDataDir,
+        isExcluded: isPluginDataExcluded,
+      );
+    });
   }
 
   /// 导出/上传前剥离机器专属的 `userSettings.remoteControlHostname`。
@@ -208,7 +207,7 @@ abstract final class AntigravityConfigSync {
       if (decoded is! Map) {
         throw const FormatException('Invalid Antigravity config');
       }
-      PortableJson.filter(decoded, const {});
+      PortableJson.filter(decoded, const <String, dynamic>{});
       return const JsonEncoder.withIndent('  ').convert(decoded);
     } on FormatException {
       throw const FormatException('Invalid Antigravity config');
@@ -223,7 +222,7 @@ abstract final class AntigravityConfigSync {
     final incoming = jsonDecode(sourceRaw);
     final existing =
         existingTargetRaw == null || existingTargetRaw.trim().isEmpty
-        ? {}
+        ? <String, dynamic>{}
         : jsonDecode(existingTargetRaw);
     if (incoming is! Map || existing is! Map) {
       throw const FormatException('Invalid Antigravity config');
@@ -286,11 +285,10 @@ abstract final class AntigravityConfigSync {
     if (await configFile.exists()) {
       try {
         final dest = File(p.join(targetConfigBundleDir, configJsonRelative));
-        await dest.parent.create(recursive: true);
         final sanitized = sanitizeConfigJsonForExport(
           await configFile.readAsString(),
         );
-        await dest.writeAsString(sanitized, flush: true);
+        await ResilientFileOps.writeStringAtomic(dest, sanitized);
         copied += 1;
       } on FormatException catch (error) {
         debugPrint('跳过语法无效的 Antigravity config.json：$error');
@@ -313,64 +311,55 @@ abstract final class AntigravityConfigSync {
   static Future<List<ZipSourceEntry>> collectBundleEntries({
     required AntigravityConfigLayout layout,
     String bundlePrefix = bundleDirName,
-  }) async {
-    final entries = <ZipSourceEntry>[];
-    final configFile = File(layout.configJsonPath);
-    if (await configFile.exists()) {
-      try {
-        final sanitized = sanitizeConfigJsonForExport(
-          await configFile.readAsString(),
-        );
+  }) {
+    final configJsonPath = layout.configJsonPath;
+    final sidecarsDir = layout.sidecarsDir;
+    final pluginDataDir = layout.pluginDataDir;
+    return Isolate.run(() {
+      final entries = <ZipSourceEntry>[];
+      final configFile = File(configJsonPath);
+      if (configFile.existsSync()) {
+        try {
+          final sanitized = sanitizeConfigJsonForExport(
+            configFile.readAsStringSync(),
+          );
+          entries.add(
+            ZipSourceEntry(
+              relativePath: '$bundlePrefix/$configJsonRelative',
+              bytes: Uint8List.fromList(utf8.encode(sanitized)),
+            ),
+          );
+        } on FormatException catch (error) {
+          debugPrint('跳过语法无效的 Antigravity config.json：$error');
+        }
+      }
+      for (final item in PrunedDirWalker.collectFilesSync(
+        rootDir: sidecarsDir,
+        isExcluded: isSidecarExcluded,
+      )) {
         entries.add(
           ZipSourceEntry(
-            relativePath: '$bundlePrefix/$configJsonRelative',
-            bytes: Uint8List.fromList(utf8.encode(sanitized)),
+            relativePath:
+                '$bundlePrefix/$sidecarsRelative/${item.relativePosix}',
+            filePath: item.filePath,
           ),
         );
-      } on FormatException catch (error) {
-        debugPrint('跳过语法无效的 Antigravity config.json：$error');
       }
-    }
-    await _collectFilteredEntries(
-      sourceDir: layout.sidecarsDir,
-      relativePrefix: '$bundlePrefix/$sidecarsRelative',
-      isExcluded: isSidecarExcluded,
-      out: entries,
-    );
-    await _collectFilteredEntries(
-      sourceDir: layout.pluginDataDir,
-      relativePrefix: '$bundlePrefix/$pluginDataRelative',
-      isExcluded: isPluginDataExcluded,
-      out: entries,
-    );
-    entries.sort((a, b) => a.relativePath.compareTo(b.relativePath));
-    return entries;
-  }
-
-  static Future<void> _collectFilteredEntries({
-    required String sourceDir,
-    required String relativePrefix,
-    required bool Function(List<String> segments, {required bool isDirectory})
-    isExcluded,
-    required List<ZipSourceEntry> out,
-  }) async {
-    final source = Directory(sourceDir);
-    if (!await source.exists()) return;
-    await for (final entity in source.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      if (entity is! File) continue;
-      final relParts = p.split(p.relative(entity.path, from: source.path));
-      if (isExcluded(relParts, isDirectory: false)) continue;
-      final relPosix = p.posix.joinAll(relParts);
-      out.add(
-        ZipSourceEntry(
-          relativePath: '$relativePrefix/$relPosix',
-          filePath: entity.path,
-        ),
-      );
-    }
+      for (final item in PrunedDirWalker.collectFilesSync(
+        rootDir: pluginDataDir,
+        isExcluded: isPluginDataExcluded,
+      )) {
+        entries.add(
+          ZipSourceEntry(
+            relativePath:
+                '$bundlePrefix/$pluginDataRelative/${item.relativePosix}',
+            filePath: item.filePath,
+          ),
+        );
+      }
+      entries.sort((a, b) => a.relativePath.compareTo(b.relativePath));
+      return entries;
+    });
   }
 
   /// 将 [sourceConfigBundleDir] 合并到 [targetConfigBundleDir]（保留已有项，深度合并 `config.json`）。
@@ -387,7 +376,6 @@ abstract final class AntigravityConfigSync {
       final destConfig = File(
         p.join(targetConfigBundleDir, configJsonRelative),
       );
-      await destConfig.parent.create(recursive: true);
       final incoming = await srcConfig.readAsString();
       final next = await destConfig.exists()
           ? mergeConfigJson(
@@ -395,7 +383,7 @@ abstract final class AntigravityConfigSync {
               incomingRaw: incoming,
             )
           : incoming;
-      await destConfig.writeAsString(next, flush: true);
+      await ResilientFileOps.writeStringAtomic(destConfig, next);
       written += 1;
     }
 
@@ -638,52 +626,56 @@ abstract final class AntigravityConfigSync {
     required String zipPrefix,
     required Future<void> Function(String zipPath, List<int> bytes) onEntry,
   }) async {
-    final configFile = File(layout.configJsonPath);
-    if (await configFile.exists()) {
-      try {
-        final sanitized = sanitizeConfigJsonForExport(
-          await configFile.readAsString(),
-        );
-        await onEntry(
-          '$zipPrefix/$bundleDirName/$configJsonRelative',
-          utf8.encode(sanitized),
-        );
-      } on FormatException catch (error) {
-        debugPrint('跳过语法无效的 Antigravity config.json：$error');
+    final configJsonPath = layout.configJsonPath;
+    final sidecarsDir = layout.sidecarsDir;
+    final pluginDataDir = layout.pluginDataDir;
+    final collected = await Isolate.run(() {
+      Uint8List? configBytes;
+      final configFile = File(configJsonPath);
+      if (configFile.existsSync()) {
+        try {
+          final sanitized = sanitizeConfigJsonForExport(
+            configFile.readAsStringSync(),
+          );
+          configBytes = Uint8List.fromList(utf8.encode(sanitized));
+        } on FormatException catch (error) {
+          debugPrint('跳过语法无效的 Antigravity config.json：$error');
+        }
       }
-    }
-
-    for (final spec in [
-      (
-        dirPath: layout.sidecarsDir,
-        relPrefix: '$zipPrefix/$bundleDirName/$sidecarsRelative',
+      final sidecars = PrunedDirWalker.collectFilesSync(
+        rootDir: sidecarsDir,
         isExcluded: isSidecarExcluded,
-      ),
-      (
-        dirPath: layout.pluginDataDir,
-        relPrefix: '$zipPrefix/$bundleDirName/$pluginDataRelative',
+        sortByRelativePath: true,
+      );
+      final pluginData = PrunedDirWalker.collectFilesSync(
+        rootDir: pluginDataDir,
         isExcluded: isPluginDataExcluded,
-      ),
-    ]) {
-      final dir = Directory(spec.dirPath);
-      if (!await dir.exists()) continue;
-      final files = <({String relPosix, File file})>[];
-      await for (final entity in dir.list(
-        recursive: true,
-        followLinks: false,
-      )) {
-        if (entity is! File) continue;
-        final relParts = p.split(p.relative(entity.path, from: dir.path));
-        if (spec.isExcluded(relParts, isDirectory: false)) continue;
-        files.add((relPosix: p.posix.joinAll(relParts), file: entity));
-      }
-      files.sort((a, b) => a.relPosix.compareTo(b.relPosix));
-      for (final item in files) {
-        await onEntry(
-          '${spec.relPrefix}/${item.relPosix}',
-          await item.file.readAsBytes(),
-        );
-      }
+        sortByRelativePath: true,
+      );
+      return (
+        configBytes: configBytes,
+        sidecars: sidecars,
+        pluginData: pluginData,
+      );
+    });
+
+    if (collected.configBytes != null) {
+      await onEntry(
+        '$zipPrefix/$bundleDirName/$configJsonRelative',
+        collected.configBytes!,
+      );
+    }
+    for (final item in collected.sidecars) {
+      await onEntry(
+        '$zipPrefix/$bundleDirName/$sidecarsRelative/${item.relativePosix}',
+        await File(item.filePath).readAsBytes(),
+      );
+    }
+    for (final item in collected.pluginData) {
+      await onEntry(
+        '$zipPrefix/$bundleDirName/$pluginDataRelative/${item.relativePosix}',
+        await File(item.filePath).readAsBytes(),
+      );
     }
   }
 
@@ -692,22 +684,11 @@ abstract final class AntigravityConfigSync {
     required String targetDir,
     required bool Function(List<String> segments, {required bool isDirectory})
     isExcluded,
-  }) async {
-    final source = Directory(sourceDir);
-    if (!await source.exists()) return 0;
-
-    var copied = 0;
-    await for (final entity in source.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      if (entity is! File) continue;
-      final relParts = p.split(p.relative(entity.path, from: source.path));
-      if (isExcluded(relParts, isDirectory: false)) continue;
-      final dest = File(p.joinAll([targetDir, ...relParts]));
-      await ResilientFileOps.copyFileIfChanged(entity, dest);
-      copied += 1;
-    }
-    return copied;
-  }
+  }) => PrunedDirWalker.copyFilteredDirectory(
+    sourceDir: sourceDir,
+    targetDir: targetDir,
+    useSyncPackFilter: false,
+    useSyncIgnore: false,
+    isExcluded: isExcluded,
+  );
 }

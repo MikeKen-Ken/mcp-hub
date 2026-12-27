@@ -255,14 +255,18 @@ void main() {
           'servers': PortableSettings(home).exportServers([local]),
         },
         restore: (data) async {
-          target = PortableSettings(
-            home,
-          ).restoreServers(target, data['servers']);
-          targetOpts = await PortableSettings.restoreUi(
-            prefs,
-            data['ui'],
-            targetOpts,
-          );
+          final rawServers = data['servers'];
+          if (rawServers is Map) {
+            target = PortableSettings(home).restoreServers(target, rawServers);
+          }
+          final rawUi = data['ui'];
+          if (rawUi is Map) {
+            targetOpts = await PortableSettings.restoreUi(
+              prefs,
+              rawUi,
+              targetOpts,
+            );
+          }
         },
         hasCodex: () async => codex,
         tweaks: CodexTweaksSync(Directory(p.join(home, 'Tweaks'))),

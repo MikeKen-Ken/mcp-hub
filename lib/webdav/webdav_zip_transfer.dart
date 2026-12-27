@@ -5,9 +5,22 @@ import 'dart:io' as io;
 import 'package:flutter/foundation.dart';
 import 'package:webdav_client/webdav_client.dart';
 
+import '../common/app_locale.dart';
 import '../common/writable_temp.dart';
 import 'webdav_config.dart';
 import 'webdav_zip_paths.dart';
+
+/// 远端资源 ETag / If-None-Match 前置条件校验失败（HTTP 412）。
+class WebDavPreconditionFailedException implements Exception {
+  WebDavPreconditionFailedException(this.remotePath, [this.statusCode = 412]);
+
+  final String remotePath;
+  final int statusCode;
+
+  @override
+  String toString() =>
+      'WebDavPreconditionFailedException($statusCode): $remotePath';
+}
 
 /// 远端 WebDAV 文件的元信息快照（供增量比对与缓存跳过使用）。
 class RemoteFileStat {
@@ -78,12 +91,29 @@ class WebDavZipTransfer {
   final Map<String, Future<Map<String, RemoteFileStat>>> _pendingDirReads = {};
   final Set<String> _ensuredDirs = {};
 
+  /// 弱 ETag（`W/"..."`）或空值不能用于强语义 `If-Match`。
+  static bool isWeakETag(String? etag) {
+    if (etag == null) return true;
+    final trimmed = etag.trim();
+    if (trimmed.isEmpty) return true;
+    return trimmed.startsWith('W/') || trimmed.startsWith('w/');
+  }
+
   Client? clientFor(WebDavConfig config) {
     if (!config.isConfigured) return null;
+    if (WebDavConfig.isNonLoopbackHttpUrl(config.serverUrl) &&
+        !config.allowInsecureHttp) {
+      throw StateError(
+        tr(
+          '已拦截不安全的明文 HTTP WebDAV 地址：${config.serverUrl}。请改用 HTTPS，或在 WebDAV 设置中明确确认允许明文 HTTP。',
+          'Blocked insecure plaintext HTTP WebDAV URL: ${config.serverUrl}. Use HTTPS or explicitly confirm allowing insecure HTTP in WebDAV settings.',
+        ),
+      );
+    }
     var url = config.serverUrl.trim();
     if (!url.endsWith('/')) url = '$url/';
     final user = config.username.trim();
-    final key = '$url|$user|${config.password}';
+    final key = '$url|$user|${config.password}|${config.allowInsecureHttp}';
     final existing = _cachedClient;
     if (existing != null && _cachedClientKey == key) {
       return existing;
@@ -153,6 +183,118 @@ class WebDavZipTransfer {
     });
   }
 
+  /// 带 `If-Match` / `If-None-Match: *` 条件头的原子上传。
+  ///
+  /// - 仅在 [ifNoneMatch] 为 true 或 [expectedETag] 为非空强 ETag 时发送条件头；
+  /// - 弱 ETag（`W/"..."`）或缺失 ETag 时自动省略 `If-Match` 并回退至 [uploadBytes]；
+  /// - 遇到不提供 `client.c` 的测试 mock `Client` 时优雅回退至 [uploadBytes]；
+  /// - 远端返回 HTTP 412 时抛出 [WebDavPreconditionFailedException]。
+  Future<void> uploadBytesConditional({
+    required Client client,
+    required Uint8List bytes,
+    required String remotePath,
+    String? expectedETag,
+    bool ifNoneMatch = false,
+  }) async {
+    final normalizedETag = expectedETag?.trim();
+    final useIfMatch =
+        !ifNoneMatch &&
+        normalizedETag != null &&
+        normalizedETag.isNotEmpty &&
+        !isWeakETag(normalizedETag);
+    if (!ifNoneMatch && !useIfMatch) {
+      return uploadBytes(
+        client: client,
+        bytes: bytes,
+        remotePath: remotePath,
+      );
+    }
+
+    final dio = _tryExtractWdDio(client);
+    if (dio == null) {
+      return uploadBytes(
+        client: client,
+        bytes: bytes,
+        remotePath: remotePath,
+      );
+    }
+
+    return _transferGate.run(() async {
+      final parentKey = _parentCacheKey(client, remotePath);
+      final usedCachedDir =
+          parentKey != null && _ensuredDirs.contains(parentKey);
+      await ensureParentDir(client, remotePath);
+
+      Future<dynamic> sendPut() async {
+        try {
+          if (client.auth.type == AuthType.NoAuth) {
+            await dio.wdOptions(client, '/');
+          }
+        } on NoSuchMethodError {
+          // Mock client without auth field.
+        } catch (_) {
+          // Fall through; PUT request below still negotiates auth if needed.
+        }
+        return dio.req<dynamic>(
+          client,
+          'PUT',
+          remotePath,
+          data: Stream.fromIterable([bytes]),
+          optionsHandler: (options) {
+            options.headers ??= <String, dynamic>{};
+            options.headers!['content-length'] = bytes.length;
+            if (ifNoneMatch) {
+              options.headers!['if-none-match'] = '*';
+            } else if (useIfMatch) {
+              options.headers!['if-match'] = normalizedETag;
+            }
+          },
+        );
+      }
+
+      dynamic resp;
+      try {
+        resp = await sendPut();
+      } on NoSuchMethodError {
+        // Handle partial mock clients that expose `c` but omit `c.req`.
+        await ensureParentDir(client, remotePath);
+        await client.write(remotePath, bytes);
+        invalidateDirCacheForPath(client, remotePath);
+        return;
+      }
+
+      var status = resp.statusCode as int?;
+      if (usedCachedDir && (status == 404 || status == 409)) {
+        await ensureParentDir(client, remotePath, force: true);
+        resp = await sendPut();
+        status = resp.statusCode as int?;
+      }
+
+      if (status == 412) {
+        invalidateDirCacheForPath(client, remotePath);
+        throw WebDavPreconditionFailedException(remotePath, status ?? 412);
+      }
+      if (status == 200 || status == 201 || status == 204) {
+        invalidateDirCacheForPath(client, remotePath);
+        return;
+      }
+      final reason = resp.statusMessage?.toString();
+      throw io.HttpException(
+        'WebDAV conditional PUT failed (HTTP ${status ?? 'unknown'}'
+        '${reason == null || reason.isEmpty ? '' : ' $reason'}): $remotePath',
+      );
+    });
+  }
+
+  static WdDio? _tryExtractWdDio(Client client) {
+    try {
+      final dynamic raw = client.c;
+      return raw is WdDio ? raw : null;
+    } on NoSuchMethodError {
+      return null;
+    }
+  }
+
   Future<void> uploadFile({
     required Client client,
     required String localPath,
@@ -195,7 +337,7 @@ class WebDavZipTransfer {
       if (pending != null) return pending;
     }
 
-    final future = () async {
+    Future<Map<String, RemoteFileStat>> loadDir() async {
       try {
         final entries = await client.readDir(normalizedDir);
         final result = <String, RemoteFileStat>{};
@@ -218,10 +360,11 @@ class WebDavZipTransfer {
         }
         rethrow;
       } finally {
-        _pendingDirReads.remove(cacheKey);
+        final _ = _pendingDirReads.remove(cacheKey);
       }
-    }();
+    }
 
+    final future = loadDir();
     _pendingDirReads[cacheKey] = future;
     return future;
   }
@@ -284,12 +427,19 @@ class WebDavZipTransfer {
       try {
         final bytes = await client.read(remotePath);
         if (bytes.isEmpty) {
-          throw StateError('远端压缩包为空：$remotePath');
+          throw StateError(
+            tr('远端压缩包为空：$remotePath', 'Remote archive is empty: $remotePath'),
+          );
         }
         return Uint8List.fromList(bytes);
       } catch (error) {
         if (isRemoteNotFound(error)) return null;
-        throw StateError('下载远端压缩包失败：$remotePath（$error）');
+        throw StateError(
+          tr(
+            '下载远端压缩包失败：$remotePath（$error）',
+            'Failed to download remote archive: $remotePath ($error)',
+          ),
+        );
       }
     });
   }

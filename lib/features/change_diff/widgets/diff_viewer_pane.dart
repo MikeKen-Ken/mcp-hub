@@ -13,6 +13,24 @@ import '../line_diff_engine.dart';
 
 enum DiffViewLayout { unified, split }
 
+class DiffViewerController {
+  bool Function()? _onNextHunk;
+  bool Function()? _onPreviousHunk;
+  VoidCallback? _onOpenSearch;
+  VoidCallback? _onCloseSearch;
+
+  int activeHunkIndex = -1;
+  int hunkCount = 0;
+  bool searchOpen = false;
+  int matchCount = 0;
+  int activeMatchIndex = -1;
+
+  bool nextHunk() => _onNextHunk?.call() ?? false;
+  bool previousHunk() => _onPreviousHunk?.call() ?? false;
+  void openSearch() => _onOpenSearch?.call();
+  void closeSearch() => _onCloseSearch?.call();
+}
+
 class DiffViewerPane extends StatefulWidget {
   const DiffViewerPane({
     super.key,
@@ -28,6 +46,7 @@ class DiffViewerPane extends StatefulWidget {
     required this.onWordWrapChanged,
     required this.onMaskSecretsChanged,
     required this.onRestoreFile,
+    this.controller,
   });
 
   final FileDiffItem? item;
@@ -42,6 +61,7 @@ class DiffViewerPane extends StatefulWidget {
   final ValueChanged<bool> onWordWrapChanged;
   final ValueChanged<bool> onMaskSecretsChanged;
   final Future<void> Function(FileDiffItem item) onRestoreFile;
+  final DiffViewerController? controller;
 
   @override
   State<DiffViewerPane> createState() => _DiffViewerPaneState();
@@ -50,17 +70,55 @@ class DiffViewerPane extends StatefulWidget {
 class _DiffViewerPaneState extends State<DiffViewerPane> {
   final ScrollController _verticalController = ScrollController();
   final ScrollController _horizontalController = ScrollController();
+  final TextEditingController _searchController = TextEditingController();
+  late final FocusNode _searchFocusNode = FocusNode(
+    onKeyEvent: _handleSearchKeyEvent,
+  );
+
   List<_RenderItem> _cachedUnifiedRows = const [];
   List<_RenderItem> _cachedSplitRows = const [];
   int _cachedUnifiedMaxCols = 0;
   int _cachedSplitMaxCols = 0;
 
-  static const _monoFallback = <String>[
-    'Cascadia Mono',
-    'Consolas',
-    'JetBrains Mono',
-    'monospace',
-  ];
+  List<int> _hunkRowIndices = const [];
+  int _activeHunkIndex = -1;
+
+  bool _searchOpen = false;
+  String _searchQuery = '';
+  List<int> _matchRowIndices = const [];
+  int _activeMatchIndex = -1;
+
+  List<_RenderItem> get _activeRows => widget.layout == DiffViewLayout.unified
+      ? _cachedUnifiedRows
+      : _cachedSplitRows;
+
+  void _syncControllerState() {
+    final ctrl = widget.controller;
+    if (ctrl == null) return;
+    ctrl
+      ..activeHunkIndex = _activeHunkIndex
+      ..hunkCount = _hunkRowIndices.length
+      ..searchOpen = _searchOpen
+      ..matchCount = _matchRowIndices.length
+      ..activeMatchIndex = _activeMatchIndex;
+  }
+
+  void _attachController(DiffViewerController? ctrl) {
+    if (ctrl == null) return;
+    ctrl._onNextHunk = _nextHunk;
+    ctrl._onPreviousHunk = _previousHunk;
+    ctrl._onOpenSearch = _openSearch;
+    ctrl._onCloseSearch = _closeSearch;
+    _syncControllerState();
+  }
+
+  void _detachController(DiffViewerController? ctrl) {
+    if (ctrl == null) return;
+    ctrl._onNextHunk = null;
+    ctrl._onPreviousHunk = null;
+    ctrl._onOpenSearch = null;
+    ctrl._onCloseSearch = null;
+  }
 
   void _rebuildCachedRows() {
     final diff = widget.textDiff;
@@ -69,6 +127,10 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
       _cachedSplitRows = const [];
       _cachedUnifiedMaxCols = 0;
       _cachedSplitMaxCols = 0;
+      _hunkRowIndices = const [];
+      _activeHunkIndex = -1;
+      _recomputeSearchMatches(scrollToFirst: false);
+      _syncControllerState();
       return;
     }
     if (widget.layout == DiffViewLayout.unified) {
@@ -79,6 +141,7 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
       _cachedUnifiedMaxCols = _maxVisualColsInRenderItems(_cachedUnifiedRows);
       _cachedSplitRows = const [];
       _cachedSplitMaxCols = 0;
+      _hunkRowIndices = _computeHunkRowIndices(_cachedUnifiedRows);
     } else {
       _cachedSplitRows = _buildSplitRenderItems(
         diff,
@@ -87,21 +150,63 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
       _cachedSplitMaxCols = _maxSplitSideVisualCols(_cachedSplitRows);
       _cachedUnifiedRows = const [];
       _cachedUnifiedMaxCols = 0;
+      _hunkRowIndices = _computeHunkRowIndices(_cachedSplitRows);
     }
+    if (_activeHunkIndex >= _hunkRowIndices.length) {
+      _activeHunkIndex = _hunkRowIndices.isEmpty ? -1 : 0;
+    }
+    _recomputeSearchMatches(scrollToFirst: false);
+    _syncControllerState();
+  }
+
+  List<int> _computeHunkRowIndices(List<_RenderItem> rows) {
+    final indices = <int>[];
+    if (!widget.showFullFile) {
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].hunkHeader != null) {
+          indices.add(i);
+        }
+      }
+      return indices;
+    }
+    var inChangeRun = false;
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      final isChanged = row.unifiedLine != null
+          ? row.unifiedLine!.kind != DiffLineKind.context
+          : row.splitRow != null &&
+                ((row.splitRow!.left?.kind ?? DiffLineKind.context) !=
+                        DiffLineKind.context ||
+                    (row.splitRow!.right?.kind ?? DiffLineKind.context) !=
+                        DiffLineKind.context);
+      if (isChanged && !inChangeRun) {
+        indices.add(i);
+      }
+      inChangeRun = isChanged;
+    }
+    return indices;
   }
 
   @override
   void initState() {
     super.initState();
     _rebuildCachedRows();
+    _attachController(widget.controller);
   }
 
   @override
   void didUpdateWidget(covariant DiffViewerPane oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      _detachController(oldWidget.controller);
+      _attachController(widget.controller);
+    }
     if (oldWidget.textDiff != widget.textDiff ||
         oldWidget.layout != widget.layout ||
         oldWidget.showFullFile != widget.showFullFile) {
+      if (oldWidget.item?.key != widget.item?.key) {
+        _activeHunkIndex = -1;
+      }
       _rebuildCachedRows();
     }
     if (oldWidget.item?.key != widget.item?.key) {
@@ -121,9 +226,171 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
 
   @override
   void dispose() {
+    _detachController(widget.controller);
     _verticalController.dispose();
     _horizontalController.dispose();
+    _searchController.dispose();
+    _searchFocusNode.dispose();
     super.dispose();
+  }
+
+  bool _nextHunk() {
+    if (_hunkRowIndices.isEmpty) return false;
+    setState(() {
+      _activeHunkIndex = _activeHunkIndex < 0
+          ? 0
+          : (_activeHunkIndex + 1) % _hunkRowIndices.length;
+      _syncControllerState();
+    });
+    _scrollToRowIndex(_hunkRowIndices[_activeHunkIndex], _activeRows.length);
+    return true;
+  }
+
+  bool _previousHunk() {
+    if (_hunkRowIndices.isEmpty) return false;
+    setState(() {
+      _activeHunkIndex = _activeHunkIndex <= 0
+          ? _hunkRowIndices.length - 1
+          : _activeHunkIndex - 1;
+      _syncControllerState();
+    });
+    _scrollToRowIndex(_hunkRowIndices[_activeHunkIndex], _activeRows.length);
+    return true;
+  }
+
+  void _openSearch() {
+    if (!mounted) return;
+    setState(() {
+      _searchOpen = true;
+      _recomputeSearchMatches(scrollToFirst: false);
+      _syncControllerState();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _searchOpen) {
+        _searchFocusNode.requestFocus();
+      }
+    });
+  }
+
+  void _closeSearch() {
+    if (!_searchOpen) return;
+    setState(() {
+      _searchOpen = false;
+      _matchRowIndices = const [];
+      _activeMatchIndex = -1;
+      _syncControllerState();
+    });
+  }
+
+  KeyEventResult _handleSearchKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.escape) {
+      if (event is KeyDownEvent) {
+        _closeSearch();
+      }
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter) {
+      if (HardwareKeyboard.instance.isShiftPressed) {
+        _previousMatch();
+      } else {
+        _nextMatch();
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _recomputeSearchMatches({required bool scrollToFirst}) {
+    final q = _searchQuery.trim().toLowerCase();
+    if (!_searchOpen || q.isEmpty) {
+      _matchRowIndices = const [];
+      _activeMatchIndex = -1;
+      _syncControllerState();
+      return;
+    }
+    final rows = _activeRows;
+    final matches = <int>[];
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      if (row.hunkHeader != null) {
+        if (row.hunkHeader!.toLowerCase().contains(q)) {
+          matches.add(i);
+        }
+      } else if (row.unifiedLine != null) {
+        if (row.unifiedLine!.text.toLowerCase().contains(q)) {
+          matches.add(i);
+        }
+      } else if (row.splitRow != null) {
+        final leftText = row.splitRow!.left?.text ?? '';
+        final rightText = row.splitRow!.right?.text ?? '';
+        if (leftText.toLowerCase().contains(q) ||
+            rightText.toLowerCase().contains(q)) {
+          matches.add(i);
+        }
+      }
+    }
+    _matchRowIndices = matches;
+    if (matches.isEmpty) {
+      _activeMatchIndex = -1;
+    } else if (scrollToFirst || _activeMatchIndex < 0) {
+      _activeMatchIndex = 0;
+      if (scrollToFirst) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _matchRowIndices.isNotEmpty) {
+            _scrollToRowIndex(_matchRowIndices.first, _activeRows.length);
+          }
+        });
+      }
+    } else if (_activeMatchIndex >= matches.length) {
+      _activeMatchIndex = 0;
+    }
+    _syncControllerState();
+  }
+
+  void _nextMatch() {
+    if (_matchRowIndices.isEmpty) return;
+    setState(() {
+      _activeMatchIndex = (_activeMatchIndex + 1) % _matchRowIndices.length;
+      _syncControllerState();
+    });
+    _scrollToRowIndex(
+      _matchRowIndices[_activeMatchIndex],
+      _activeRows.length,
+    );
+  }
+
+  void _previousMatch() {
+    if (_matchRowIndices.isEmpty) return;
+    setState(() {
+      _activeMatchIndex = _activeMatchIndex <= 0
+          ? _matchRowIndices.length - 1
+          : _activeMatchIndex - 1;
+      _syncControllerState();
+    });
+    _scrollToRowIndex(
+      _matchRowIndices[_activeMatchIndex],
+      _activeRows.length,
+    );
+  }
+
+  void _scrollToRowIndex(int rowIndex, int totalRows) {
+    if (!_verticalController.hasClients || totalRows <= 0) return;
+    final maxExtent = _verticalController.position.maxScrollExtent;
+    if (maxExtent <= 0) return;
+    final clampedIdx = rowIndex.clamp(0, totalRows - 1);
+    final double target;
+    if (!widget.wordWrap) {
+      target = (clampedIdx * 22.0).clamp(0.0, maxExtent);
+    } else {
+      target = totalRows <= 1
+          ? 0.0
+          : ((clampedIdx / (totalRows - 1)) * maxExtent).clamp(0.0, maxExtent);
+    }
+    _verticalController.jumpTo(target);
   }
 
   Future<void> _copyPatch(FileDiffItem item, TextDiffResult result) async {
@@ -174,6 +441,7 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                 child: Text(tr('取消', 'Cancel')),
               ),
               FilledButton(
+                style: AppTheme.destructiveButtonStyle(ctx),
                 onPressed: () => Navigator.pop(ctx, true),
                 child: Text(tr('确认还原', 'Restore')),
               ),
@@ -193,37 +461,78 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
 
     if (item == null) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.difference_outlined,
-              size: 36,
-              color: scheme.onSurfaceVariant.withValues(alpha: 0.45),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              tr('从左侧选择一个文件查看改动详情', 'Select a file from the left to inspect diff'),
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: scheme.onSurfaceVariant,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.difference_outlined,
+                size: 36,
+                color: scheme.onSurfaceVariant.withValues(alpha: 0.45),
               ),
-            ),
-          ],
+              const SizedBox(height: 10),
+              Text(
+                tr('从左侧选择一个文件查看改动详情', 'Select a file from the left to inspect diff'),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
         ),
       );
     }
 
     final diff = widget.textDiff;
+    final semantic = AppSemanticColors.of(context);
 
     return Container(
-      color: AppTheme.cardBg(context),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _buildHeaderBar(context, item, diff),
-          const Divider(),
-          Expanded(child: _buildBody(context, item, diff)),
-        ],
+      color: semantic.cardBg,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final maxHeight = constraints.maxHeight;
+          if (maxHeight.isFinite && maxHeight < 200) {
+            return SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _buildHeaderBar(context, item, diff, compact: true),
+                  const Divider(),
+                  SizedBox(
+                    height: math.max(140.0, maxHeight),
+                    child: _buildBody(context, item, diff),
+                  ),
+                ],
+              ),
+            );
+          }
+          if (maxHeight.isFinite && maxHeight < 320) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: maxHeight * 0.45),
+                  child: SingleChildScrollView(
+                    child: _buildHeaderBar(context, item, diff, compact: true),
+                  ),
+                ),
+                const Divider(),
+                Expanded(child: _buildBody(context, item, diff)),
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildHeaderBar(context, item, diff),
+              const Divider(),
+              Expanded(child: _buildBody(context, item, diff)),
+            ],
+          );
+        },
       ),
     );
   }
@@ -231,19 +540,32 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
   Widget _buildHeaderBar(
     BuildContext context,
     FileDiffItem item,
-    TextDiffResult? diff,
-  ) {
+    TextDiffResult? diff, {
+    bool compact = false,
+  }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final statusColor = switch (item.status) {
-      FileChangeStatus.added => AppTheme.success(context),
-      FileChangeStatus.modified => AppTheme.warning(context),
-      FileChangeStatus.deleted => scheme.error,
+    final semantic = AppSemanticColors.of(context);
+    final (badgeBg, badgeFg) = switch (item.status) {
+      FileChangeStatus.added => (
+        semantic.successContainer,
+        semantic.onSuccessContainer,
+      ),
+      FileChangeStatus.modified => (
+        semantic.warningContainer,
+        semantic.onWarningContainer,
+      ),
+      FileChangeStatus.deleted => (
+        scheme.errorContainer,
+        scheme.onErrorContainer,
+      ),
     };
     final localPath = item.localAbsolutePath;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+      padding: compact
+          ? const EdgeInsets.fromLTRB(12, 6, 12, 6)
+          : const EdgeInsets.fromLTRB(14, 10, 14, 10),
       child: LayoutBuilder(
         builder: (context, constraints) {
           return Wrap(
@@ -263,13 +585,13 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                       vertical: 2,
                     ),
                     decoration: BoxDecoration(
-                      color: statusColor.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(5),
+                      color: badgeBg,
+                      borderRadius: BorderRadius.circular(AppRadius.xs),
                     ),
                     child: Text(
                       '${item.status.code} · ${item.status.label}',
                       style: theme.textTheme.labelSmall?.copyWith(
-                        color: statusColor,
+                        color: badgeFg,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
@@ -280,8 +602,8 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                       vertical: 2,
                     ),
                     decoration: BoxDecoration(
-                      color: AppTheme.subtleBg(context),
-                      borderRadius: BorderRadius.circular(5),
+                      color: semantic.subtleBg,
+                      borderRadius: BorderRadius.circular(AppRadius.xs),
                     ),
                     child: Text(
                       item.section.label,
@@ -300,14 +622,18 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                   if (diff != null && diff.hasChanges) ...[
                     Text(
                       '+${diff.addedLines}',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: AppTheme.success(context),
+                      style: AppTypography.tabularFigures(
+                        theme.textTheme.labelMedium!,
+                      ).copyWith(
+                        color: semantic.success,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
                     Text(
                       '-${diff.removedLines}',
-                      style: theme.textTheme.labelMedium?.copyWith(
+                      style: AppTypography.tabularFigures(
+                        theme.textTheme.labelMedium!,
+                      ).copyWith(
                         color: scheme.error,
                         fontWeight: FontWeight.w700,
                       ),
@@ -374,7 +700,25 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                     label: Text(tr('脱敏', 'Mask')),
                     onSelected: widget.onMaskSecretsChanged,
                   ),
-                  if (diff != null)
+                  if (diff != null && diff.hasChanges) ...[
+                    IconButton(
+                      tooltip: tr(
+                        '在 Diff 中搜索 (Ctrl+F)',
+                        'Search in diff (Ctrl+F)',
+                      ),
+                      onPressed: _searchOpen ? _closeSearch : _openSearch,
+                      icon: Icon(
+                        Icons.find_in_page_outlined,
+                        size: 17,
+                        color: _searchOpen ? scheme.primary : null,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: tr('复制 Diff 补丁', 'Copy diff patch'),
+                      onPressed: () => _copyPatch(item, diff),
+                      icon: const Icon(Icons.copy_all_outlined, size: 17),
+                    ),
+                  ] else if (diff != null)
                     IconButton(
                       tooltip: tr('复制 Diff 补丁', 'Copy diff patch'),
                       onPressed: () => _copyPatch(item, diff),
@@ -508,47 +852,58 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
       );
     }
 
-    final dark = AppTheme.isDark(context);
-    final addBg = dark ? const Color(0xFF132E24) : const Color(0xFFE8FBF1);
-    final addGutterBg = dark ? const Color(0xFF173D2E) : const Color(0xFFD1F7E3);
-    final addText = dark ? const Color(0xFF86EFAC) : const Color(0xFF14532D);
+    final semantic = AppSemanticColors.of(context);
+    final addBg = semantic.diffAddBg;
+    final addGutterBg = semantic.diffAddGutterBg;
+    final addText = semantic.diffAddText;
 
-    final delBg = dark ? const Color(0xFF35191E) : const Color(0xFFFDECEC);
-    final delGutterBg = dark ? const Color(0xFF472128) : const Color(0xFFFAD4D4);
-    final delText = dark ? const Color(0xFFFCA5A5) : const Color(0xFF7F1D1D);
+    final delBg = semantic.diffDelBg;
+    final delGutterBg = semantic.diffDelGutterBg;
+    final delText = semantic.diffDelText;
 
-    final hunkBg = dark ? const Color(0xFF192434) : const Color(0xFFEFF6FF);
-    final hunkText = dark ? const Color(0xFF93C5FD) : const Color(0xFF1D4ED8);
+    final hunkBg = semantic.diffHunkBg;
+    final hunkText = semantic.diffHunkText;
 
-    final codeStyle = TextStyle(
-      fontFamily: _monoFallback.first,
-      fontFamilyFallback: _monoFallback,
-      fontSize: 12.5,
+    final codeStyle = AppTypography.monoOf(
+      context,
+      fontSize: 12,
       height: 1.45,
       color: scheme.onSurface,
     );
-    final lineNoStyle = codeStyle.copyWith(
-      fontSize: 11.5,
-      color: scheme.onSurfaceVariant.withValues(alpha: 0.72),
+    final lineNoStyle = AppTypography.monoOf(
+      context,
+      fontSize: 11,
+      height: 1.45,
+      color: semantic.diffLineNumber,
     );
 
     final unifiedRows = _cachedUnifiedRows;
     final splitRows = _cachedSplitRows;
+    final activeHunkRowIdx =
+        _activeHunkIndex >= 0 && _activeHunkIndex < _hunkRowIndices.length
+        ? _hunkRowIndices[_activeHunkIndex]
+        : -1;
+    final activeMatchRowIdx =
+        _activeMatchIndex >= 0 && _activeMatchIndex < _matchRowIndices.length
+        ? _matchRowIndices[_activeMatchIndex]
+        : -1;
+    final activeQuery = _searchOpen ? _searchQuery.trim() : '';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_searchOpen) _buildSearchBar(context, scheme, semantic),
         if (diff.truncated)
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            color: AppTheme.warning(context).withValues(alpha: 0.14),
+            color: semantic.warningContainer,
             child: Text(
               tr(
                 '提示：文件改动跨度较大，已启用简化块对比以保证界面流畅。',
                 'Note: Large diff distance; simplified block diff is shown for responsiveness.',
               ),
               style: theme.textTheme.labelSmall?.copyWith(
-                color: AppTheme.warning(context),
+                color: semantic.onWarningContainer,
               ),
             ),
           ),
@@ -559,20 +914,37 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                 Widget buildUnifiedItem(BuildContext context, int index) {
                   final entry = unifiedRows[index];
                   if (entry.hunkHeader != null) {
+                    final isActiveHunk = index == activeHunkRowIdx;
                     return Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 4,
+                      padding: EdgeInsets.fromLTRB(
+                        isActiveHunk ? 9 : 12,
+                        4,
+                        12,
+                        4,
                       ),
-                      color: hunkBg,
-                      child: Text(
+                      decoration: BoxDecoration(
+                        color: hunkBg,
+                        border: isActiveHunk
+                            ? Border(
+                                left: BorderSide(
+                                  width: 3,
+                                  color: scheme.primary,
+                                ),
+                              )
+                            : null,
+                      ),
+                      child: _buildCodeText(
                         entry.hunkHeader!,
                         style: codeStyle.copyWith(
-                          fontSize: 11.5,
+                          fontSize: 11,
                           color: hunkText,
                           fontWeight: FontWeight.w600,
                         ),
                         softWrap: widget.wordWrap,
+                        query: activeQuery,
+                        isActiveMatchRow: index == activeMatchRowIdx,
+                        semantic: semantic,
+                        scheme: scheme,
                       ),
                     );
                   }
@@ -581,12 +953,17 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                     wordWrap: widget.wordWrap,
                     codeStyle: codeStyle,
                     lineNoStyle: lineNoStyle,
+                    fallbackTextColor: scheme.onSurface,
                     addBg: addBg,
                     addGutterBg: addGutterBg,
                     addText: addText,
                     delBg: delBg,
                     delGutterBg: delGutterBg,
                     delText: delText,
+                    searchQuery: activeQuery,
+                    isActiveMatchRow: index == activeMatchRowIdx,
+                    semantic: semantic,
+                    scheme: scheme,
                   );
                 }
 
@@ -610,8 +987,8 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                 );
               }
 
-              final emptyBg = AppTheme.subtleBg(context).withValues(alpha: 0.5);
-              final hairline = AppTheme.hairline(context);
+              final emptyBg = semantic.diffEmptyBg;
+              final hairline = semantic.hairline;
 
               if (widget.wordWrap) {
                 return _buildWrappedScrollArea(
@@ -619,20 +996,37 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                   itemBuilder: (context, index) {
                     final entry = splitRows[index];
                     if (entry.hunkHeader != null) {
+                      final isActiveHunk = index == activeHunkRowIdx;
                       return Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 4,
+                        padding: EdgeInsets.fromLTRB(
+                          isActiveHunk ? 9 : 12,
+                          4,
+                          12,
+                          4,
                         ),
-                        color: hunkBg,
-                        child: Text(
+                        decoration: BoxDecoration(
+                          color: hunkBg,
+                          border: isActiveHunk
+                              ? Border(
+                                  left: BorderSide(
+                                    width: 3,
+                                    color: scheme.primary,
+                                  ),
+                                )
+                              : null,
+                        ),
+                        child: _buildCodeText(
                           entry.hunkHeader!,
                           style: codeStyle.copyWith(
-                            fontSize: 11.5,
+                            fontSize: 11,
                             color: hunkText,
                             fontWeight: FontWeight.w600,
                           ),
                           softWrap: true,
+                          query: activeQuery,
+                          isActiveMatchRow: index == activeMatchRowIdx,
+                          semantic: semantic,
+                          scheme: scheme,
                         ),
                       );
                     }
@@ -691,7 +1085,11 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                                   textColor:
                                       row.left?.kind == DiffLineKind.removed
                                       ? delText
-                                      : (codeStyle.color ?? Colors.black),
+                                      : scheme.onSurface,
+                                  searchQuery: activeQuery,
+                                  isActiveMatchRow: index == activeMatchRowIdx,
+                                  semantic: semantic,
+                                  scheme: scheme,
                                 ),
                               ),
                               const SizedBox(width: 1),
@@ -707,7 +1105,11 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                                   textColor:
                                       row.right?.kind == DiffLineKind.added
                                       ? addText
-                                      : (codeStyle.color ?? Colors.black),
+                                      : scheme.onSurface,
+                                  searchQuery: activeQuery,
+                                  isActiveMatchRow: index == activeMatchRowIdx,
+                                  semantic: semantic,
+                                  scheme: scheme,
                                 ),
                               ),
                             ],
@@ -733,21 +1135,38 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                 itemBuilder: (context, index) {
                   final entry = splitRows[index];
                   if (entry.hunkHeader != null) {
+                    final isActiveHunk = index == activeHunkRowIdx;
                     return Container(
                       width: canvasWidth,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 4,
+                      padding: EdgeInsets.fromLTRB(
+                        isActiveHunk ? 9 : 12,
+                        4,
+                        12,
+                        4,
                       ),
-                      color: hunkBg,
-                      child: Text(
+                      decoration: BoxDecoration(
+                        color: hunkBg,
+                        border: isActiveHunk
+                            ? Border(
+                                left: BorderSide(
+                                  width: 3,
+                                  color: scheme.primary,
+                                ),
+                              )
+                            : null,
+                      ),
+                      child: _buildCodeText(
                         entry.hunkHeader!,
                         style: codeStyle.copyWith(
-                          fontSize: 11.5,
+                          fontSize: 11,
                           color: hunkText,
                           fontWeight: FontWeight.w600,
                         ),
                         softWrap: false,
+                        query: activeQuery,
+                        isActiveMatchRow: index == activeMatchRowIdx,
+                        semantic: semantic,
+                        scheme: scheme,
                       ),
                     );
                   }
@@ -775,7 +1194,11 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                                 : null,
                             textColor: row.left?.kind == DiffLineKind.removed
                                 ? delText
-                                : (codeStyle.color ?? Colors.black),
+                                : scheme.onSurface,
+                            searchQuery: activeQuery,
+                            isActiveMatchRow: index == activeMatchRowIdx,
+                            semantic: semantic,
+                            scheme: scheme,
                           ),
                         ),
                         Container(width: 1, color: hairline),
@@ -797,7 +1220,11 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
                                 : null,
                             textColor: row.right?.kind == DiffLineKind.added
                                 ? addText
-                                : (codeStyle.color ?? Colors.black),
+                                : scheme.onSurface,
+                            searchQuery: activeQuery,
+                            isActiveMatchRow: index == activeMatchRowIdx,
+                            semantic: semantic,
+                            scheme: scheme,
                           ),
                         ),
                       ],
@@ -933,17 +1360,145 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
     return maxCols;
   }
 
+  Widget _buildSearchBar(
+    BuildContext context,
+    ColorScheme scheme,
+    AppSemanticColors semantic,
+  ) {
+    final theme = Theme.of(context);
+    final matchLabel = _matchRowIndices.isEmpty
+        ? '0 / 0'
+        : '${_activeMatchIndex + 1} / ${_matchRowIndices.length}';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: semantic.subtleBg,
+        border: Border(bottom: BorderSide(color: semantic.hairline)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.search, size: 16),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              controller: _searchController,
+              focusNode: _searchFocusNode,
+              onChanged: (value) {
+                setState(() {
+                  _searchQuery = value;
+                  _recomputeSearchMatches(scrollToFirst: true);
+                });
+              },
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: tr('在当前 Diff 中查找…', 'Find in diff…'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+              ),
+              style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            matchLabel,
+            style: AppTypography.tabularFigures(
+              theme.textTheme.labelSmall!,
+            ),
+          ),
+          const SizedBox(width: 4),
+          IconButton(
+            tooltip: tr('上一个匹配', 'Previous match'),
+            visualDensity: VisualDensity.compact,
+            onPressed: _matchRowIndices.isEmpty ? null : _previousMatch,
+            icon: const Icon(Icons.keyboard_arrow_up, size: 18),
+          ),
+          IconButton(
+            tooltip: tr('下一个匹配', 'Next match'),
+            visualDensity: VisualDensity.compact,
+            onPressed: _matchRowIndices.isEmpty ? null : _nextMatch,
+            icon: const Icon(Icons.keyboard_arrow_down, size: 18),
+          ),
+          IconButton(
+            tooltip: tr('关闭搜索', 'Close search'),
+            visualDensity: VisualDensity.compact,
+            onPressed: _closeSearch,
+            icon: const Icon(Icons.close, size: 16),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCodeText(
+    String text, {
+    required TextStyle style,
+    required bool softWrap,
+    required String query,
+    required bool isActiveMatchRow,
+    required AppSemanticColors semantic,
+    required ColorScheme scheme,
+  }) {
+    if (query.isEmpty) {
+      return Text(text, style: style, softWrap: softWrap);
+    }
+    final lowerText = text.toLowerCase();
+    final lowerQuery = query.toLowerCase();
+    if (!lowerText.contains(lowerQuery)) {
+      return Text(text, style: style, softWrap: softWrap);
+    }
+    final spans = <TextSpan>[];
+    var start = 0;
+    final highlightBg = isActiveMatchRow
+        ? scheme.primaryContainer
+        : semantic.warningContainer;
+    final highlightFg = isActiveMatchRow
+        ? scheme.onPrimaryContainer
+        : semantic.onWarningContainer;
+    while (start < text.length) {
+      final idx = lowerText.indexOf(lowerQuery, start);
+      if (idx < 0) {
+        spans.add(TextSpan(text: text.substring(start)));
+        break;
+      }
+      if (idx > start) {
+        spans.add(TextSpan(text: text.substring(start, idx)));
+      }
+      spans.add(
+        TextSpan(
+          text: text.substring(idx, idx + query.length),
+          style: style.copyWith(
+            backgroundColor: highlightBg,
+            color: highlightFg,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      );
+      start = idx + query.length;
+    }
+    return Text.rich(
+      TextSpan(style: style, children: spans),
+      softWrap: softWrap,
+    );
+  }
+
   Widget _buildUnifiedLine({
     required DiffLine line,
     required bool wordWrap,
     required TextStyle codeStyle,
     required TextStyle lineNoStyle,
+    required Color fallbackTextColor,
     required Color addBg,
     required Color addGutterBg,
     required Color addText,
     required Color delBg,
     required Color delGutterBg,
     required Color delText,
+    required String searchQuery,
+    required bool isActiveMatchRow,
+    required AppSemanticColors semantic,
+    required ColorScheme scheme,
   }) {
     final Color? bg;
     final Color? gutterBg;
@@ -964,9 +1519,13 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
       case DiffLineKind.context:
         bg = null;
         gutterBg = null;
-        textColor = codeStyle.color ?? Colors.black;
+        textColor = codeStyle.color ?? fallbackTextColor;
         marker = ' ';
     }
+
+    final effectiveBg = isActiveMatchRow && bg == null
+        ? semantic.warningContainer.withValues(alpha: 0.45)
+        : bg;
 
     final gutterRow = Row(
       crossAxisAlignment: wordWrap
@@ -999,59 +1558,63 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
       style: codeStyle.copyWith(color: textColor, fontWeight: FontWeight.w700),
     );
 
-    final codeText = Text(
+    final codeText = _buildCodeText(
       line.text.isEmpty ? ' ' : line.text,
       style: codeStyle.copyWith(color: textColor),
       softWrap: wordWrap,
+      query: searchQuery,
+      isActiveMatchRow: isActiveMatchRow,
+      semantic: semantic,
+      scheme: scheme,
     );
 
     if (wordWrap) {
-      return ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 22),
-        child: ColoredBox(
-          color: bg ?? Colors.transparent,
-          child: Stack(
+      final content = Stack(
+        children: [
+          if (gutterBg != null)
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: 88,
+              child: ColoredBox(color: gutterBg),
+            ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (gutterBg != null)
-                Positioned(
-                  left: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: 88,
-                  child: ColoredBox(color: gutterBg),
+              Container(
+                width: 88,
+                padding: const EdgeInsets.fromLTRB(6, 3, 6, 2),
+                alignment: Alignment.topRight,
+                child: gutterRow,
+              ),
+              Container(
+                width: 22,
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                alignment: Alignment.topCenter,
+                child: markerText,
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(2, 2, 16, 2),
+                  child: codeText,
                 ),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    width: 88,
-                    padding: const EdgeInsets.fromLTRB(6, 3, 6, 2),
-                    alignment: Alignment.topRight,
-                    child: gutterRow,
-                  ),
-                  Container(
-                    width: 22,
-                    padding: const EdgeInsets.symmetric(vertical: 2),
-                    alignment: Alignment.topCenter,
-                    child: markerText,
-                  ),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(2, 2, 16, 2),
-                      child: codeText,
-                    ),
-                  ),
-                ],
               ),
             ],
           ),
-        ),
+        ],
+      );
+      return ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 22),
+        child: effectiveBg == null
+            ? content
+            : ColoredBox(color: effectiveBg, child: content),
       );
     }
 
     return Container(
       height: 22,
-      color: bg,
+      color: effectiveBg,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
@@ -1083,6 +1646,10 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
     required Color? bg,
     required Color? gutterBg,
     required Color textColor,
+    required String searchQuery,
+    required bool isActiveMatchRow,
+    required AppSemanticColors semantic,
+    required ColorScheme scheme,
   }) {
     final lineNumber = isLeft ? line?.oldLineNumber : line?.newLineNumber;
     final lineNoText = Text(
@@ -1090,11 +1657,21 @@ class _DiffViewerPaneState extends State<DiffViewerPane> {
       textAlign: TextAlign.right,
       style: lineNoStyle,
     );
-    final codeText = Text(
-      line == null ? '' : (line.text.isEmpty ? ' ' : line.text),
-      style: codeStyle.copyWith(color: textColor),
-      softWrap: wordWrap,
-    );
+    final codeText = line == null
+        ? Text(
+            '',
+            style: codeStyle.copyWith(color: textColor),
+            softWrap: wordWrap,
+          )
+        : _buildCodeText(
+            line.text.isEmpty ? ' ' : line.text,
+            style: codeStyle.copyWith(color: textColor),
+            softWrap: wordWrap,
+            query: searchQuery,
+            isActiveMatchRow: isActiveMatchRow,
+            semantic: semantic,
+            scheme: scheme,
+          );
 
     if (wordWrap) {
       return Row(
@@ -1172,37 +1749,41 @@ class _NoticeCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: Container(
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            color: AppTheme.subtleBg(context),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: AppTheme.hairline(context)),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 30, color: scheme.onSurfaceVariant),
-              const SizedBox(height: 10),
-              Text(
-                title,
-                style: theme.textTheme.titleSmall,
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 6),
-              for (final line in lines)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Text(
-                    line,
-                    style: theme.textTheme.bodySmall,
-                    textAlign: TextAlign.center,
-                  ),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: semantic.subtleBg,
+              borderRadius: BorderRadius.circular(AppRadius.lg),
+              border: Border.all(color: semantic.hairline),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 30, color: scheme.onSurfaceVariant),
+                const SizedBox(height: 10),
+                Text(
+                  title,
+                  style: theme.textTheme.titleSmall,
+                  textAlign: TextAlign.center,
                 ),
-            ],
+                const SizedBox(height: 6),
+                for (final line in lines)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(
+                      line,
+                      style: theme.textTheme.bodySmall,
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1218,20 +1799,18 @@ class _SplitRowBackdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: bg ?? Colors.transparent,
-      child: gutterBg == null
-          ? const SizedBox.expand()
-          : Row(
-              children: [
-                SizedBox(
-                  width: 44,
-                  height: double.infinity,
-                  child: ColoredBox(color: gutterBg!),
-                ),
-                const Expanded(child: SizedBox.expand()),
-              ],
-            ),
-    );
+    final gutter = gutterBg == null
+        ? const SizedBox.expand()
+        : Row(
+            children: [
+              SizedBox(
+                width: 44,
+                height: double.infinity,
+                child: ColoredBox(color: gutterBg!),
+              ),
+              const Expanded(child: SizedBox.expand()),
+            ],
+          );
+    return bg == null ? gutter : ColoredBox(color: bg!, child: gutter);
   }
 }

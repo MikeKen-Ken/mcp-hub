@@ -172,6 +172,7 @@ class AppUpdateService {
   Future<bool> repairWindows(
     AppUpdateCheckResult check, {
     void Function(double?)? onProgress,
+    Future<void> Function()? onBeforeExit,
   }) async {
     final release = check.release;
     final asset = check.asset;
@@ -182,15 +183,22 @@ class AppUpdateService {
         VersionCompare.compare(release.versionLabel, current.version) != 0) {
       throw StateError(tr('请先更新至最新版本。', 'Update to the latest version first.'));
     }
-    return _windowsInstall(asset, release.versionLabel, true, onProgress);
+    return _windowsInstall(
+      asset,
+      release.versionLabel,
+      true,
+      onProgress,
+      onBeforeExit: onBeforeExit,
+    );
   }
 
   Future<bool> _windowsInstall(
     GithubReleaseAsset asset,
     String version,
     bool repair,
-    void Function(double?)? progress,
-  ) async {
+    void Function(double?)? progress, {
+    Future<void> Function()? onBeforeExit,
+  }) async {
     final expected = await _client.windowsChecksum(asset);
     final temp = await (await getTemporaryDirectory()).createTemp(
       'mcp_hub_zip_',
@@ -238,6 +246,7 @@ class AppUpdateService {
       await _installer.applyWindowsZipUpdate(
         source,
         publishedAt: asset.updatedAt,
+        onBeforeExit: onBeforeExit,
       );
       return true;
     } catch (_) {
@@ -259,6 +268,7 @@ class AppUpdateService {
   Future<void> downloadAndInstall(
     AppUpdateCheckResult check, {
     void Function(double? progress)? onProgress,
+    Future<void> Function()? onBeforeExit,
   }) async {
     final release = check.release;
     final asset = check.asset;
@@ -267,7 +277,13 @@ class AppUpdateService {
     }
 
     if (_isWindows) {
-      await _windowsInstall(asset, release.versionLabel, false, onProgress);
+      await _windowsInstall(
+        asset,
+        release.versionLabel,
+        false,
+        onProgress,
+        onBeforeExit: onBeforeExit,
+      );
       return;
     }
     final tempDir = await getTemporaryDirectory();

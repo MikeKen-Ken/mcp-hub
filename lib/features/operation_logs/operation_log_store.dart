@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../common/resilient_file_ops.dart';
 import '../../services/mcp_paths.dart';
 import 'operation_log_entry.dart';
 
@@ -31,6 +32,7 @@ class OperationLogStore extends ChangeNotifier {
   final List<OperationLogEntry> _entries = [];
   Future<void> _writeChain = Future<void>.value();
   int _seq = 0;
+  bool _disposed = false;
 
   List<OperationLogEntry> get entries => List.unmodifiable(_entries);
 
@@ -69,6 +71,7 @@ class OperationLogStore extends ChangeNotifier {
         raw = prefs.getString(_prefsKey);
       }
 
+      if (_disposed) return;
       _entries.clear();
       if (raw != null && raw.trim().isNotEmpty) {
         final decoded = jsonDecode(raw);
@@ -83,25 +86,33 @@ class OperationLogStore extends ChangeNotifier {
       if (_entries.length > maxEntries) {
         _entries.removeRange(maxEntries, _entries.length);
       }
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     } catch (error) {
       debugPrint('加载操作日志失败: $error');
     }
   }
 
   Future<void> append(OperationLogEntry entry) {
+    if (_disposed) return Future<void>.value();
     _entries.insert(0, entry);
     if (_entries.length > maxEntries) {
       _entries.removeRange(maxEntries, _entries.length);
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     return _enqueuePersist();
   }
 
   Future<void> clear() {
+    if (_disposed) return Future<void>.value();
     _entries.clear();
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     return _enqueuePersist();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 
   String exportText({Iterable<OperationLogEntry>? items}) {
@@ -123,9 +134,7 @@ class OperationLogStore extends ChangeNotifier {
       ).convert({'version': 1, 'entries': snapshot});
       final filePath = _resolvedFilePath;
       if (filePath != null) {
-        final file = File(filePath);
-        await file.parent.create(recursive: true);
-        await file.writeAsString(encoded, flush: true);
+        await ResilientFileOps.writeStringAtomic(File(filePath), encoded);
       } else if (_prefsLoader != null) {
         final prefs = await _prefsLoader();
         await prefs.setString(_prefsKey, encoded);

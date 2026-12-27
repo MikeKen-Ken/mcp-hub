@@ -6,13 +6,17 @@ import '../../../common/app_locale.dart';
 import '../../../common/app_theme.dart';
 import '../../../common/package_time.dart';
 import '../../../controllers/hub_controller.dart';
+import '../../../features/antigravity_plugins/antigravity_plugins.dart';
 import '../../../features/change_diff/change_diff.dart';
 import '../../../features/skill_sync/skill_sync.dart';
 import '../../../features/sync_status/sync_status.dart';
 import '../../../services/mcp_paths.dart';
+import '../../../webdav/webdav_sync_service.dart';
 import '../../../widgets/hub_notice/hub_notice.dart';
 import '../../../widgets/op_status/op_status.dart';
 import '../../../widgets/sync_confirm/sync_confirm.dart';
+import '../../../widgets/sync_resource_card_shell.dart';
+import '../hub_configuration_session.dart';
 import 'directory_path_row.dart';
 import 'orphan_skills_cleanup_dialog.dart';
 import 'sync_status_pill.dart';
@@ -38,345 +42,340 @@ class FolderResourceSyncCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final hub = context.watch<HubController>();
-    final counts = hub.cursorItemCounts;
-    final supported = hub.isDesktopSupported;
-    final webDavReady = hub.isWebDavReady;
-    final busy = hub.isSyncBusy;
-    final thisBusy =
-        busy &&
-        (hub.skillSync.lastResource == resource ||
-            hub.skillSync.lastResource == null ||
-            hub.hubConfiguration.busy);
+    final counts = context.select<HubController, CursorItemCounts>(
+      (h) => h.cursorItemCounts,
+    );
+    final supported = context.select<HubController, bool>(
+      (h) => h.isDesktopSupported,
+    );
+    final webDavReady = context.select<HubController, bool>(
+      (h) => h.isWebDavReady,
+    );
+    final skillSync = context.select<HubController, SkillSyncService>(
+      (h) => h.skillSync,
+    );
+    final webDavSync = context.select<HubController, WebDavSyncService>(
+      (h) => h.webDavSync,
+    );
+    final antigravityPlugins =
+        context.select<HubController, AntigravityPluginSyncService>(
+          (h) => h.antigravityPlugins,
+        );
+    final hubConfiguration =
+        context.select<HubController, HubConfigurationSession>(
+          (h) => h.hubConfiguration,
+        );
+    final syncAttempts = context.select<HubController, LastSyncAttemptStore>(
+      (h) => h.syncAttempts,
+    );
+    final hub = context.read<HubController>();
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final semantic = AppSemanticColors.of(context);
     final cloudStyle = OutlinedButton.styleFrom(
       minimumSize: const Size(0, 30),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
     );
 
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Container(
-                  width: 34,
-                  height: 34,
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        skillSync,
+        webDavSync,
+        antigravityPlugins,
+        hubConfiguration,
+        syncAttempts,
+      ]),
+      builder: (context, _) {
+        final busy = hub.isSyncBusy;
+        final thisBusy =
+            busy &&
+            (skillSync.lastResource == resource ||
+                skillSync.lastResource == null ||
+                hubConfiguration.busy);
+
+        return SyncResourceCardShell(
+          icon: switch (resource) {
+            AgentResourceKind.skill => Icons.auto_awesome_outlined,
+            AgentResourceKind.command => Icons.terminal_outlined,
+            AgentResourceKind.rule => Icons.rule_outlined,
+            AgentResourceKind.hook => Icons.account_tree_outlined,
+          },
+          title: resource.label,
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+          badges: [
+            if (_targetSummary != null)
+              SyncStatusPill(
+                icon: Icons.transform_outlined,
+                label: _targetSummary!,
+                active: true,
+              ),
+            CursorCountChip(
+              count: counts.forResource(resource),
+              tooltip: tr(
+                'Antigravity 中已有 ${counts.forResource(resource)} 个 ${resource.label}',
+                '${counts.forResource(resource)} ${resource.wireName} in Antigravity',
+              ),
+            ),
+          ],
+          subtitle: SyncAttemptStatus(
+            attempt: hub.syncAttempts.get(resource.wireName),
+            versionLabel: supported && webDavReady
+                ? currentPackageVersionLabel(
+                    hub.skillSync.uploadedAtFor(resource),
+                  )
+                : null,
+            syncing: thisBusy,
+            unavailableLabel: !supported
+                ? tr(
+                    '当前平台不支持目录下载/上传',
+                    'Directory download/upload is not supported on this platform',
+                  )
+                : (webDavReady
+                      ? null
+                      : tr(
+                          'WebDAV 尚未就绪，仍可使用本地转换',
+                          'WebDAV is not ready; local conversion is still available',
+                        )),
+          ),
+          actions: !_isResourceSupported
+              ? Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
                   decoration: BoxDecoration(
-                    color: scheme.primaryContainer,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                      color: scheme.primary.withValues(alpha: 0.25),
-                    ),
+                    color: semantic.subtleBg,
+                    borderRadius: BorderRadius.circular(AppRadius.md),
+                    border: Border.all(color: semantic.hairline),
                   ),
-                  child: Icon(
-                    switch (resource) {
-                      AgentResourceKind.skill => Icons.auto_awesome_outlined,
-                      AgentResourceKind.command => Icons.terminal_outlined,
-                      AgentResourceKind.rule => Icons.rule_outlined,
-                      AgentResourceKind.hook => Icons.account_tree_outlined,
-                    },
-                    size: 18,
-                    color: scheme.primary,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  child: Row(
                     children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              resource.label,
-                              style: theme.textTheme.titleMedium,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          if (_targetSummary != null) ...[
-                            SyncStatusPill(
-                              icon: Icons.transform_outlined,
-                              label: _targetSummary!,
-                              active: true,
-                            ),
-                            const SizedBox(width: 6),
-                          ],
-                          CursorCountChip(
-                            count: counts.forResource(resource),
-                            tooltip: tr(
-                              'Antigravity 中已有 ${counts.forResource(resource)} 个 ${resource.label}',
-                              '${counts.forResource(resource)} ${resource.wireName} in Antigravity',
-                            ),
-                          ),
-                        ],
+                      Icon(
+                        Icons.info_outline,
+                        size: 16,
+                        color: scheme.onSurfaceVariant,
                       ),
-                      const SizedBox(height: 2),
-                      SyncAttemptStatus(
-                        attempt: hub.syncAttempts.get(resource.wireName),
-                        versionLabel: supported && webDavReady
-                            ? currentPackageVersionLabel(
-                                hub.skillSync.uploadedAtFor(resource),
-                              )
-                            : null,
-                        syncing: thisBusy,
-                        unavailableLabel: !supported
-                            ? tr(
-                                '当前平台不支持目录下载/上传',
-                                'Directory download/upload is not supported on this platform',
-                              )
-                            : (webDavReady
-                                  ? null
-                                  : tr(
-                                      'WebDAV 尚未就绪，仍可使用本地转换',
-                                      'WebDAV is not ready; local conversion is still available',
-                                    )),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _convertHint ??
+                              tr(
+                                '当前版本暂不支持该资源同步或转换',
+                                'Sync and conversion are not supported for this resource yet.',
+                              ),
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: !supported || busy
+                          ? null
+                          : () async {
+                              final confirmed =
+                                  await confirmFolderResourceApply(
+                                    context,
+                                    scope: resource.label,
+                                    onInspectChanges: onInspectChanges == null
+                                        ? null
+                                        : () => onInspectChanges!(
+                                            DiffCompareMode.pendingApply,
+                                          ),
+                                  );
+                              if (!confirmed || !context.mounted) return;
+                              await _run(
+                                context,
+                                () => hub.applyResourceFromCache(resource),
+                              );
+                            },
+                      icon: const Icon(Icons.install_desktop_outlined, size: 16),
+                      label: Text(
+                        tr('应用到 Antigravity', 'Apply to Antigravity'),
+                      ),
+                    ),
+                    if (_canConvert)
+                      FilledButton.tonalIcon(
+                        onPressed: !supported || busy
+                            ? null
+                            : () => _run(
+                                context,
+                                () => hub.convertResourceToAllTargets(resource),
+                              ),
+                        icon: const Icon(Icons.transform_outlined, size: 16),
+                        label: Text(tr('转换', 'Convert')),
+                      ),
+                    if (resource == AgentResourceKind.skill)
+                      OutlinedButton.icon(
+                        onPressed: !supported || busy
+                            ? null
+                            : () => showOrphanSkillsCleanupDialog(context),
+                        icon: const Icon(
+                          Icons.cleaning_services_outlined,
+                          size: 16,
+                        ),
+                        label: Text(tr('清理多余项', 'Clean extras')),
+                      ),
+                  ],
+                ),
+          secondaryStrip: !_isResourceSupported
+              ? null
+              : Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: semantic.subtleBg,
+                    borderRadius: BorderRadius.circular(AppRadius.md),
+                    border: Border.all(color: semantic.hairline),
+                  ),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        tr('云端：', 'Cloud:'),
+                        style: theme.textTheme.labelSmall,
+                      ),
+                      OutlinedButton.icon(
+                        style: cloudStyle,
+                        onPressed: !supported || !webDavReady || busy
+                            ? null
+                            : () async {
+                                final confirmed = await confirmRemoteDownload(
+                                  context,
+                                  title: tr(
+                                    '确认下载远端 ${resource.label}？',
+                                    'Download remote ${resource.label}?',
+                                  ),
+                                  body: tr(
+                                    '这会下载远端 ${resource.label} 压缩包并覆盖本地缓存。\n\n'
+                                        'Antigravity 正式目录暂不会改动。',
+                                    'This will download the remote ${resource.label} archive and replace the local cache.\n\n'
+                                        'The official Antigravity directory will not be changed.',
+                                  ),
+                                  packages: [
+                                    RemotePackageDateQuery(
+                                      label: resource.label,
+                                      load: () =>
+                                          hub.peekRemoteResourceUploadedAt(
+                                            resource,
+                                          ),
+                                    ),
+                                  ],
+                                );
+                                if (!confirmed || !context.mounted) return;
+                                await _run(
+                                  context,
+                                  () => hub.syncResourceToAllTargets(resource),
+                                );
+                              },
+                        icon: const Icon(
+                          Icons.cloud_download_outlined,
+                          size: 15,
+                        ),
+                        label: Text(tr('下载', 'Download')),
+                      ),
+                      OutlinedButton.icon(
+                        style: cloudStyle,
+                        onPressed: !supported || !webDavReady || busy
+                            ? null
+                            : () => _run(
+                                context,
+                                () => hub.mergeResourceToAllTargets(resource),
+                              ),
+                        icon: const Icon(Icons.merge_outlined, size: 15),
+                        label: Text(tr('合并', 'Merge')),
+                      ),
+                      OutlinedButton.icon(
+                        style: cloudStyle,
+                        onPressed: !supported || !webDavReady || busy
+                            ? null
+                            : () async {
+                                final confirmed = await confirmRemoteOverwrite(
+                                  context,
+                                  scope: resource.label,
+                                  onInspectChanges: onInspectChanges == null
+                                      ? null
+                                      : () => onInspectChanges!(
+                                          DiffCompareMode.uncommitted,
+                                        ),
+                                );
+                                if (!confirmed || !context.mounted) return;
+                                await _run(
+                                  context,
+                                  () => hub.pushResourceToAllTargets(resource),
+                                );
+                              },
+                        icon: const Icon(Icons.cloud_upload_outlined, size: 15),
+                        label: Text(tr('上传', 'Upload')),
                       ),
                     ],
                   ),
                 ),
-              ],
+          statusBar: !_isResourceSupported
+              ? null
+              : OpStatusBar(
+                  progress: busy && hub.skillSync.lastResource == resource
+                      ? hub.skillSync.progress
+                      : null,
+                  errorMessage: busy
+                      ? null
+                      : hub.skillSync.failureFor(resource),
+                ),
+          footer: ExpansionTile(
+            tilePadding: EdgeInsets.zero,
+            childrenPadding: const EdgeInsets.only(bottom: 6),
+            title: Text(
+              tr('查看目录与转换规则', 'View Directories and Conversion Rules'),
+              style: theme.textTheme.labelLarge,
             ),
-            const SizedBox(height: 12),
-            if (!_isResourceSupported)
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  color: AppTheme.subtleBg(context),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: AppTheme.hairline(context)),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.info_outline,
-                      size: 16,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _convertHint ??
-                            tr(
-                              '当前版本暂不支持该资源同步或转换',
-                              'Sync and conversion are not supported for this resource yet.',
-                            ),
-                        style: theme.textTheme.bodySmall,
-                      ),
-                    ),
-                  ],
-                ),
-              )
-            else ...[
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  FilledButton.icon(
-                    onPressed: !supported || busy
-                        ? null
-                        : () async {
-                            final confirmed = await confirmFolderResourceApply(
-                              context,
-                              scope: resource.label,
-                              onInspectChanges: onInspectChanges == null
-                                  ? null
-                                  : () => onInspectChanges!(
-                                        DiffCompareMode.pendingApply,
-                                      ),
-                            );
-                            if (!confirmed || !context.mounted) return;
-                            await _run(
-                              context,
-                              () => hub.applyResourceFromCache(resource),
-                            );
-                          },
-                    icon: const Icon(Icons.install_desktop_outlined, size: 16),
-                    label: Text(tr('应用到 Antigravity', 'Apply to Antigravity')),
+            children: [
+              if (_convertHint != null)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(_convertHint!, style: theme.textTheme.bodySmall),
                   ),
-                  if (_canConvert)
-                    FilledButton.tonalIcon(
-                      onPressed: !supported || busy
-                          ? null
-                          : () => _run(
-                              context,
-                              () => hub.convertResourceToAllTargets(resource),
-                            ),
-                      icon: const Icon(Icons.transform_outlined, size: 16),
-                      label: Text(tr('转换', 'Convert')),
-                    ),
-                  if (resource == AgentResourceKind.skill)
-                    OutlinedButton.icon(
-                      onPressed: !supported || busy
-                          ? null
-                          : () => showOrphanSkillsCleanupDialog(context),
-                      icon: const Icon(
-                        Icons.cleaning_services_outlined,
-                        size: 16,
-                      ),
-                      label: Text(tr('清理多余项', 'Clean extras')),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(
-                  color: AppTheme.subtleBg(context),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: AppTheme.hairline(context)),
                 ),
-                child: Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      tr('云端：', 'Cloud:'),
-                      style: theme.textTheme.labelSmall,
-                    ),
-                    OutlinedButton.icon(
-                      style: cloudStyle,
-                      onPressed: !supported || !webDavReady || busy
-                          ? null
-                          : () async {
-                              final confirmed = await confirmRemoteDownload(
-                                context,
-                                title: tr(
-                                  '确认下载远端 ${resource.label}？',
-                                  'Download remote ${resource.label}?',
-                                ),
-                                body: tr(
-                                  '这会下载远端 ${resource.label} 压缩包并覆盖本地缓存。\n\n'
-                                      'Antigravity 正式目录暂不会改动。',
-                                  'This will download the remote ${resource.label} archive and replace the local cache.\n\n'
-                                      'The official Antigravity directory will not be changed.',
-                                ),
-                                packages: [
-                                  RemotePackageDateQuery(
-                                    label: resource.label,
-                                    load: () =>
-                                        hub.peekRemoteResourceUploadedAt(
-                                          resource,
-                                        ),
-                                  ),
-                                ],
-                              );
-                              if (!confirmed || !context.mounted) return;
-                              await _run(
-                                context,
-                                () => hub.syncResourceToAllTargets(resource),
-                              );
-                            },
-                      icon: const Icon(Icons.cloud_download_outlined, size: 15),
-                      label: Text(tr('下载', 'Download')),
-                    ),
-                    OutlinedButton.icon(
-                      style: cloudStyle,
-                      onPressed: !supported || !webDavReady || busy
-                          ? null
-                          : () => _run(
-                              context,
-                              () => hub.mergeResourceToAllTargets(resource),
-                            ),
-                      icon: const Icon(Icons.merge_outlined, size: 15),
-                      label: Text(tr('合并', 'Merge')),
-                    ),
-                    OutlinedButton.icon(
-                      style: cloudStyle,
-                      onPressed: !supported || !webDavReady || busy
-                          ? null
-                          : () async {
-                              final confirmed = await confirmRemoteOverwrite(
-                                context,
-                                scope: resource.label,
-                                onInspectChanges: onInspectChanges == null
-                                    ? null
-                                    : () => onInspectChanges!(
-                                          DiffCompareMode.uncommitted,
-                                        ),
-                              );
-                              if (!confirmed || !context.mounted) return;
-                              await _run(
-                                context,
-                                () => hub.pushResourceToAllTargets(resource),
-                              );
-                            },
-                      icon: const Icon(Icons.cloud_upload_outlined, size: 15),
-                      label: Text(tr('上传', 'Upload')),
-                    ),
-                  ],
+              for (final target in SkillTarget.values)
+                DirectoryPathRow(
+                  label: target == SkillTarget.antigravity
+                      ? tr(
+                          '${target.label}（权威主源）',
+                          '${target.label} (authoritative)',
+                        )
+                      : tr(
+                          '${target.label}（本地转换）',
+                          '${target.label} (converted)',
+                        ),
+                  displayPath: _pathLabelFor(hub, target),
+                  directoryPath: _directoryFor(hub, target),
+                  enabled: supported && resource.supportsLocalPath(target),
                 ),
-              ),
-              OpStatusBar(
-                progress: busy && hub.skillSync.lastResource == resource
-                    ? hub.skillSync.progress
-                    : null,
-                errorMessage: busy ? null : hub.skillSync.failureFor(resource),
+              DirectoryPathRow(
+                label: tr('缓存（Antigravity）', 'Cache (Antigravity)'),
+                displayPath: McpPaths.resourceCachePath(
+                  resource.wireName,
+                  SkillTarget.antigravity.wireName,
+                ),
+                directoryPath: McpPaths.resourceCachePath(
+                  resource.wireName,
+                  SkillTarget.antigravity.wireName,
+                ),
+                enabled: supported,
               ),
             ],
-            const SizedBox(height: 8),
-            const Divider(),
-            ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              childrenPadding: const EdgeInsets.only(bottom: 6),
-              title: Text(
-                tr('查看目录与转换规则', 'View Directories and Conversion Rules'),
-                style: theme.textTheme.labelLarge,
-              ),
-              children: [
-                if (_convertHint != null)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Text(
-                        _convertHint!,
-                        style: theme.textTheme.bodySmall,
-                      ),
-                    ),
-                  ),
-                for (final target in SkillTarget.values)
-                  DirectoryPathRow(
-                    label: target == SkillTarget.antigravity
-                        ? tr(
-                            '${target.label}（权威主源）',
-                            '${target.label} (authoritative)',
-                          )
-                        : tr(
-                            '${target.label}（本地转换）',
-                            '${target.label} (converted)',
-                          ),
-                    displayPath: _pathLabelFor(hub, target),
-                    directoryPath: _directoryFor(hub, target),
-                    enabled: supported && resource.supportsLocalPath(target),
-                  ),
-                DirectoryPathRow(
-                  label: tr('缓存（Antigravity）', 'Cache (Antigravity)'),
-                  displayPath: McpPaths.resourceCachePath(
-                    resource.wireName,
-                    SkillTarget.antigravity.wireName,
-                  ),
-                  directoryPath: McpPaths.resourceCachePath(
-                    resource.wireName,
-                    SkillTarget.antigravity.wireName,
-                  ),
-                  enabled: supported,
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 

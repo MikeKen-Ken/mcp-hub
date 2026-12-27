@@ -10,6 +10,7 @@ import '../../common/resilient_file_ops.dart';
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
 import '../../webdav/webdav_zip_transfer.dart';
+import '../../webdav/zip_directory_codec.dart';
 
 /// An executable extension needs a narrower boundary than a generic folder sync.
 /// Builds, Node grants, user profiles and credentials never enter this archive.
@@ -40,13 +41,20 @@ class CodexPackage {
       throw const FormatException('Incomplete or oversized ct-ken package');
     }
     final manifest = jsonDecode(utf8.decode(files['package.json']!));
-    final entry = manifest['codexTweaks']?['entrypoints'];
+    if (manifest is! Map) {
+      throw const FormatException('Unsupported ct-ken manifest');
+    }
+    final tweaks = manifest['codexTweaks'];
+    final entry = tweaks is Map ? tweaks['entrypoints'] : null;
     final version = manifest['version'];
+    final scripts = manifest['scripts'];
+    final dependencies = manifest['dependencies'];
     if (!CodexTweaksSync.validId(expectedId) ||
         manifest['name'] != expectedId ||
-        manifest['codexTweaks']?['apiVersion'] != 3 ||
-        entry?['renderer'] != 'src/index.js' ||
+        tweaks is! Map ||
+        tweaks['apiVersion'] != 3 ||
         entry is! Map ||
+        entry['renderer'] != 'src/index.js' ||
         entry.keys.any((k) => k != 'renderer' && k != 'node') ||
         (entry.containsKey('node')
             ? entry['node'] != 'src/node.js' ||
@@ -54,8 +62,10 @@ class CodexPackage {
             : expectedId == 'ct-ken' || files.containsKey('src/node.js')) ||
         version is! String ||
         !RegExp(r'^\d+\.\d+\.\d+([+-][\w.-]+)?$').hasMatch(version) ||
-        (manifest['scripts'] ?? {}).isNotEmpty ||
-        (manifest['dependencies'] ?? {}).isNotEmpty) {
+        (scripts is Map && scripts.isNotEmpty) ||
+        (scripts is Iterable && scripts.isNotEmpty) ||
+        (dependencies is Map && dependencies.isNotEmpty) ||
+        (dependencies is Iterable && dependencies.isNotEmpty)) {
       throw const FormatException('Unsupported ct-ken manifest');
     }
     final names = files.keys.toList()..sort();
@@ -114,25 +124,43 @@ class CodexPackage {
 
   static CodexPackage unpack(Uint8List bytes, {String expectedId = 'ct-ken'}) {
     if (bytes.length > maxBytes) throw const FormatException('ZIP too large');
-    final archive = ZipDecoder().decodeBytes(bytes, verify: true);
+    final archive = decodeZipSafe(
+      InputMemoryStream(bytes),
+      maxEntries: 100,
+      maxTotalBytes: maxBytes,
+      rejectSymlinks: true,
+    );
     final files = <String, Uint8List>{};
     final seen = <String>{};
     var total = 0;
     for (final file in archive.files) {
       if (!file.isFile ||
           file.isSymbolicLink ||
-          !allowed(file.name) ||
-          !seen.add(file.name.toLowerCase()) ||
-          files.length >= 100 ||
-          file.size < 0 ||
-          (total += file.size) > maxBytes) {
+          (file.mode & 0xf000) == 0xa000) {
         throw const FormatException('Unexpected ZIP entry');
       }
-      final raw = file.content;
+      final segments = safeZipRelativeSegments(file.name);
+      if (segments == null) {
+        throw const FormatException('Unexpected ZIP entry');
+      }
+      final name = segments.join('/');
+      if (!allowed(name) ||
+          !seen.add(name.toLowerCase()) ||
+          files.length >= 100 ||
+          file.size < 0 ||
+          total + file.size > maxBytes) {
+        throw const FormatException('Unexpected ZIP entry');
+      }
+      final remaining = maxBytes - total;
+      final raw = readZipEntryBounded(file, remaining);
       if (raw.length != file.size) {
         throw const FormatException('Invalid ZIP length');
       }
-      files[file.name] = Uint8List.fromList(raw);
+      total += raw.length;
+      if (total > maxBytes) {
+        throw const FormatException('Unexpected ZIP entry');
+      }
+      files[name] = raw;
     }
     return _parse(files, expectedId);
   }

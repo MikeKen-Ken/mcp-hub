@@ -24,12 +24,18 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webdav_client/webdav_client.dart' hide File;
 
+class _StubWebDavClient implements Client {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _InMemoryCatalogTransfer extends WebDavZipTransfer {
   final Map<String, Uint8List> files = {};
+  final Client _stubClient = _StubWebDavClient();
 
   @override
   Client? clientFor(WebDavConfig config) =>
-      config.isConfigured ? newClient(config.serverUrl) : null;
+      config.isConfigured ? _stubClient : null;
 
   @override
   Future<void> uploadBytes({
@@ -744,6 +750,96 @@ void main() {
     );
     expect(() => resources.unpack(raw), throwsFormatException);
   });
+
+  test('syncNow 在单次锁内完成合并与上传且不会被并发 pushNow 插入撕裂', () async {
+    final temp = await Directory.systemTemp.createTemp('syncnow_single_lock_');
+    addTearDown(() async => temp.delete(recursive: true));
+
+    const cfg = WebDavConfig(
+      enabled: true,
+      serverUrl: 'https://dav.example.com/',
+      username: 'u',
+      password: 'p',
+      remotePath: '/AgentHub',
+      autoSync: false,
+      autoPull: false,
+      pollIntervalSeconds: 60,
+      pushDebounceSeconds: 5,
+    );
+
+    final codec = CatalogZipCodec();
+    final remoteZip = File(p.join(temp.path, 'remote.zip'));
+    await codec.writeDocument(
+      doc: const CatalogSyncDocument(
+        servers: [
+          SyncableServer(
+            id: 'srv-remote',
+            name: 'Remote',
+            transport: 'stdio',
+            command: 'npx',
+            updatedAt: 1000,
+          ),
+        ],
+        updatedAt: 1000,
+      ),
+      zipPath: remoteZip.path,
+    );
+
+    final downloadStarted = Completer<void>();
+    final releaseDownload = Completer<void>();
+    final events = <String>[];
+    final transfer = _SingleLockTraceTransfer(
+      initialFiles: {
+        WebDavZipPaths.catalogZip(cfg): await remoteZip.readAsBytes(),
+      },
+      downloadStarted: downloadStarted,
+      releaseDownload: releaseDownload,
+      events: events,
+    );
+
+    var localDoc = const CatalogSyncDocument(
+      servers: [
+        SyncableServer(
+          id: 'srv-local',
+          name: 'Local',
+          transport: 'stdio',
+          command: 'node',
+          updatedAt: 2000,
+        ),
+      ],
+      updatedAt: 2000,
+    );
+
+    final sync = WebDavSyncService(
+      loadConfig: () async => cfg,
+      loadLocalDocument: () async => localDoc,
+      applyDocument: (doc) async => localDoc = doc,
+      baseStore: CatalogSyncBaseStore(
+        pathProvider: () => p.join(temp.path, 'base.json'),
+      ),
+      zipTransfer: transfer,
+      catalogZip: codec,
+    );
+    addTearDown(sync.dispose);
+
+    final syncFuture = sync.syncNow();
+    await downloadStarted.future;
+    final concurrentPush = sync.pushNow();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    // pushNow must NOT upload before syncNow finishes both download-merge and upload.
+    expect(events, ['download:start']);
+
+    releaseDownload.complete();
+    await Future.wait([syncFuture, concurrentPush]);
+
+    expect(events.first, 'download:start');
+    expect(events[1], 'download:end');
+    expect(events[2], 'upload');
+    expect(
+      localDoc.servers.map((s) => s.id).toSet(),
+      containsAll(['srv-local', 'srv-remote']),
+    );
+  });
 }
 
 Future<void> _createDirLink(String linkPath, String targetPath) async {
@@ -863,5 +959,46 @@ class _ConcurrencyCheckingTransfer extends _InMemoryCatalogTransfer {
     } finally {
       currentConcurrent -= 1;
     }
+  }
+}
+
+class _SingleLockTraceTransfer extends _InMemoryCatalogTransfer {
+  _SingleLockTraceTransfer({
+    required Map<String, Uint8List> initialFiles,
+    required this.downloadStarted,
+    required this.releaseDownload,
+    required this.events,
+  }) {
+    files.addAll(initialFiles);
+  }
+
+  final Completer<void> downloadStarted;
+  final Completer<void> releaseDownload;
+  final List<String> events;
+  bool _gatedFirst = false;
+
+  @override
+  Future<Uint8List?> downloadBytes({
+    required Client client,
+    required String remotePath,
+  }) async {
+    if (!_gatedFirst) {
+      _gatedFirst = true;
+      events.add('download:start');
+      if (!downloadStarted.isCompleted) downloadStarted.complete();
+      await releaseDownload.future;
+      events.add('download:end');
+    }
+    return super.downloadBytes(client: client, remotePath: remotePath);
+  }
+
+  @override
+  Future<void> uploadBytes({
+    required Client client,
+    required Uint8List bytes,
+    required String remotePath,
+  }) async {
+    events.add('upload');
+    await super.uploadBytes(client: client, bytes: bytes, remotePath: remotePath);
   }
 }

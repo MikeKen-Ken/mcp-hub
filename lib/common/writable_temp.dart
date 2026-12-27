@@ -28,16 +28,18 @@ class WritableTemp {
 
   static Future<File> createFile(String prefix, String extension) async {
     final ext = extension.startsWith('.') ? extension : '.$extension';
+    final cleanPrefix = prefix.endsWith('_') ? prefix : '${prefix}_';
     final dir = await resolveDir();
-    final file = File(p.join(dir.path, '${prefix}_${const Uuid().v4()}$ext'));
+    final file = File(p.join(dir.path, '$cleanPrefix${const Uuid().v4()}$ext'));
     await file.create(exclusive: true);
     await _assertOpenable(file, FileMode.append);
     return file;
   }
 
   static Future<Directory> createDir(String prefix) async {
+    final cleanPrefix = prefix.endsWith('_') ? prefix : '${prefix}_';
     final parent = await resolveDir();
-    return parent.createTemp('${prefix}_');
+    return parent.createTemp(cleanPrefix);
   }
 
   @visibleForTesting
