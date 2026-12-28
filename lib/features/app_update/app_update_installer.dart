@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 import '../../common/app_locale.dart';
 import '../../common/resilient_file_ops.dart';
 import '../../common/writable_temp.dart';
+import '../../services/windows_detached_launcher.dart';
 import '../../webdav/zip_directory_codec.dart';
 
 /// 平台安装：Android 调起 APK 安装器；Windows 写 updater 并退出替换。
@@ -174,13 +175,13 @@ class AppUpdateInstaller {
     Future<void> Function()? onBeforeExit,
     @visibleForTesting void Function(int code)? exitProcess,
     @visibleForTesting
-    Future<Process> Function(
+    Future<WindowsLaunchedProcess> Function(
       String executable,
-      List<String> arguments, {
-      ProcessStartMode mode,
-      bool runInShell,
-    })?
-    startProcess,
+      List<String> arguments,
+    )?
+    launchDetached,
+    @visibleForTesting
+    Duration launchGracePeriod = const Duration(milliseconds: 800),
   }) async {
     if (!Platform.isWindows) {
       throw UnsupportedError(
@@ -205,50 +206,49 @@ class AppUpdateInstaller {
     }
 
     final powershellExe = resolveWindowsPowerShellPath();
-    final starter =
-        startProcess ??
-        ((
-          String executable,
-          List<String> arguments, {
-          ProcessStartMode mode = ProcessStartMode.normal,
-          bool runInShell = false,
-        }) => Process.start(
-          executable,
-          arguments,
-          mode: mode,
-          runInShell: runInShell,
-        ));
-
-    // 直接脱离拉起绝对路径 powershell.exe，绕开 cmd.exe 的 & / | / ^ / % 元字符解析。
-    await starter(
-      powershellExe,
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-WindowStyle',
-        'Hidden',
-        '-File',
-        scriptFile.path,
-        '-InstallDir',
-        installDir,
-        '-SourceDir',
-        payloadDir.path,
-        '-ExePath',
-        exePath,
-        '-TargetPid',
-        '$pid',
-        if (publishedAt != null) ...[
-          '-PublishedAt',
-          publishedAt.toUtc().toIso8601String(),
-        ],
+    final args = <String>[
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-WindowStyle',
+      'Hidden',
+      '-File',
+      scriptFile.path,
+      '-InstallDir',
+      installDir,
+      '-SourceDir',
+      payloadDir.path,
+      '-ExePath',
+      exePath,
+      '-TargetPid',
+      '$pid',
+      if (publishedAt != null) ...[
+        '-PublishedAt',
+        publishedAt.toUtc().toIso8601String(),
       ],
-      mode: ProcessStartMode.detached,
-      runInShell: false,
-    );
+    ];
 
-    // 给 updater 一点启动时间，再退出以释放文件锁
-    await Future<void>.delayed(const Duration(milliseconds: 800));
+    // 通过 Win32 CreateProcessW (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+    // 无窗口脱离拉起 powershell.exe，避开 Dart ProcessStartMode.detached 的
+    // DETACHED_PROCESS（会导致 PowerShell 5.1 静默退出不执行脚本）及 cmd.exe 元字符解析。
+    final launched = launchDetached != null
+        ? await launchDetached(powershellExe, args)
+        : WindowsDetachedLauncher.launchHidden(powershellExe, args);
+    try {
+      // 给 updater 一点启动时间，并确认它没有在等待本进程退出前就异常早退。
+      await Future<void>.delayed(launchGracePeriod);
+      final earlyExit = launched.exitCodeIfExited();
+      if (earlyExit != null) {
+        throw StateError(
+          tr(
+            '更新程序启动后异常退出（退出码 $earlyExit），未执行文件覆盖。请重试或手动下载安装包。',
+            'Updater exited prematurely (exit code $earlyExit) before applying the update. Please retry or download manually.',
+          ),
+        );
+      }
+    } finally {
+      launched.closeHandle();
+    }
     (exitProcess ?? exit)(0);
   }
 }
@@ -372,6 +372,23 @@ function Get-HubDigest([string]$Path) {
   try { return [BitConverter]::ToString($sha.ComputeHash($file)) }
   finally { $file.Dispose(); $sha.Dispose() }
 }
+function Invoke-ReplaceWithRetry([string]$Stage, [string]$Dest, [string]$Backup, [bool]$Exists) {
+  $attempt = 0
+  while ($true) {
+    try {
+      if ($Exists) {
+        [IO.File]::Replace($Stage, $Dest, $Backup)
+      } else {
+        [IO.File]::Move($Stage, $Dest)
+      }
+      return
+    } catch {
+      $attempt++
+      if ($attempt -ge 5) { throw }
+      Start-Sleep -Milliseconds 200
+    }
+  }
+}
 $journal = New-Object System.Collections.ArrayList
 $committed = $false
 $preserve = $false
@@ -450,11 +467,7 @@ try {
   }
   foreach ($item in ($plan | Sort-Object Last)) {
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($item.Dest)) | Out-Null
-    if ($item.Exists) {
-      [IO.File]::Replace($item.Stage,$item.Dest,$item.Backup)
-    } else {
-      [IO.File]::Move($item.Stage,$item.Dest)
-    }
+    Invoke-ReplaceWithRetry $item.Stage $item.Dest $item.Backup $item.Exists
     [void]$journal.Add($item)
     if ((Get-HubDigest $item.Dest) -ne $item.Hash) { throw "Verify failed: $($item.Dest)" }
   }
