@@ -233,4 +233,86 @@ void main() {
     );
     expect(extracted.dirHash, await codec.computeEntriesHash(entries));
   });
+
+  test(
+    'extractBytes wipeTarget: true falls back to in-place mirror when target directory is CWD-locked',
+    () async {
+      final targetDir = Directory(p.join(temp.path, 'cwd_locked_target'));
+      await File(p.join(targetDir.path, 'same.txt')).create(recursive: true);
+      await File(p.join(targetDir.path, 'same.txt')).writeAsString('keep');
+      await File(p.join(targetDir.path, 'mod.txt')).writeAsString('old');
+      await File(p.join(targetDir.path, 'stale.txt')).writeAsString('gone');
+      await File(p.join(targetDir.path, 'stale_dir', 'nested.txt'))
+          .create(recursive: true);
+      await File(p.join(targetDir.path, 'stale_dir', 'nested.txt'))
+          .writeAsString('gone-nested');
+
+      final srcDir = Directory(p.join(temp.path, 'cwd_locked_src'));
+      await File(p.join(srcDir.path, 'same.txt')).create(recursive: true);
+      await File(p.join(srcDir.path, 'same.txt')).writeAsString('keep');
+      await File(p.join(srcDir.path, 'mod.txt')).writeAsString('new');
+      await File(p.join(srcDir.path, 'sub', 'added.txt'))
+          .create(recursive: true);
+      await File(p.join(srcDir.path, 'sub', 'added.txt')).writeAsString('plus');
+
+      const codec = ZipDirectoryCodec();
+      final packed = await codec.packDirectoryToBytes(
+        sourceDir: srcDir.path,
+        skipDotEntries: true,
+        useSyncPackFilter: false,
+      );
+
+      final systemRoot = Platform.environment['SystemRoot'];
+      final exe = (systemRoot != null && systemRoot.isNotEmpty)
+          ? p.join(systemRoot, 'System32', 'findstr.exe')
+          : 'findstr.exe';
+      final locker = await Process.start(
+        exe,
+        const ['^'],
+        workingDirectory: targetDir.path,
+      );
+      try {
+        final count = await codec.extractBytes(
+          zipBytes: packed.bytes,
+          targetDir: targetDir.path,
+          wipeTarget: true,
+        );
+        expect(count, 3);
+        expect(
+          await File(p.join(targetDir.path, 'same.txt')).readAsString(),
+          'keep',
+        );
+        expect(
+          await File(p.join(targetDir.path, 'mod.txt')).readAsString(),
+          'new',
+        );
+        expect(
+          await File(p.join(targetDir.path, 'sub', 'added.txt')).readAsString(),
+          'plus',
+        );
+        expect(
+          await File(p.join(targetDir.path, 'stale.txt')).exists(),
+          isFalse,
+        );
+        expect(
+          await Directory(p.join(targetDir.path, 'stale_dir')).exists(),
+          isFalse,
+        );
+        final leftovers = targetDir.parent
+            .listSync(followLinks: false)
+            .map((e) => p.basename(e.path))
+            .where(
+              (name) =>
+                  name.startsWith('.mcp_hub_extract_') ||
+                  name.startsWith('.mcp_hub_bak_'),
+            )
+            .toList();
+        expect(leftovers, isEmpty);
+      } finally {
+        locker.kill();
+        await locker.exitCode;
+      }
+    },
+    skip: !Platform.isWindows,
+  );
 }

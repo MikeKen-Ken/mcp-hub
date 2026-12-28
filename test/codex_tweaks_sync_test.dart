@@ -152,4 +152,163 @@ void main() {
     );
     await expectLater(a.local(), throwsFormatException);
   });
+
+  Future<Process> startCwdLocker(String dirPath) {
+    final systemRoot = Platform.environment['SystemRoot'];
+    final exe = (systemRoot != null && systemRoot.isNotEmpty)
+        ? p.join(systemRoot, 'System32', 'findstr.exe')
+        : 'findstr.exe';
+    return Process.start(exe, const ['^'], workingDirectory: dirPath);
+  }
+
+  Future<CodexPackage> buildV2Package(Directory dir) async {
+    await Directory(p.join(dir.path, 'src')).create(recursive: true);
+    await File(p.join(dir.path, 'package.json')).writeAsString(
+      jsonEncode({
+        'name': 'ct-ken',
+        'version': '0.16.0',
+        'codexTweaks': {
+          'apiVersion': 3,
+          'entrypoints': {'renderer': 'src/index.js', 'node': 'src/node.js'},
+        },
+      }),
+    );
+    await File(p.join(dir.path, 'src', 'index.js')).writeAsString('v2-index');
+    await File(p.join(dir.path, 'src', 'node.js')).writeAsString('v2-node');
+    await File(p.join(dir.path, 'src', 'style.css')).writeAsString('v2-style');
+    await File(p.join(dir.path, 'src', 'extra.js')).writeAsString('v2-extra');
+    await File(p.join(dir.path, 'README.md')).writeAsString('v2-readme');
+    return (await CodexPackage.read(dir))!;
+  }
+
+  test(
+    'apply falls back to verified in-place replacement when target directory is CWD-locked',
+    () async {
+      final v1Stage = Directory(p.join(temp.path, 'v1_stage'));
+      final v2Stage = Directory(p.join(temp.path, 'v2_stage'));
+      await Directory(p.join(v1Stage.path, 'src')).create(recursive: true);
+      await File(p.join(v1Stage.path, 'package.json')).writeAsString(
+        jsonEncode({
+          'name': 'ct-ken',
+          'version': '0.15.3',
+          'codexTweaks': {
+            'apiVersion': 3,
+            'entrypoints': {'renderer': 'src/index.js', 'node': 'src/node.js'},
+          },
+        }),
+      );
+      await File(p.join(v1Stage.path, 'src', 'index.js'))
+          .writeAsString('v1-index');
+      await File(p.join(v1Stage.path, 'src', 'node.js'))
+          .writeAsString('v1-node');
+      await File(p.join(v1Stage.path, 'src', 'style.css'))
+          .writeAsString('v1-style');
+      await File(p.join(v1Stage.path, 'src', 'legacy.js'))
+          .writeAsString('v1-legacy');
+      await File(p.join(v1Stage.path, 'README.md')).writeAsString('v1-readme');
+      final v1 = (await CodexPackage.read(v1Stage))!;
+      final v2 = await buildV2Package(v2Stage);
+
+      await b.apply(v1, null);
+      final accountFile = File(p.join(b.target.path, 'account.json'));
+      await accountFile.writeAsString('keep-local-account');
+
+      final locker = await startCwdLocker(b.target.path);
+      try {
+        final backup = await b.apply(v2, v1.fingerprint);
+        expect(backup, isNotNull);
+        expect(
+          (await CodexPackage.read(Directory(backup!)))!.fingerprint,
+          v1.fingerprint,
+        );
+        expect((await b.local())!.fingerprint, v2.fingerprint);
+        expect(
+          await File(p.join(b.target.path, 'src', 'legacy.js')).exists(),
+          isFalse,
+        );
+        expect(
+          await File(p.join(b.target.path, 'src', 'extra.js')).exists(),
+          isTrue,
+        );
+        expect(
+          await File(p.join(b.target.path, 'src', 'index.js')).readAsString(),
+          'v2-index',
+        );
+        expect(await accountFile.readAsString(), 'keep-local-account');
+      } finally {
+        locker.kill();
+        await locker.exitCode;
+      }
+    },
+    skip: !Platform.isWindows,
+  );
+
+  test(
+    'in-place fallback enforces conflict check and rolls back on partial file lock failure',
+    () async {
+      final v1Stage = Directory(p.join(temp.path, 'v1_rb'));
+      final v2Stage = Directory(p.join(temp.path, 'v2_rb'));
+      await Directory(p.join(v1Stage.path, 'src')).create(recursive: true);
+      await File(p.join(v1Stage.path, 'package.json')).writeAsString(
+        jsonEncode({
+          'name': 'ct-ken',
+          'version': '0.15.3',
+          'codexTweaks': {
+            'apiVersion': 3,
+            'entrypoints': {'renderer': 'src/index.js', 'node': 'src/node.js'},
+          },
+        }),
+      );
+      await File(p.join(v1Stage.path, 'src', 'index.js'))
+          .writeAsString('v1-index');
+      await File(p.join(v1Stage.path, 'src', 'node.js'))
+          .writeAsString('v1-node');
+      await File(p.join(v1Stage.path, 'src', 'style.css'))
+          .writeAsString('v1-style');
+      await File(p.join(v1Stage.path, 'src', 'legacy.js'))
+          .writeAsString('v1-legacy');
+      await File(p.join(v1Stage.path, 'README.md')).writeAsString('v1-readme');
+      final v1 = (await CodexPackage.read(v1Stage))!;
+      final v2 = await buildV2Package(v2Stage);
+
+      await b.apply(v1, null);
+      final locker = await startCwdLocker(b.target.path);
+      try {
+        await expectLater(
+          b.apply(v2, 'wrong-fingerprint'),
+          throwsA(isA<CodexSyncConflict>()),
+        );
+        expect((await b.local())!.fingerprint, v1.fingerprint);
+        final hubBackups = Directory(p.join(b.root.path, 'HubBackups'));
+        expect(await hubBackups.list().isEmpty, isTrue);
+
+        final indexFile = File(p.join(b.target.path, 'src', 'index.js'));
+        final lockedHandle = await indexFile.open(
+          mode: FileMode.writeOnlyAppend,
+        );
+        try {
+          await expectLater(
+            b.apply(v2, v1.fingerprint),
+            throwsA(isA<FileSystemException>()),
+          );
+        } finally {
+          await lockedHandle.close();
+        }
+        expect(
+          await File(p.join(b.target.path, 'src', 'legacy.js')).exists(),
+          isTrue,
+        );
+        expect(
+          await File(p.join(b.target.path, 'src', 'extra.js')).exists(),
+          isFalse,
+        );
+        expect((await b.local())!.fingerprint, v1.fingerprint);
+        expect(await hubBackups.list().isEmpty, isTrue);
+      } finally {
+        locker.kill();
+        await locker.exitCode;
+      }
+    },
+    skip: !Platform.isWindows,
+  );
 }

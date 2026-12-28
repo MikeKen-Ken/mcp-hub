@@ -495,4 +495,43 @@ void main() {
     final second = resources.pack(files, null);
     expect(second, equals(first));
   });
+
+  test('PortableSync formats FileSystemException code without leaking paths', () async {
+    final secretPath = p.join(temp.path, 'secret-user-folder', 'ct-ken');
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((req) async {
+      req.response.statusCode = 404;
+      await req.response.close();
+    });
+    final cfg = WebDavConfig.empty.copyWith(
+      enabled: true,
+      serverUrl: 'http://127.0.0.1:${server.port}',
+      username: 'u',
+      password: 'p',
+    );
+    final failing = PortableSync(
+      transfer: WebDavZipTransfer(),
+      clients: ClientResources({
+        'cursor/commands': p.join(temp.path, 'empty_cmds'),
+      }, temp),
+      capture: () async => throw PathAccessException(
+        secretPath,
+        const OSError('sharing violation', 32),
+        'Rename failed',
+      ),
+      restore: (_) async {},
+      hasCodex: () async => false,
+    );
+    const base = HubConfigurationResult(
+      ok: true,
+      catalogOk: true,
+      message: 'base',
+    );
+    final res = await failing.run(cfg, true, base);
+    expect(res.ok, isFalse);
+    expect(res.message, contains('PathAccessException, code 32'));
+    expect(res.message, isNot(contains('secret-user-folder')));
+    expect(res.message, isNot(contains(secretPath)));
+  });
 }

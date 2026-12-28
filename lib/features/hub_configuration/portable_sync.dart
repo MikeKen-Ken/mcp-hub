@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../../common/app_locale.dart';
 import '../../webdav/webdav_config.dart';
@@ -69,6 +70,14 @@ class PortableSync {
       }
     }
 
+    String formatError(Object e) {
+      if (e is FileSystemException) {
+        final code = e.osError?.errorCode;
+        if (code != null) return '${e.runtimeType}, code $code';
+      }
+      return '${e.runtimeType}';
+    }
+
     Future<void> part(String label, Future<int?> Function() work) async {
       try {
         final count = await work();
@@ -78,7 +87,7 @@ class PortableSync {
         notes.add('$label ✓ ($count)');
       } catch (e) {
         failed = true;
-        notes.add('$label × (${e.runtimeType})');
+        notes.add('$label × (${formatError(e)})');
       }
     }
 
@@ -160,7 +169,7 @@ class PortableSync {
           }
         } catch (e) {
           failed = true;
-          notes.add('Codex Tweaks × (${e.runtimeType})');
+          notes.add('Codex Tweaks × (${formatError(e)})');
         }
         await part(tr('外观和托盘', 'Appearance and tray'), () async {
           const path = 'codex-preferences-v1.json';

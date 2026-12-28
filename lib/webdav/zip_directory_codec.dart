@@ -338,36 +338,52 @@ class ZipDirectoryCodec {
       try {
         final result = await runExtract(staging.path, atomicPerFile: false);
         final targetExists = await target.exists();
+        var renamedTarget = false;
         if (targetExists) {
           bak = Directory(p.join(target.parent.path, '.mcp_hub_bak_$suffix'));
-          await ResilientFileOps.withLockRetry(
-            () => target.rename(bak!.path),
-            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
-          );
-        }
-        try {
-          await ResilientFileOps.withLockRetry(
-            () => staging.rename(target.path),
-            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
-          );
-        } on FileSystemException {
           try {
-            await Isolate.run(
-              () => _copyDirectoryTreeSync(staging.path, target.path),
+            await ResilientFileOps.withLockRetry(
+              () => target.rename(bak!.path),
+              delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
             );
-          } catch (_) {
-            if (bak != null && await bak.exists()) {
-              try {
-                if (await target.exists()) {
-                  await ResilientFileOps.deleteEntityResilient(
-                    target,
-                    delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
-                  );
-                }
-                await bak.rename(target.path);
-              } catch (_) {}
+            renamedTarget = true;
+          } on FileSystemException catch (e) {
+            if (e is! PathAccessException &&
+                !ResilientFileOps.isTransientLockError(e)) {
+              rethrow;
             }
-            rethrow;
+            bak = null;
+          }
+        }
+        if (targetExists && !renamedTarget) {
+          await Isolate.run(
+            () => _syncDirectoryTreeInPlaceSync(staging.path, target.path),
+          );
+        } else {
+          try {
+            await ResilientFileOps.withLockRetry(
+              () => staging.rename(target.path),
+              delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+            );
+          } on FileSystemException {
+            try {
+              await Isolate.run(
+                () => _copyDirectoryTreeSync(staging.path, target.path),
+              );
+            } catch (_) {
+              if (bak != null && await bak.exists()) {
+                try {
+                  if (await target.exists()) {
+                    await ResilientFileOps.deleteEntityResilient(
+                      target,
+                      delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+                    );
+                  }
+                  await bak.rename(target.path);
+                } catch (_) {}
+              }
+              rethrow;
+            }
           }
         }
         if (bak != null && await bak.exists()) {
@@ -444,6 +460,59 @@ void _copyDirectoryTreeSync(String srcDir, String dstDir) {
     );
     if (entity is Directory) {
       _copyDirectoryTreeSync(entity.path, destPath);
+    } else if (entity is File) {
+      ResilientFileOps.copyFileIfChangedSync(entity, File(destPath));
+    }
+  }
+}
+
+void _syncDirectoryTreeInPlaceSync(String srcDir, String dstDir) {
+  final src = Directory(srcDir);
+  final dst = Directory(dstDir);
+  if (FileSystemEntity.isLinkSync(dstDir)) {
+    throw FormatException('Linked destination: $dstDir');
+  }
+  final dstType = FileSystemEntity.typeSync(dstDir, followLinks: false);
+  if (dstType == FileSystemEntityType.file) {
+    ResilientFileOps.deleteEntityResilientSync(File(dstDir));
+  }
+  dst.createSync(recursive: true);
+
+  final caseInsensitive = Platform.isWindows;
+  String keyFor(String name) => caseInsensitive ? name.toLowerCase() : name;
+
+  final srcEntries = <String, FileSystemEntity>{};
+  for (final entity in src.listSync(followLinks: false)) {
+    if (entity is Link) continue;
+    final name = p.basename(entity.path);
+    srcEntries[keyFor(name)] = entity;
+  }
+
+  for (final existing in dst.listSync(followLinks: false)) {
+    final name = p.basename(existing.path);
+    final key = keyFor(name);
+    final incoming = srcEntries[key];
+    final shouldDelete = incoming == null ||
+        (caseInsensitive && p.basename(incoming.path) != name) ||
+        (incoming is Directory && existing is! Directory) ||
+        (incoming is File && existing is! File);
+    if (!shouldDelete) continue;
+    ResilientFileOps.assertNoSymlinkBetweenSync(
+      rootDir: dstDir,
+      targetPath: existing.path,
+    );
+    ResilientFileOps.deleteEntityResilientSync(existing);
+  }
+
+  for (final entity in srcEntries.values) {
+    final name = p.basename(entity.path);
+    final destPath = p.join(dstDir, name);
+    ResilientFileOps.assertNoSymlinkBetweenSync(
+      rootDir: dstDir,
+      targetPath: destPath,
+    );
+    if (entity is Directory) {
+      _syncDirectoryTreeInPlaceSync(entity.path, destPath);
     } else if (entity is File) {
       ResilientFileOps.copyFileIfChangedSync(entity, File(destPath));
     }

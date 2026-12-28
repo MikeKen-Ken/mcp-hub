@@ -254,6 +254,9 @@ class CodexTweaksSync {
 
   /// Stage on the same volume, outside the watched packages directory.
   /// Keep a complete previous directory locally. Never grant execution here.
+  /// If a running process pins `target` as its CWD on Windows, directory rename
+  /// fails with PathAccessException / ERROR_SHARING_VIOLATION; fall back to a
+  /// verified in-place atomic file replacement with backup and rollback.
   Future<String?> apply(CodexPackage source, String? expectedLocal) async {
     final work = Directory(p.join(root.path, 'HubBackups'));
     await work.create(recursive: true);
@@ -261,6 +264,7 @@ class CodexTweaksSync {
     final stage = Directory(p.join(ticket.path, 'incoming'));
     final backup = p.join(ticket.path, 'previous');
     var moved = false;
+    var backedUp = false;
     try {
       await Directory(p.join(stage.path, 'src')).create(recursive: true);
       for (final e in source._files.entries) {
@@ -277,18 +281,43 @@ class CodexTweaksSync {
         throw const CodexSyncConflict();
       }
       if (expectedLocal != null) {
-        await target.rename(backup);
-        moved = true;
-      }
-      try {
-        await stage.rename(target.path);
-      } catch (_) {
-        if (moved && !await target.exists()) {
-          await Directory(backup).rename(target.path);
+        try {
+          await ResilientFileOps.withLockRetry(
+            () => target.rename(backup),
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+          moved = true;
+          backedUp = true;
+        } on FileSystemException catch (e) {
+          if (e is! PathAccessException &&
+              !ResilientFileOps.isTransientLockError(e)) {
+            rethrow;
+          }
+          await _applyInPlace(
+            source: source,
+            expectedLocal: expectedLocal,
+            backupDir: Directory(backup),
+          );
+          backedUp = true;
         }
-        rethrow;
       }
-      if (moved) {
+      if (expectedLocal == null || moved) {
+        try {
+          await ResilientFileOps.withLockRetry(
+            () => stage.rename(target.path),
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+        } catch (_) {
+          if (moved && !await target.exists()) {
+            await ResilientFileOps.withLockRetry(
+              () => Directory(backup).rename(target.path),
+              delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+            );
+          }
+          rethrow;
+        }
+      }
+      if (backedUp) {
         final exactBackupName = RegExp('^${RegExp.escape(id)}-[^-]+\$');
         await ResilientFileOps.pruneOldBackupDirs(
           work,
@@ -298,11 +327,170 @@ class CodexTweaksSync {
           matcher: exactBackupName.hasMatch,
         );
       }
-      return moved ? backup : null;
+      return backedUp ? backup : null;
     } finally {
-      if (await stage.exists()) await stage.delete(recursive: true);
-      if (await ticket.list().isEmpty) await ticket.delete();
+      try {
+        if (await stage.exists()) {
+          await ResilientFileOps.deleteEntityResilient(
+            stage,
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+        }
+      } catch (_) {}
+      try {
+        if (await ticket.exists() && await ticket.list().isEmpty) {
+          await ticket.delete();
+        }
+      } catch (_) {}
     }
+  }
+
+  Future<void> _applyInPlace({
+    required CodexPackage source,
+    required String expectedLocal,
+    required Directory backupDir,
+  }) async {
+    await ResilientFileOps.assertNoSymlinkBetween(
+      rootDir: packages.path,
+      targetPath: target.path,
+    );
+    final targetSrc = Directory(p.join(target.path, 'src'));
+    await ResilientFileOps.assertNoSymlinkBetween(
+      rootDir: target.path,
+      targetPath: targetSrc.path,
+    );
+    final existing = await _listAllowedFiles(target);
+    await Directory(p.join(backupDir.path, 'src')).create(recursive: true);
+    for (final entry in existing.entries) {
+      await ResilientFileOps.assertNoSymlinkBetween(
+        rootDir: target.path,
+        targetPath: entry.value.path,
+      );
+      final bytes = await entry.value.readAsBytes();
+      await File(
+        p.joinAll([backupDir.path, ...entry.key.split('/')]),
+      ).writeAsBytes(bytes, flush: true);
+    }
+    if ((await CodexPackage.read(backupDir, expectedId: id))?.fingerprint !=
+        expectedLocal) {
+      try {
+        if (await backupDir.exists()) {
+          await ResilientFileOps.deleteEntityResilient(
+            backupDir,
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+        }
+      } catch (_) {}
+      throw const CodexSyncConflict();
+    }
+
+    final incomingNames = source._files.keys.toList()..sort();
+    if (incomingNames.remove('package.json')) {
+      incomingNames.add('package.json');
+    }
+    final writtenOrDeleted = <String>{};
+    try {
+      await targetSrc.create(recursive: true);
+      for (final name in existing.keys) {
+        if (source._files.containsKey(name)) continue;
+        final dest = File(p.joinAll([target.path, ...name.split('/')]));
+        await ResilientFileOps.assertNoSymlinkBetween(
+          rootDir: target.path,
+          targetPath: dest.path,
+        );
+        writtenOrDeleted.add(name);
+        await ResilientFileOps.deleteEntityResilient(
+          dest,
+          delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+        );
+      }
+      for (final name in incomingNames) {
+        final desired = source._files[name]!;
+        final dest = File(p.joinAll([target.path, ...name.split('/')]));
+        await ResilientFileOps.assertNoSymlinkBetween(
+          rootDir: target.path,
+          targetPath: dest.path,
+        );
+        if (existing.containsKey(name) && await dest.exists()) {
+          final current = await dest.readAsBytes();
+          if (_bytesEqual(current, desired)) continue;
+        }
+        writtenOrDeleted.add(name);
+        await ResilientFileOps.writeBytesAtomic(
+          dest,
+          desired,
+          delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+        );
+      }
+      if ((await local())?.fingerprint != source.fingerprint) {
+        throw const FormatException('In-place apply mismatch');
+      }
+    } catch (_) {
+      for (final name in writtenOrDeleted) {
+        if (existing.containsKey(name)) continue;
+        try {
+          final dest = File(p.joinAll([target.path, ...name.split('/')]));
+          if (await dest.exists()) {
+            await ResilientFileOps.deleteEntityResilient(
+              dest,
+              delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+            );
+          }
+        } catch (_) {}
+      }
+      for (final name in existing.keys) {
+        if (!writtenOrDeleted.contains(name)) continue;
+        try {
+          final saved = File(p.joinAll([backupDir.path, ...name.split('/')]));
+          final dest = File(p.joinAll([target.path, ...name.split('/')]));
+          if (await saved.exists()) {
+            await ResilientFileOps.copyFileAtomic(
+              saved,
+              dest,
+              delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+            );
+          }
+        } catch (_) {}
+      }
+      try {
+        if ((await local())?.fingerprint == expectedLocal &&
+            await backupDir.exists()) {
+          await ResilientFileOps.deleteEntityResilient(
+            backupDir,
+            delaysMs: ResilientFileOps.fastLockRetryDelaysMs,
+          );
+        }
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  static Future<Map<String, File>> _listAllowedFiles(Directory dir) async {
+    final files = <String, File>{};
+    for (final part in ['', 'src']) {
+      final folder = part.isEmpty ? dir : Directory(p.join(dir.path, part));
+      if (await FileSystemEntity.type(folder.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        throw const FormatException('Missing source folder');
+      }
+      await for (final entity in folder.list(followLinks: false)) {
+        final name = p.posix.join(part, p.basename(entity.path));
+        if (!CodexPackage.allowed(name)) continue;
+        if (entity is! File) {
+          throw const FormatException('Invalid source file');
+        }
+        files[name] = entity;
+      }
+    }
+    return files;
+  }
+
+  static bool _bytesEqual(Uint8List a, Uint8List b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 }
 
