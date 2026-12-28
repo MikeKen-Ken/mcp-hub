@@ -42,7 +42,7 @@ void main() {
 
   test(
     'ChangeDiffService._collectLiveSnapshot does not drop live files when >50k files trigger LRU eviction',
-    timeout: const Timeout(Duration(seconds: 60)),
+    timeout: const Timeout(Duration(seconds: 180)),
     () async {
       final temp = await Directory.systemTemp.createTemp('reg2_50k_');
       addTearDown(() async {

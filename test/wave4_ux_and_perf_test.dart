@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/app.dart';
 import 'package:mcp_hub/common/app_locale.dart';
 import 'package:mcp_hub/common/app_theme.dart';
+import 'package:mcp_hub/common/resilient_file_ops.dart';
 import 'package:mcp_hub/common/sync_progress.dart';
 import 'package:mcp_hub/controllers/hub_controller.dart';
 import 'package:mcp_hub/features/change_diff/change_diff.dart';
@@ -104,8 +105,10 @@ void main() {
         addTearDown(() => tester.binding.setSurfaceSize(null));
 
         final temp = Directory.systemTemp.createTempSync('w4_cmd_palette_');
-        addTearDown(() {
-          if (temp.existsSync()) temp.deleteSync(recursive: true);
+        addTearDown(() async {
+          if (await temp.exists()) {
+            await ResilientFileOps.deleteEntityResilient(temp);
+          }
         });
 
         await McpPaths.withProfile(temp, () async {

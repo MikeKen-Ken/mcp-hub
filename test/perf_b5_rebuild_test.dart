@@ -175,48 +175,49 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(1280, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
-    final logs = OperationLogStore(persistToFile: false);
-    late HubController hub;
-    McpPaths.withProfile(temp, () {
-      hub = HubController(
+    await McpPaths.withProfile(temp, () async {
+      final logs = OperationLogStore(persistToFile: false);
+      final hub = HubController(
         operationLogStore: logs,
         initiallyLoading: false,
       );
+      addTearDown(hub.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(value: hub, child: const McpHubApp()),
+      );
+      await tester.runAsync(() async {
+        await hub.refreshCursorItemCounts();
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pumpAndSettle();
+
+      var totalRebuilds = 0;
+      final tracked = <Type, int>{
+        HubConfigurationBulkCard: 0,
+        CatalogSyncCard: 0,
+        FolderResourceSyncCard: 0,
+        OperationLogsScreen: 0,
+      };
+      final oldOnRebuild = debugOnRebuildDirtyWidget;
+      debugOnRebuildDirtyWidget = (Element e, bool builtOnce) {
+        totalRebuilds++;
+        final t = e.widget.runtimeType;
+        if (tracked.containsKey(t)) {
+          tracked[t] = tracked[t]! + 1;
+        }
+        oldOnRebuild?.call(e, builtOnce);
+      };
+      addTearDown(() => debugOnRebuildDirtyWidget = oldOnRebuild);
+
+      await tester.runAsync(() => hub.refreshCursorItemCounts());
+      await tester.pump();
+
+      expect(totalRebuilds, 0);
+      expect(tracked[HubConfigurationBulkCard], 0);
+      expect(tracked[CatalogSyncCard], 0);
+      expect(tracked[FolderResourceSyncCard], 0);
     });
-    addTearDown(hub.dispose);
-
-    await tester.pumpWidget(
-      ChangeNotifierProvider.value(value: hub, child: const McpHubApp()),
-    );
-    await tester.pump(const Duration(milliseconds: 300));
-
-    var totalRebuilds = 0;
-    final tracked = <Type, int>{
-      HubConfigurationBulkCard: 0,
-      CatalogSyncCard: 0,
-      FolderResourceSyncCard: 0,
-      OperationLogsScreen: 0,
-    };
-    final oldOnRebuild = debugOnRebuildDirtyWidget;
-    debugOnRebuildDirtyWidget = (Element e, bool builtOnce) {
-      totalRebuilds++;
-      final t = e.widget.runtimeType;
-      if (tracked.containsKey(t)) {
-        tracked[t] = tracked[t]! + 1;
-      }
-      oldOnRebuild?.call(e, builtOnce);
-    };
-    addTearDown(() => debugOnRebuildDirtyWidget = oldOnRebuild);
-
-    await tester.runAsync(() => McpPaths.withProfile(temp, () async {
-          await hub.refreshCursorItemCounts();
-        }));
-    await tester.pump();
-
-    expect(totalRebuilds, 0);
-    expect(tracked[HubConfigurationBulkCard], 0);
-    expect(tracked[CatalogSyncCard], 0);
-    expect(tracked[FolderResourceSyncCard], 0);
   });
 
   test('B5: cold start triggers exactly 1 Diff scan via trailing debounce', () async {
