@@ -11,6 +11,7 @@ import '../../common/resilient_file_ops.dart';
 import '../../common/sync_progress.dart';
 import '../../common/writable_temp.dart';
 import '../../services/mcp_paths.dart';
+import '../../webdav/upload_size_warnings.dart';
 import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/package_version_store.dart';
 import '../../webdav/webdav_config.dart';
@@ -312,6 +313,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       );
       _notify();
 
+      final saveSize = await UploadSizeWarnings.prepare(config, remoteZip, packed.bytes);
       final packedMs = timer.elapsedMilliseconds;
       await _zipTransfer.uploadBytes(
         client: client,
@@ -324,6 +326,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         forceRefresh: true,
       );
       final networkMs = timer.elapsedMilliseconds - packedMs;
+      await saveSize();
       await _syncStateStore.save(
         PackageVersionStore.antigravityPluginsKey,
         PackageSyncState(
@@ -1159,6 +1162,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
     );
     _notify();
 
+    final warnings = UploadSizeWarnings();
     try {
       final config = await loadConfig();
       if (!config.enabled || !config.isConfigured) {
@@ -1168,7 +1172,8 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       if (client == null) {
         throw StateError(tr('WebDAV 未配置完整', 'WebDAV is not fully configured'));
       }
-      final result = await action(client, config);
+      final raw = await warnings.run(() => action(client, config));
+      final result = warnings.isEmpty ? raw : raw.withMessage(warnings.prependTo(raw.message));
       lastMessage = result.message;
       lastError = result.ok ? null : result.message;
       status = result.ok ? SkillSyncStatus.success : SkillSyncStatus.error;
@@ -1182,7 +1187,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       _notify();
       return result;
     } catch (error) {
-      lastError = '$error';
+      lastError = warnings.prependTo('$error');
       lastMessage = lastError;
       status = SkillSyncStatus.error;
       await attemptStore?.record(

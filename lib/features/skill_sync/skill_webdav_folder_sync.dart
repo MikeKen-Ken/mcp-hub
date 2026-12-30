@@ -10,6 +10,7 @@ import '../../common/resilient_file_ops.dart';
 import '../../common/sync_pack_filter.dart';
 import '../../common/sync_progress.dart';
 import '../../common/writable_temp.dart';
+import '../../webdav/upload_size_warnings.dart';
 import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
@@ -365,6 +366,8 @@ class SkillWebDavFolderSync {
     );
     cancellationToken?.throwIfCancelled();
     onProgress?.call(1, 2);
+    final saveSize = await UploadSizeWarnings.prepare(config, remoteZip, packed.bytes);
+    cancellationToken?.throwIfCancelled();
     await _zipTransfer.uploadBytes(
       client: client,
       bytes: packed.bytes,
@@ -389,6 +392,7 @@ class SkillWebDavFolderSync {
             : false,
       ),
     );
+    await saveSize();
     _lastPushSkippedByResource[resourceWireName] = false;
     onProgress?.call(2, 2);
     return SkillFolderPushResult(fileCount: packed.fileCount);

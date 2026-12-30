@@ -15,6 +15,7 @@ import 'catalog_sync_document.dart';
 import 'catalog_zip_codec.dart';
 import 'package_sync_state_store.dart';
 import 'package_version_store.dart';
+import 'upload_size_warnings.dart';
 import 'webdav_config.dart';
 import 'webdav_zip_paths.dart';
 import 'webdav_zip_transfer.dart';
@@ -242,6 +243,7 @@ class WebDavSyncService extends ChangeNotifier {
       final client = _client(config);
       if (client == null) return;
 
+      final warnings = UploadSizeWarnings();
       lastOpSkipped = false;
       final sw = Stopwatch()..start();
       lastAction = tr('上传', 'Upload');
@@ -322,14 +324,14 @@ class WebDavSyncService extends ChangeNotifier {
           cancellationToken: token,
         );
         _notify();
-        final writeResult = await _writeCatalogWithConflictRetry(
+        final writeResult = await warnings.run(() => _writeCatalogWithConflictRetry(
           client: client,
           config: config,
           initialDoc: doc,
           initialRemoteStat: remoteStat,
           allowSkipIfMatchesRemote: false,
           cancellationToken: token,
-        );
+        ));
         final finalDoc = writeResult.doc;
         final afterStat = writeResult.stat;
         await _baseStore.save(finalDoc);
@@ -397,10 +399,10 @@ class WebDavSyncService extends ChangeNotifier {
           onAutoSyncLogged?.call(
             action: tr('自动上传 MCP 清单', 'Auto upload MCP catalog'),
             ok: true,
-            message: tr(
+            message: warnings.prependTo(tr(
               '后台防抖自动上传成功（共 ${finalDoc.servers.length} 个 MCP）',
               'Background debounced auto upload succeeded (${finalDoc.servers.length} MCPs)',
-            ),
+            )),
             dataChanged: true,
             duration: sw.elapsed,
           );
@@ -418,10 +420,10 @@ class WebDavSyncService extends ChangeNotifier {
           onAutoSyncLogged?.call(
             action: tr('自动上传 MCP 清单', 'Auto upload MCP catalog'),
             ok: false,
-            message: tr(
+            message: warnings.prependTo(tr(
               '后台自动上传失败：$error',
               'Background auto upload failed: $error',
-            ),
+            )),
             dataChanged: false,
             duration: sw.elapsed,
             error: '$error',
@@ -496,6 +498,7 @@ class WebDavSyncService extends ChangeNotifier {
       final client = _client(config);
       if (client == null) return;
 
+      final warnings = UploadSizeWarnings();
       lastOpSkipped = false;
       final sw = Stopwatch()..start();
       lastAction = merge ? tr('合并', 'Merge') : tr('下载', 'Download');
@@ -656,14 +659,14 @@ class WebDavSyncService extends ChangeNotifier {
         RemoteFileStat? finalStat;
         if (uploadedBack) {
           token.throwIfCancelled();
-          final writeResult = await _writeCatalogWithConflictRetry(
+          final writeResult = await warnings.run(() => _writeCatalogWithConflictRetry(
             client: client,
             config: config,
             initialDoc: next,
             initialRemoteStat: remoteStat,
             allowSkipIfMatchesRemote: true,
             cancellationToken: token,
-          );
+          ));
           next = writeResult.doc;
           finalStat = writeResult.stat;
           uploadedBack = writeResult.uploaded;
@@ -741,10 +744,10 @@ class WebDavSyncService extends ChangeNotifier {
           onAutoSyncLogged?.call(
             action: tr('自动合并 MCP 清单', 'Auto merge MCP catalog'),
             ok: true,
-            message: tr(
+            message: warnings.prependTo(tr(
               '后台轮询合并完成并检测到变更（当前共 ${next.servers.length} 个 MCP）',
               'Background polling merge detected changes (${next.servers.length} MCPs)',
-            ),
+            )),
             dataChanged: true,
             duration: sw.elapsed,
           );
@@ -762,10 +765,10 @@ class WebDavSyncService extends ChangeNotifier {
           onAutoSyncLogged?.call(
             action: tr('自动合并 MCP 清单', 'Auto merge MCP catalog'),
             ok: false,
-            message: tr(
+            message: warnings.prependTo(tr(
               '后台自动合并失败：$error',
               'Background auto merge failed: $error',
-            ),
+            )),
             dataChanged: false,
             duration: sw.elapsed,
             error: '$error',
@@ -824,6 +827,8 @@ class WebDavSyncService extends ChangeNotifier {
       final expectedETag = hasStrongETag ? rawETag : null;
 
       try {
+        final saveSize = await UploadSizeWarnings.prepare(config, zipRemote, bytes);
+        cancellationToken?.throwIfCancelled();
         await _zipTransfer.uploadBytesConditional(
           client: client,
           bytes: bytes,
@@ -851,6 +856,7 @@ class WebDavSyncService extends ChangeNotifier {
             throw WebDavPreconditionFailedException(zipRemote);
           }
         }
+        await saveSize();
         return (doc: docToUpload, stat: afterStat, uploaded: true);
       } on WebDavPreconditionFailedException {
         if (attempt >= maxConflictRetries) rethrow;

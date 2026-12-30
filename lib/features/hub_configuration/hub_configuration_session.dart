@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../common/app_locale.dart';
 import '../../common/sync_progress.dart';
+import '../../webdav/upload_size_warnings.dart';
 import '../../webdav/webdav_sync_service.dart';
 import '../antigravity_plugins/antigravity_plugins.dart';
 import '../operation_logs/operation_log_entry.dart';
@@ -44,7 +45,8 @@ class HubConfigurationSession extends ChangeNotifier {
   bool busy = false;
   bool downloading = false;
   SyncCancellationToken? _activeCancellationToken;
-  SyncCancellationToken? get activeCancellationToken => _activeCancellationToken;
+  SyncCancellationToken? get activeCancellationToken =>
+      _activeCancellationToken;
 
   Future<HubConfigurationResult> download() async {
     final result = await _run(
@@ -145,8 +147,22 @@ class HubConfigurationSession extends ChangeNotifier {
     busy = true;
     notifyListeners();
     final sw = Stopwatch()..start();
+    final warnings = UploadSizeWarnings();
     try {
-      final result = await SyncCancellationToken.runWith(token, action);
+      final raw = await warnings.run(
+        () => SyncCancellationToken.runWith(token, action),
+      );
+      final result = warnings.isEmpty
+          ? raw
+          : HubConfigurationResult(
+              ok: raw.ok,
+              partial: raw.partial,
+              catalogOk: raw.catalogOk,
+              message: warnings.prependTo(raw.message),
+              pulledFiles: raw.pulledFiles,
+              pushedFiles: raw.pushedFiles,
+              packageCount: raw.packageCount,
+            );
       sw.stop();
       if (token.isCancelled) {
         final msg = SyncCancelledException().message;
@@ -189,7 +205,7 @@ class HubConfigurationSession extends ChangeNotifier {
       return HubConfigurationResult(ok: false, message: error.message);
     } catch (error) {
       sw.stop();
-      final msg = '$error';
+      final msg = warnings.prependTo('$error');
       _setMessage(msg);
       await _logRecorder?.record(
         category: OperationLogCategory.sync,

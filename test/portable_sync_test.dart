@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:mcp_hub/features/skill_sync/cursor_hooks_bundle.dart';
 import 'package:mcp_hub/common/writable_temp.dart';
 import 'package:mcp_hub/features/antigravity_plugins/antigravity_config_sync.dart';
@@ -323,6 +324,23 @@ void main() {
       cloud.remove(clientZip);
       await repeatUpload(pushed: 2);
       expect(requests.where((s) => s.startsWith('PUT ')), ['PUT $clientZip']);
+      // Growth is measured on the transmitted ZIP. Report relative sources,
+      // never a local path. An unchanged retry should not alert again.
+      final command = p.join(a, 'cursor', 'commands', 'same.md');
+      final random = Random(42);
+      await File(command).writeAsBytes(
+        List.generate(8192, (_) => random.nextInt(256)),
+      );
+      final grown = await machine(a).run(cfg, true, base);
+      expect(grown.ok, isTrue, reason: grown.message);
+      expect(grown.message, startsWith('⚠'));
+      expect(grown.message, contains(clientZip));
+      expect(grown.message, contains('cursor/commands/same.md'));
+      expect(grown.message, isNot(contains(temp.path)));
+      final unchanged = await machine(a).run(cfg, true, base);
+      expect(unchanged.message, isNot(contains('⚠')));
+      await put(command, 'cursor');
+      await repeatUpload(pushed: 2);
       final sourceJs = p.join(sourceTweak.target.path, 'src', 'index.js');
       await put(sourceJs, 'updated');
       await repeatUpload(pushed: 4);

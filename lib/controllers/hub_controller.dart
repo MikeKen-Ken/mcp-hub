@@ -33,6 +33,7 @@ import '../models/mcp_server_runtime_info.dart';
 import '../services/mcp_server_runtime_resolver.dart';
 import '../services/platform_formats_exporter.dart';
 import '../services/repo_name.dart';
+import '../webdav/upload_size_warnings.dart';
 import '../webdav/catalog_sync_base_store.dart';
 import '../webdav/catalog_sync_document.dart';
 import '../webdav/catalog_sync_mapper.dart';
@@ -1360,11 +1361,13 @@ class HubController extends ChangeNotifier {
   }) async {
     if (!_ensureWebDavReadyForManualSync(catalogAction: action)) return;
     final sw = Stopwatch()..start();
-    await run();
+    final warnings = UploadSizeWarnings();
+    await warnings.run(run);
     final ok = webDavSync.status == CatalogSyncStatus.success;
     _lastMessage = ok
         ? successMessage()
         : failureMessage(webDavSync.lastError ?? tr('未知错误', 'Unknown error'));
+    _lastMessage = warnings.prependTo(_lastMessage!);
     await _logRecorder.recordWebDavCatalog(
       action: action,
       ok: ok,

@@ -22,4 +22,15 @@ class SkillSyncResult {
   final int deployedFiles;
   final int packageCount;
   final bool recordAttempt;
+
+  SkillSyncResult withMessage(String value) => SkillSyncResult(
+    ok: ok,
+    message: value,
+    target: target,
+    pulledFiles: pulledFiles,
+    pushedFiles: pushedFiles,
+    deployedFiles: deployedFiles,
+    packageCount: packageCount,
+    recordAttempt: recordAttempt,
+  );
 }

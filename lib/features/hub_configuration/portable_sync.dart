@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import '../../common/app_locale.dart';
+import '../../webdav/upload_size_warnings.dart';
 import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
@@ -46,6 +47,7 @@ class PortableSync {
     if (!config.enabled || client == null) return base;
     final root = WebDavZipPaths.remoteRoot(config);
     final notes = [base.message];
+    final warnings = UploadSizeWarnings();
     final scope = PackageSyncStateStore.scopeFor(config);
     final clock = Stopwatch()..start();
     Map<String, RemoteFileStat> index = const {};
@@ -108,6 +110,11 @@ class PortableSync {
         transfer.downloadBytes(client: client, remotePath: '$root/$name');
     Future<void> put(String name, Uint8List bytes, String hash) async {
       final remotePath = '$root/$name';
+      final saveSize = await UploadSizeWarnings.prepare(
+        config,
+        remotePath,
+        bytes,
+      );
       await transfer.uploadBytes(
         client: client,
         remotePath: remotePath,
@@ -132,6 +139,7 @@ class PortableSync {
         }
         await remember(name, hash, stat);
       }
+      await saveSize();
     }
 
     String formatError(Object e) {
@@ -145,7 +153,7 @@ class PortableSync {
     Future<void> part(String label, Future<int?> Function() work) async {
       final timer = Stopwatch()..start();
       try {
-        final count = await work();
+        final count = await warnings.run(work);
         if (count == null) return;
         done++;
         files += count;
@@ -349,7 +357,7 @@ class PortableSync {
       ok: ok,
       catalogOk: base.catalogOk,
       partial: !ok && (base.ok || base.partial || done > 0),
-      message: notes.join('\n'),
+      message: warnings.prependTo(notes.join('\n')),
       pulledFiles: base.pulledFiles + (upload ? 0 : files),
       pushedFiles: base.pushedFiles + (upload ? files : 0),
       packageCount: base.packageCount + done,

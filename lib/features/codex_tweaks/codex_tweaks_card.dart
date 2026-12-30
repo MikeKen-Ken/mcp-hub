@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../../common/app_locale.dart';
 import '../../common/app_theme.dart';
 import '../../controllers/hub_controller.dart';
+import '../../webdav/upload_size_warnings.dart';
 import '../../webdav/webdav_sync_service.dart';
 import '../../widgets/sync_resource_card_shell.dart';
 import '../antigravity_plugins/antigravity_plugins.dart';
@@ -47,6 +48,7 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
     if (busy) return;
     final hub = context.read<HubController>();
     final config = hub.webDavConfig;
+    final warnings = UploadSizeWarnings();
     setState(() {
       busy = true;
       failed = false;
@@ -162,7 +164,9 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
       for (final item in changes) {
         if (hub.webDavConfig != config) throw const CodexSyncConflict();
         if (upload) {
-          await item.sync.upload(config, item.source, item.cloud?.fingerprint);
+          await warnings.run(
+            () => item.sync.upload(config, item.source, item.cloud?.fingerprint),
+          );
         } else {
           final path = await item.sync.apply(
             item.source,
@@ -174,7 +178,7 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
       }
       final names = changes.map((e) => e.sync.id).join(', ');
       status = upload
-          ? tr('已上传并回读校验 $names。', 'Uploaded and verified $names.')
+          ? warnings.prependTo(tr('已上传并回读校验 $names。', 'Uploaded and verified $names.'))
           : tr(
               '已写入 $names。请在 Codex Tweaks 中刷新并更新功能包，按提示核对授权。',
               'Installed $names. Refresh and rebuild in Codex Tweaks, then review permissions.',
@@ -199,6 +203,7 @@ class _CodexTweaksCardState extends State<CodexTweaksCard> {
           'Sync incomplete. Check WebDAV and the package.',
         ),
       };
+      status = warnings.prependTo(status!);
     } finally {
       if (mounted) {
         setState(() {

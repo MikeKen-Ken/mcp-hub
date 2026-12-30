@@ -12,6 +12,7 @@ import '../../common/resilient_file_ops.dart';
 import '../../common/sync_progress.dart';
 import '../../common/writable_temp.dart';
 import '../../services/mcp_paths.dart';
+import '../../webdav/upload_size_warnings.dart';
 import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/package_version_store.dart';
 import '../../webdav/webdav_config.dart';
@@ -1147,9 +1148,11 @@ class SkillSyncService extends ChangeNotifier {
       cancellationToken: token,
     );
     notifyListeners();
+    final warnings = UploadSizeWarnings();
     try {
       token.throwIfCancelled();
-      final result = await action();
+      final raw = await warnings.run(() => action());
+      final result = warnings.isEmpty ? raw : raw.withMessage(warnings.prependTo(raw.message));
       lastMessage = result.message;
       lastSyncedAt = DateTime.now();
       lastError = result.ok ? null : result.message;
@@ -1171,7 +1174,7 @@ class SkillSyncService extends ChangeNotifier {
       status = SkillSyncStatus.idle;
       return SkillSyncResult(ok: false, target: target, message: error.message);
     } catch (error) {
-      lastError = '$error';
+      lastError = warnings.prependTo('$error');
       lastMessage = lastError;
       status = SkillSyncStatus.error;
       _rememberOutcome(resource, false, lastError!);

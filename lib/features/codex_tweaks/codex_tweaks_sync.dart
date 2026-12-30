@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import '../../common/resilient_file_ops.dart';
 
+import '../../webdav/upload_size_warnings.dart';
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
 import '../../webdav/webdav_zip_transfer.dart';
@@ -243,15 +244,18 @@ class CodexTweaksSync {
         (await local())?.fingerprint != source.fingerprint) {
       throw const CodexSyncConflict();
     }
+    final bytes = source.zip();
+    final saveSize = await UploadSizeWarnings.prepare(config, _path(config), bytes);
     await _transfer.uploadBytes(
       client: _transfer.clientFor(config)!,
-      bytes: source.zip(),
+      bytes: bytes,
       remotePath: _path(config),
     );
     await beforeReadback?.call();
     if ((await remote(config))?.fingerprint != source.fingerprint) {
       throw const FormatException('Upload readback mismatch');
     }
+    await saveSize();
   }
 
   /// Stage on the same volume, outside the watched packages directory.
