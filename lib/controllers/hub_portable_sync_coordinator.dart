@@ -11,6 +11,7 @@ import '../features/hub_configuration/portable_sync.dart';
 import '../features/hub_configuration/tray_settings.dart';
 import '../models/mcp_server_entry.dart';
 import '../services/mcp_paths.dart';
+import '../webdav/package_sync_state_store.dart';
 import '../webdav/webdav_config.dart';
 import '../webdav/webdav_zip_transfer.dart';
 
@@ -19,6 +20,7 @@ import '../webdav/webdav_zip_transfer.dart';
 class HubPortableSyncCoordinator {
   const HubPortableSyncCoordinator({
     required this.zipTransfer,
+    required this.syncStates,
     required this.autoConfigBackup,
     required this.antigravityPlugins,
     required this.getWebDavConfig,
@@ -36,6 +38,7 @@ class HubPortableSyncCoordinator {
   });
 
   final WebDavZipTransfer zipTransfer;
+  final PackageSyncStateStore syncStates;
   final AutoConfigBackupService autoConfigBackup;
   final AntigravityPluginSyncService antigravityPlugins;
   final WebDavConfig Function() getWebDavConfig;
@@ -64,6 +67,7 @@ class HubPortableSyncCoordinator {
       final prefs = await SharedPreferences.getInstance();
       final result = await PortableSync(
         transfer: zipTransfer,
+        syncStates: syncStates,
         clients: ClientResources.desktop(skipCodex: false),
         hasCodex: () async => detected,
         tweaks: root == null ? null : CodexTweaksSync(root, transfer: zipTransfer),

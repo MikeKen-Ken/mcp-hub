@@ -206,6 +206,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
   Future<SkillSyncResult> pushToWebDav({bool force = false}) => _run(
     activity: tr('上传', 'Upload'),
     action: (client, config) async {
+      final timer = Stopwatch()..start();
       await refreshLocalPlugins();
       final pDir = _pluginsDirProvider();
       final selected = selectedDirNames;
@@ -265,6 +266,17 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       final remoteZip = WebDavZipPaths.antigravityPluginsZip(config);
       final saved = _syncStateStore.get(PackageVersionStore.antigravityPluginsKey);
 
+      final scanMs = timer.elapsedMilliseconds;
+      final reason = force
+          ? tr('强制上传', 'forced')
+          : saved == null || saved.configScope != scope
+          ? tr('首次同步或目标变化', 'new target')
+          : saved.lastUploadedHash != localHash
+          ? tr('本地内容变化', 'local change')
+          : saved.remoteFingerprint == null
+          ? tr('缺少上次远端指纹', 'no previous remote fingerprint')
+          : tr('远端变化或指纹不可用', 'remote change or missing fingerprint');
+
       if (!force &&
           saved != null &&
           saved.configScope == scope &&
@@ -279,13 +291,14 @@ class AntigravityPluginSyncService extends ChangeNotifier {
             packageCount: selected.length,
             recordAttempt: false,
             message: tr(
-              'Antigravity 插件与配置无变动，已跳过上传（${selected.length} 个插件，${entries.length} 个文件）',
-              'Antigravity plugins & config unchanged; upload skipped (${selected.length} plugins, ${entries.length} files)',
+              'Antigravity 插件与配置无变动，已跳过上传（${selected.length} 个插件，${entries.length} 个文件）· ${timer.elapsedMilliseconds} ms',
+              'Antigravity plugins & config unchanged; upload skipped (${selected.length} plugins, ${entries.length} files) · ${timer.elapsedMilliseconds} ms',
             ),
           );
         }
       }
 
+      final packStart = timer.elapsedMilliseconds;
       final meta = ZipPackageMeta(uploadedAt: DateTime.now().toUtc());
       final packed = await _zipCodec.packEntriesToBytes(
         entries: entries,
@@ -299,6 +312,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
       );
       _notify();
 
+      final packedMs = timer.elapsedMilliseconds;
       await _zipTransfer.uploadBytes(
         client: client,
         bytes: packed.bytes,
@@ -309,6 +323,7 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         remoteZip,
         forceRefresh: true,
       );
+      final networkMs = timer.elapsedMilliseconds - packedMs;
       await _syncStateStore.save(
         PackageVersionStore.antigravityPluginsKey,
         PackageSyncState(
@@ -329,8 +344,8 @@ class AntigravityPluginSyncService extends ChangeNotifier {
         pushedFiles: packed.fileCount,
         packageCount: selected.length,
         message: tr(
-          '已上传 ${selected.length} 个 Antigravity 插件与配置（共 ${packed.fileCount} 个文件，含配置 $configFiles 个，已过滤二进制/node_modules/凭据）→ $remoteZip',
-          'Uploaded ${selected.length} Antigravity plugins & config (${packed.fileCount} files, $configFiles config files; excluded binaries/node_modules/credentials) → $remoteZip',
+          '已上传 ${selected.length} 个 Antigravity 插件与配置（共 ${packed.fileCount} 个文件，含配置 $configFiles 个，已过滤二进制/node_modules/凭据）→ $remoteZip · $reason，扫描 $scanMs ms，打包 ${packedMs - packStart} ms，上传和查询远端信息 $networkMs ms（${packed.bytes.length} B）',
+          'Uploaded ${selected.length} Antigravity plugins & config (${packed.fileCount} files, $configFiles config files; excluded binaries/node_modules/credentials) → $remoteZip · $reason, scan $scanMs ms, pack ${packedMs - packStart} ms, upload and stat $networkMs ms (${packed.bytes.length} B)',
         ),
       );
     },

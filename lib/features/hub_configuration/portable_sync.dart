@@ -1,10 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import '../../common/app_locale.dart';
+import '../../webdav/package_sync_state_store.dart';
 import '../../webdav/webdav_config.dart';
 import '../../webdav/webdav_zip_paths.dart';
 import '../../webdav/webdav_zip_transfer.dart';
+import '../../webdav/zip_directory_codec.dart';
 import '../codex_tweaks/codex_tweaks_sync.dart';
 import 'client_resources.dart';
 import 'hub_configuration_result.dart';
@@ -17,6 +20,7 @@ class PortableSync {
     required this.capture,
     required this.restore,
     this.tweaks,
+    this.syncStates,
     this.hasCodex = TraySettings.installed,
     this.readAppearance = TraySettings.readAppearance,
     this.writeAppearance = TraySettings.writeAppearance,
@@ -27,6 +31,7 @@ class PortableSync {
   final Future<Map<String, dynamic>> Function() capture;
   final Future<void> Function(Map data) restore;
   final CodexTweaksSync? tweaks;
+  final PackageSyncStateStore? syncStates;
   final Future<bool> Function() hasCodex;
   final Future<Map?> Function() readAppearance;
   final Future<void> Function(Map data) writeAppearance;
@@ -41,10 +46,67 @@ class PortableSync {
     if (!config.enabled || client == null) return base;
     final root = WebDavZipPaths.remoteRoot(config);
     final notes = [base.message];
+    final scope = PackageSyncStateStore.scopeFor(config);
+    final clock = Stopwatch()..start();
+    Map<String, RemoteFileStat> index = const {};
+    if (upload && syncStates != null) {
+      try {
+        index = await transfer.listRemoteDir(
+          client: client,
+          dir: root,
+          forceRefresh: true,
+        );
+      } catch (_) {
+        // Directory metadata is optional. Fall back to normal content checks.
+      }
+    }
+    final indexMs = clock.elapsedMilliseconds;
+    var hits = 0;
+    String? strongTag(RemoteFileStat? stat) {
+      final tag = stat?.eTag?.trim();
+      if (tag == null ||
+          tag.length < 3 ||
+          !tag.startsWith('"') ||
+          !tag.endsWith('"')) {
+        return null;
+      }
+      return tag;
+    }
+
+    bool unchanged(String name, String hash) {
+      final saved = syncStates?.get('portable/$name');
+      final tag = strongTag(index[name]);
+      if (tag == null ||
+          saved?.configScope != scope ||
+          saved?.lastUploadedHash != hash ||
+          saved?.remoteFingerprint != tag) {
+        return false;
+      }
+      hits++;
+      return true;
+    }
+
+    Future<void> remember(
+      String name,
+      String hash,
+      RemoteFileStat? stat,
+    ) async {
+      final tag = strongTag(stat);
+      if (tag == null || syncStates == null) return;
+      await syncStates!.save(
+        'portable/$name',
+        PackageSyncState(
+          configScope: scope,
+          lastUploadedHash: hash,
+          remoteFingerprint: tag,
+        ),
+      );
+    }
+
     var failed = false, done = 0, files = 0;
     Future<Uint8List?> get(String name) =>
         transfer.downloadBytes(client: client, remotePath: '$root/$name');
-    Future<void> put(String name, Uint8List bytes) async {
+    Future<void> put(String name, Uint8List bytes, String hash) async {
       final remotePath = '$root/$name';
       await transfer.uploadBytes(
         client: client,
@@ -57,16 +119,18 @@ class PortableSync {
         forceRefresh: true,
       );
       final remoteSize = stat?.size;
-      if (remoteSize != null && (remoteSize > 0 || bytes.isEmpty)) {
-        if (remoteSize != bytes.length) {
-          throw const FormatException('Readback mismatch');
-        }
-        return;
+      if (remoteSize != null && remoteSize > 0 && remoteSize != bytes.length) {
+        throw const FormatException('Readback mismatch');
       }
-      if (bytes.length <= 2 * 1024 * 1024) {
+      // A matching size alone cannot establish a cached content identity.
+      final cacheable = syncStates != null && strongTag(stat) != null;
+      if (cacheable ||
+          ((remoteSize == null || remoteSize == 0) &&
+              bytes.length <= 2 * 1024 * 1024)) {
         if (!listEquals(bytes, await get(name))) {
           throw const FormatException('Readback mismatch');
         }
+        await remember(name, hash, stat);
       }
     }
 
@@ -79,12 +143,15 @@ class PortableSync {
     }
 
     Future<void> part(String label, Future<int?> Function() work) async {
+      final timer = Stopwatch()..start();
       try {
         final count = await work();
         if (count == null) return;
         done++;
         files += count;
-        notes.add('$label ✓ ($count)');
+        final elapsed = upload ? ' · ${timer.elapsedMilliseconds} ms' : '';
+        final status = upload && count == 0 ? tr('无变化', 'unchanged') : '$count';
+        notes.add('$label ✓ ($status)$elapsed');
       } catch (e) {
         failed = true;
         notes.add('$label × (${formatError(e)})');
@@ -104,17 +171,26 @@ class PortableSync {
       return json;
     }
 
-    Future<void> write(String name, Map data) =>
-        put(name, utf8.encode(jsonEncode({...data, 'schema': 1})));
+    Future<bool> write(String name, Map data) async {
+      final bytes = utf8.encode(jsonEncode({...data, 'schema': 1}));
+      final hash = sha256.convert(bytes).toString();
+      if (unchanged(name, hash)) return false;
+      await put(name, bytes, hash);
+      return true;
+    }
 
-    await part(tr('Hub 偏好', 'Hub preferences'), () async {
+    final preferences = part(tr('Hub 偏好', 'Hub preferences'), () async {
       const path = 'hub-preferences-v1.json';
       if (upload) {
         final data = await capture();
-        await write(path, {'ui': data['ui']});
+        var written = await write(path, {'ui': data['ui']});
         if (base.catalogOk && (data['servers'] as Map).isNotEmpty) {
-          await write('mcp-options-v1.json', {'servers': data['servers']});
+          final options = await write('mcp-options-v1.json', {
+            'servers': data['servers'],
+          });
+          written = written || options;
         }
+        return written ? 1 : 0;
       } else {
         final data = await read(path);
         final options = base.catalogOk
@@ -125,19 +201,30 @@ class PortableSync {
       }
       return 1;
     });
-    await part(tr('客户端资源', 'Client resources'), () async {
+    if (!upload) await preferences;
+    final resources = part(tr('客户端资源', 'Client resources'), () async {
       const path = 'client-resources-v1.zip';
       if (upload) {
         final local = await clients.collect();
         if (local.isEmpty) return null;
+        final hash = await const ZipDirectoryCodec().computeEntriesHash([
+          for (final e in local.entries)
+            ZipSourceEntry(relativePath: e.key, bytes: e.value),
+        ]);
+        if (unchanged(path, hash)) return 0;
         final previous = await get(path);
         final packed = await clients.packAsync(local, previous);
-        if (!listEquals(previous, packed)) await put(path, packed);
+        if (listEquals(previous, packed)) {
+          await remember(path, hash, index[path]);
+          return 0;
+        }
+        await put(path, packed, hash);
         return local.length;
       }
       final bytes = await get(path);
       return bytes == null ? null : clients.restore(bytes);
     });
+    await Future.wait([preferences, resources]);
     if (tweaks != null) {
       if (!await hasCodex()) {
         notes.add(
@@ -148,10 +235,12 @@ class PortableSync {
           final packages = await tweaks!.discover(
             remoteConfig: upload ? null : config,
           );
-          for (final sync in packages) {
+          Future<void> syncOne(CodexTweaksSync sync) async {
             await part('Codex Tweaks · ${sync.id}', () async {
               final local = await sync.local();
               if (upload && local == null) return null;
+              final name = 'codex-tweaks-${sync.id}.zip';
+              if (upload && unchanged(name, local!.fingerprint)) return 0;
               final remote = await sync.remote(config);
               if (!upload && remote == null) {
                 if (sync.id != 'ct-ken') throw const CodexSyncConflict();
@@ -159,13 +248,40 @@ class PortableSync {
               }
               if (local?.fingerprint != remote?.fingerprint) {
                 if (upload) {
-                  await sync.upload(config, local!, remote?.fingerprint);
+                  RemoteFileStat? written;
+                  await sync.upload(
+                    config,
+                    local!,
+                    remote?.fingerprint,
+                    beforeReadback: syncStates == null
+                        ? null
+                        : () async {
+                            try {
+                              written = await transfer.readRemoteStat(
+                                client: client,
+                                remotePath: '$root/$name',
+                                forceRefresh: true,
+                              );
+                            } catch (_) {
+                              // Still verify the ZIP even without a usable ETag.
+                            }
+                          },
+                  );
+                  await remember(name, local.fingerprint, written);
                 } else {
                   await sync.apply(remote!, local?.fingerprint);
                 }
+              } else if (upload) {
+                await remember(name, local!.fingerprint, index[name]);
+                return 0;
               }
               return (upload ? local! : remote!).count;
             });
+          }
+
+          final width = upload ? 3 : 1;
+          for (var i = 0; i < packages.length; i += width) {
+            await Future.wait(packages.skip(i).take(width).map(syncOne));
           }
         } catch (e) {
           failed = true;
@@ -219,6 +335,14 @@ class PortableSync {
           return null;
         });
       }
+    }
+    if (upload) {
+      notes.add(
+        tr(
+          '远端索引 $indexMs ms，跳过 $hits 项，附加同步 ${clock.elapsedMilliseconds} ms',
+          'Index $indexMs ms, $hits skipped, portable sync ${clock.elapsedMilliseconds} ms',
+        ),
+      );
     }
     final ok = base.ok && !failed;
     return HubConfigurationResult(

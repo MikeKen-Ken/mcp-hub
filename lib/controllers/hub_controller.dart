@@ -163,6 +163,7 @@ class HubController extends ChangeNotifier {
       skillSync: skillSync,
       antigravityPlugins: antigravityPlugins,
       portable: (upload, base) => HubPortableSyncCoordinator(
+        syncStates: _packageSyncStates,
         zipTransfer: _zipTransfer,
         autoConfigBackup: autoConfigBackup,
         antigravityPlugins: antigravityPlugins,

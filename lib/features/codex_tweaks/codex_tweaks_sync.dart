@@ -236,8 +236,9 @@ class CodexTweaksSync {
   Future<void> upload(
     WebDavConfig config,
     CodexPackage source,
-    String? expectedRemote,
-  ) async {
+    String? expectedRemote, {
+    Future<void> Function()? beforeReadback,
+  }) async {
     if ((await remote(config))?.fingerprint != expectedRemote ||
         (await local())?.fingerprint != source.fingerprint) {
       throw const CodexSyncConflict();
@@ -247,6 +248,7 @@ class CodexTweaksSync {
       bytes: source.zip(),
       remotePath: _path(config),
     );
+    await beforeReadback?.call();
     if ((await remote(config))?.fingerprint != source.fingerprint) {
       throw const FormatException('Upload readback mismatch');
     }

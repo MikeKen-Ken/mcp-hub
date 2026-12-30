@@ -32,10 +32,12 @@ class MemorySync extends CodexTweaksSync {
   Future<void> upload(
     WebDavConfig config,
     CodexPackage source,
-    String? expectedRemote,
-  ) async {
+    String? expectedRemote, {
+    Future<void> Function()? beforeReadback,
+  }) async {
     uploads++;
     cloud = source;
+    await beforeReadback?.call();
   }
 
   @override

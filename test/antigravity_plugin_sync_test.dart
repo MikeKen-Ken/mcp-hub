@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart' show ZipDecoder;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mcp_hub/features/antigravity_plugins/antigravity_plugins.dart';
 import 'package:mcp_hub/features/sync_status/sync_status.dart';
@@ -73,6 +74,15 @@ class _InMemoryZipTransfer extends WebDavZipTransfer {
 }
 
 void main() {
+  test('exclude migrated caches and SQLite sidecars, keep user backups', () {
+    bool excluded(String name) => AntigravityConfigSync.isPluginDataExcluded(
+      ['plugin', 'data', name], isDirectory: false,
+    );
+    for (final suffix in ['json.migrated.bak', 'sqlite-wal', 'sqlite-shm', 'sqlite-journal']) {
+      expect(excluded('events-CACHE.$suffix'), isTrue);
+    }
+    expect(excluded('settings.json.migrated.bak'), isFalse);
+  });
   const configured = WebDavConfig(
     enabled: true,
     serverUrl: 'https://dav.example.com/',
@@ -354,8 +364,37 @@ void main() {
     await serviceA.initialize();
     expect(serviceA.hasLocalConfig, isTrue);
 
+    final pluginData = p.join(aLayout.pluginDataDir, 'agy-powertools');
+    final transient = [
+      'db-events-cache.json.migrated.bak',
+      'events-cache.json.bak',
+      'events-cache.json.bak.1',
+      'data.sqlite-wal',
+      'other.db-shm',
+      'quota-snapshots.json.migrated.bak',
+    ];
+    for (final name in transient) {
+      File(p.join(pluginData, name)).writeAsStringSync('v1');
+    }
+    final userBackup = File(p.join(pluginData, 'settings.json.bak'))
+      ..writeAsStringSync('v1');
     final pushRes = await serviceA.pushToWebDav();
     expect(pushRes.ok, isTrue, reason: pushRes.message);
+    final zip = transfer.remoteFiles.values.single;
+    final names = ZipDecoder().decodeBytes(zip).files
+        .map((file) => p.posix.basename(file.name)).toSet();
+    expect(names, contains('settings.json.bak'));
+    for (final name in transient) {
+      expect(names, isNot(contains(name)));
+      File(p.join(pluginData, name)).writeAsStringSync('v2');
+    }
+    final repeat = await serviceA.pushToWebDav();
+    expect(repeat.ok, isTrue, reason: repeat.message);
+    expect(transfer.remoteFiles.values.single, same(zip));
+    userBackup.writeAsStringSync('v2');
+    final changed = await serviceA.pushToWebDav();
+    expect(changed.ok, isTrue, reason: changed.message);
+    expect(transfer.remoteFiles.values.single, isNot(same(zip)));
 
     final bPlugins = Directory(p.join(temp.path, 'b_plugins'))..createSync();
     final bCache = Directory(p.join(temp.path, 'b_cache'))..createSync();

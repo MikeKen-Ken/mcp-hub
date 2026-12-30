@@ -123,6 +123,13 @@ abstract final class AntigravityConfigSync {
     '-snapshots.json',
   ];
 
+  // Match only derivatives of excluded local data. Keep user settings backups.
+  static final _localDataArtifacts = RegExp(
+    r'(?:-(?:cache|snapshots)\.json(?:\.migrated)?\.bak(?:\.\d+)?'
+    r'|\.(?:sqlite|db)-(?:wal|shm|journal))$',
+    caseSensitive: false,
+  );
+
   static bool isSidecarExcluded(
     List<String> relativeSegments, {
     required bool isDirectory,
@@ -137,13 +144,20 @@ abstract final class AntigravityConfigSync {
   static bool isPluginDataExcluded(
     List<String> relativeSegments, {
     required bool isDirectory,
-  }) => _isExcluded(
-    relativeSegments,
-    isDirectory: isDirectory,
-    excludedDirs: _pluginDataExcludedDirs,
-    excludedFileNames: _pluginDataExcludedFileNames,
-    excludedSuffixes: _pluginDataExcludedSuffixes,
-  );
+  }) {
+    if (!isDirectory &&
+        relativeSegments.isNotEmpty &&
+        _localDataArtifacts.hasMatch(relativeSegments.last)) {
+      return true;
+    }
+    return _isExcluded(
+      relativeSegments,
+      isDirectory: isDirectory,
+      excludedDirs: _pluginDataExcludedDirs,
+      excludedFileNames: _pluginDataExcludedFileNames,
+      excludedSuffixes: _pluginDataExcludedSuffixes,
+    );
+  }
 
   static bool _isExcluded(
     List<String> relativeSegments, {

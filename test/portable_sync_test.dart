@@ -16,6 +16,7 @@ import 'package:mcp_hub/features/hub_configuration/portable_settings.dart';
 import 'package:mcp_hub/features/hub_configuration/hub_configuration_result.dart';
 import 'package:mcp_hub/models/mcp_server_entry.dart';
 import 'package:mcp_hub/models/mcp_transport.dart';
+import 'package:mcp_hub/webdav/package_sync_state_store.dart';
 import 'package:mcp_hub/webdav/webdav_config.dart';
 import 'package:mcp_hub/webdav/catalog_sync_mapper.dart';
 import 'package:mcp_hub/webdav/webdav_zip_transfer.dart';
@@ -115,8 +116,13 @@ void main() {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
       final cloud = <String, Uint8List>{};
+      final requests = <String>[];
+      final versions = <String, int>{};
+      var strong = true;
+      final states = PackageSyncStateStore();
       server.listen((r) async {
         final key = p.posix.basename(r.uri.path);
+        requests.add('${r.method} $key');
         final res = r.response;
         switch (r.method) {
           case 'OPTIONS':
@@ -127,7 +133,7 @@ void main() {
             res.write('<d:multistatus xmlns:d="DAV:">');
             for (final name in ['', ...cloud.keys]) {
               res.write(
-                '<d:response><d:href>/AgentHub/$name</d:href><d:propstat><d:prop><d:displayname>$name</d:displayname><d:resourcetype>${name.isEmpty ? "<d:collection/>" : ""}</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>',
+                '<d:response><d:href>/AgentHub/$name</d:href><d:propstat><d:prop><d:displayname>$name</d:displayname><d:getetag>${strong ? "" : "W/"}"v${versions[name]}"</d:getetag><d:resourcetype>${name.isEmpty ? "<d:collection/>" : ""}</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>',
               );
             }
             res.write('</d:multistatus>');
@@ -145,6 +151,7 @@ void main() {
               data.add(chunk);
             }
             cloud[key] = data.takeBytes();
+            versions[key] = (versions[key] ?? 0) + 1;
             res.statusCode = 201;
           default:
             res.statusCode = 405;
@@ -248,6 +255,7 @@ void main() {
           '$name/commands': p.join(home, name, 'commands'),
       }, Directory(p.join(home, 'backup')));
       PortableSync machine(String home) => PortableSync(
+        syncStates: states,
         transfer: WebDavZipTransfer(),
         clients: files(home),
         capture: () async => {
@@ -293,6 +301,40 @@ void main() {
       expect(cloud.length, 8);
       expect(cloud.keys, isNot(contains('codex-tweaks-unrelated.zip')));
       expect(uploaded.message, contains('ct-ken-next'));
+      Future<void> repeatUpload({int? pushed}) async {
+        requests.clear();
+        final result = await machine(a).run(cfg, true, base);
+        expect(result.ok, isTrue, reason: result.message);
+        if (pushed != null) expect(result.pushedFiles, pushed);
+      }
+
+      await states.load();
+      await repeatUpload(pushed: 0);
+      expect(requests.where((s) => s.startsWith('PROPFIND')), hasLength(1));
+      expect(
+        requests.where((s) => s.startsWith('GET ') || s.startsWith('PUT ')),
+        isEmpty,
+      );
+      const clientZip = 'client-resources-v1.zip';
+      versions[clientZip] = 10;
+      await repeatUpload();
+      expect(requests.where((s) => s.startsWith('GET ')), ['GET $clientZip']);
+      expect(requests.where((s) => s.startsWith('PUT ')), isEmpty);
+      cloud.remove(clientZip);
+      await repeatUpload(pushed: 2);
+      expect(requests.where((s) => s.startsWith('PUT ')), ['PUT $clientZip']);
+      final sourceJs = p.join(sourceTweak.target.path, 'src', 'index.js');
+      await put(sourceJs, 'updated');
+      await repeatUpload(pushed: 4);
+      expect(requests.where((s) => s.startsWith('PUT ')), [
+        'PUT codex-tweaks-ct-ken.zip',
+      ]);
+      await put(sourceJs, 'ok');
+      strong = false;
+      await repeatUpload();
+      expect(requests, contains('GET $clientZip'));
+      expect(requests, contains('GET codex-tweaks-ct-ken-cloud.zip'));
+      strong = true;
       final text = cloud.entries
           .where((e) => e.key.endsWith('.json'))
           .map((e) => utf8.decode(e.value))
