@@ -228,6 +228,7 @@ class AppUpdateService {
         'data/app.so',
         'flutter_windows.dll',
         'CodexTray-$version/CodexTweaks.Windows.exe',
+        'CodexTray-$version/CodexTweaks.Windows.dll',
         'CodexTray-$version/codex-tweaks-backend.exe',
       ]) {
         final required = File(p.join(source.path, rel));

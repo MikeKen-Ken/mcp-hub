@@ -23,5 +23,5 @@ runs:
         $src = Join-Path $env:GITHUB_WORKSPACE 'tray-source'
         git -C $src apply "$env:GITHUB_ACTION_PATH/tray.patch"
         if ($LASTEXITCODE) { throw 'Tray patch does not match pinned sources' }
-        & "$src/scripts/build-windows.ps1" -Version 3.5.13 -RuntimeIdentifiers win-x64
+        & "$src/scripts/build-windows.ps1" -Version 3.5.13 -BuildNumber 2 -RuntimeIdentifiers win-x64
         & "$env:GITHUB_ACTION_PATH/bundle.ps1" -Source $src -Release "$env:GITHUB_WORKSPACE/build/windows/x64/runner/Release"

@@ -15,6 +15,28 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  test('same version repair detects a different tray build', () async {
+    final root = await Directory.systemTemp.createTemp('agy-tmp-tray-repair-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = Directory(p.join(root.path, 'source'));
+    final installed = Directory(p.join(root.path, 'installed'));
+    const tray = 'CodexTray-0.1.80';
+    for (final dir in [source, installed]) {
+      await Directory(p.join(dir.path, tray)).create(recursive: true);
+      await File(p.join(dir.path, 'mcp_hub.exe')).writeAsString('0.1.80');
+      await File(
+        p.join(dir.path, tray, 'CodexTweaks.Windows.exe'),
+      ).writeAsString('3.5.13');
+    }
+    File dll(Directory d) =>
+        File(p.join(d.path, tray, 'CodexTweaks.Windows.dll'));
+    await dll(source).writeAsString('build 2');
+    await dll(installed).writeAsString('build 1');
+    expect(await AppUpdateInstaller.matchesPayload(source, installed), isFalse);
+    await dll(source).copy(dll(installed).path);
+    expect(await AppUpdateInstaller.matchesPayload(source, installed), isTrue);
+  });
+
   group('VersionCompare', () {
     test('解析 v 前缀与 build 号', () {
       expect(VersionCompare.parse('v1.2.3'), [1, 2, 3]);
@@ -549,6 +571,9 @@ void main() {
         p.join(installDir.path, 'CodexTray-1.0.0', 'CodexTweaks.Windows.exe'),
       )..createSync(recursive: true)
         ..writeAsStringSync('tray');
+      final trayDll = File(
+        p.join(installDir.path, 'CodexTray-1.0.0', 'CodexTweaks.Windows.dll'),
+      )..writeAsStringSync('tray-ui');
       final trayBackend = File(
         p.join(installDir.path, 'CodexTray-1.0.0', 'codex-tweaks-backend.exe'),
       )..writeAsStringSync('backend');
@@ -561,6 +586,7 @@ void main() {
         ..addFile(ArchiveFile.bytes('data/app.so', dataSo.readAsBytesSync()))
         ..addFile(ArchiveFile.bytes('flutter_windows.dll', flutterDll.readAsBytesSync()))
         ..addFile(ArchiveFile.bytes('CodexTray-1.0.0/CodexTweaks.Windows.exe', trayExe.readAsBytesSync()))
+        ..addFile(ArchiveFile.bytes('CodexTray-1.0.0/CodexTweaks.Windows.dll', trayDll.readAsBytesSync()))
         ..addFile(ArchiveFile.bytes('CodexTray-1.0.0/codex-tweaks-backend.exe', trayBackend.readAsBytesSync()));
       final zipBytes = ZipEncoder().encodeBytes(archive);
       final zipDigest = sha256.convert(zipBytes).toString();

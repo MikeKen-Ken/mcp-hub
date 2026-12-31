@@ -56,3 +56,404 @@ diff --git a/windows/CodexTweaks.Windows/Program.cs b/windows/CodexTweaks.Window
                  var activationArguments = currentInstance.GetActivatedEventArgs();
                  Task.Run(async () =>
                          await mainInstance.RedirectActivationToAsync(activationArguments))
+diff --git a/Skills/develop-codex-tweaks-package/SKILL.md b/Skills/develop-codex-tweaks-package/SKILL.md
+index 0ebabe7afff6477b7ad723de3c42e16ca803f1db..33d497a9dc04eae5b193273c84bc7f70d0c0d132 100644
+GIT binary patch
+delta 136
+zcmdm9(o(qLtjuHwS<w)e)a0DRqEv;1g4Cki%;MtA{Jdhly!@2Z1ck(6g@o$b1ckKx
+zA_YI7h(bYPa&}^RYO$Vze{N=pLP<udLQZOWVsfQILQ!gBaef|9ZDwjt%H-{G&6}O%
+bA24o?Q4|vsL71$N0=6x&By)3_`9UTC%!@Nw
+
+delta 593
+zcmXYt!EVz)5QYUp9QpttAu2|>aB-sazyZ!&DHk4~ll3HCYVU^KwT-#NpcdLv1X3CV
+zw7{tny_8Coh)@d%apomb*@hFZz&MFd>(TuCfBUUH7`vn2SHlIEe+@%uwQAgg#-Gn8
+z#mm>#&Zlx?{5Rh$pC453){5Ql)#kIa{BgDOvD|o7ogP%9eIEWh-7da<DYv$&lVSN`
+zuXy^lSl=(U*Ev#-j>;E@)$U>OZFH7DX$*f{zcOgTN}o(5t(98YmeM}8X4NYoEkvk%
+zblPNI{bvK6DoDt5(8&m-0v8Zq>;i4%Bc5pmzQj=XJm4Tiv31bl4G>xhLyll+k`I^K
+z?KX%24T^yy1N5*TqMF5Z7t$buW#*_G6_HQ=^s+QS2cZ@if+4G8Bgg_8g4mMZT4=&;
+z4N5ymjpUvLdol51Es?=v5dd14<a;ve8=VkzV<ns%XoaD4S!<HNhh>a-E<>`JbrgBr
+z?ow@5J>UqpSr1qScF>Xs+RR{@mP{hW6oYjzV}y=hWx?sG9>y~@-aS@D%1I{fqgcgW
+z{lMYf#rqd$l*i-6$+??wr`}<Yd<z+N38Czg$V5m@D~#;dLIX@B_s{*$<8Q8AzI35J
+KAOE`X^Zb7ex%QX<
+
+diff --git a/app/Sources/AppModel.swift b/app/Sources/AppModel.swift
+index 600e515..e655b41 100644
+--- a/app/Sources/AppModel.swift
++++ b/app/Sources/AppModel.swift
+@@ -236,10 +236,7 @@ final class AppModel: ObservableObject {
+         let alert = NSAlert()
+         alert.alertStyle = .critical
+         alert.messageText = text(.packagesNodeAuthorizationTitle)
+-        alert.informativeText = [
+-            text(.packagesNodeAuthorizationWarning),
+-            text(.packagesNodeAuthorizationReason) + "：\n" + node.reason,
+-        ].joined(separator: "\n\n")
++        alert.informativeText = text(.packagesNodeAuthorizationWarning)
+         let allowButton = alert.addButton(withTitle: text(.packagesNodeAuthorizationAllow))
+         let cancelButton = alert.addButton(withTitle: text(.packagesNodeAuthorizationCancel))
+         allowButton.keyEquivalent = ""
+diff --git a/app/Sources/GeneratedPresentationContract.swift b/app/Sources/GeneratedPresentationContract.swift
+index e757b6e..474984a 100644
+--- a/app/Sources/GeneratedPresentationContract.swift
++++ b/app/Sources/GeneratedPresentationContract.swift
+@@ -183,7 +183,6 @@ enum PresentationTextKey: String, CaseIterable, Sendable {
+     case packagesNoMatchTitle = "packages.noMatchTitle"
+     case packagesNodeAuthorizationAllow = "packages.nodeAuthorizationAllow"
+     case packagesNodeAuthorizationCancel = "packages.nodeAuthorizationCancel"
+-    case packagesNodeAuthorizationReason = "packages.nodeAuthorizationReason"
+     case packagesNodeAuthorizationTitle = "packages.nodeAuthorizationTitle"
+     case packagesNodeAuthorizationWarning = "packages.nodeAuthorizationWarning"
+     case packagesNodeAutomaticWarning = "packages.nodeAutomaticWarning"
+@@ -522,7 +521,7 @@ enum GeneratedPresentationDefaults {
+         .packagesDetailDependencyUpdate: "The current build is still running. Dependencies or build configuration must be synchronized manually.",
+         .packagesDetailExporting: "Preparing the package source as a reinstallable ZIP.",
+         .packagesDetailLastBuilt: "Last built: {date}",
+-        .packagesDetailNodeAuthorizationRequired: "The entire package is blocked. Review the author's description and authorize this version before it can run.",
++        .packagesDetailNodeAuthorizationRequired: "The entire package is blocked. Authorize this version before it can run.",
+         .packagesDetailPinnedChanged: "The remote tag or release now points to a different commit. Normal updates are blocked to prevent silent replacement.",
+         .packagesDetailRemoteAvailable: "{reference} was updated to {commit}. Select it to download and build.",
+         .packagesDetailSourceChanged: "The current build is still running. New source has not been activated.",
+@@ -567,9 +566,8 @@ enum GeneratedPresentationDefaults {
+         .packagesNoMatchTitle: "No matching packages",
+         .packagesNodeAuthorizationAllow: "Allow this version",
+         .packagesNodeAuthorizationCancel: "Cancel",
+-        .packagesNodeAuthorizationReason: "Author's description",
+         .packagesNodeAuthorizationTitle: "Allow this package to run Node code?",
+-        .packagesNodeAuthorizationWarning: "Node code runs as your current user. It can read and change files, access the network, start processes, and may run npm scripts while installing dependencies. Allow it only if you trust the author and the purpose described below.",
++        .packagesNodeAuthorizationWarning: "Node code runs as your current user. It can read and change files, access the network, start processes, and may run npm scripts while installing dependencies. Allow it only if you trust the author.",
+         .packagesNodeAutomaticWarning: "When enabled, every active Node package that has not been authorized individually can immediately run local code as your user, with full file, network, process, and npm install-script access. This setting is not saved and turns off when the app restarts.",
+         .packagesNodeAutomaticWarningAllow: "Allow for this session",
+         .packagesNodeAutomaticWarningTitle: "Run unknown Node packages automatically?",
+diff --git a/app/Sources/MainWindowView.swift b/app/Sources/MainWindowView.swift
+index d5899bd..782294d 100644
+--- a/app/Sources/MainWindowView.swift
++++ b/app/Sources/MainWindowView.swift
+@@ -415,12 +415,6 @@ private struct TweakPackagesView: View {
+ 
+             VStack(alignment: .leading, spacing: 6) {
+                 packageIdentity(package)
+-                if let node = package.node {
+-                    Label(node.reason, systemImage: "terminal")
+-                        .font(.caption)
+-                        .foregroundStyle(.secondary)
+-                        .fixedSize(horizontal: false, vertical: true)
+-                }
+                 if let detail = packageStatusDetail(package) {
+                     Text(detail)
+                         .font(.caption)
+diff --git a/backend/internal/core/presentation.go b/backend/internal/core/presentation.go
+index 6ee8ce0..4655f70 100644
+--- a/backend/internal/core/presentation.go
++++ b/backend/internal/core/presentation.go
+@@ -317,8 +317,7 @@ func presentationTextZhCN() map[string]string {
+ 		"packages.developerAllowUnknownNode":          "自动执行未知 Node 包（仅本次运行）",
+ 		"packages.developerAllowUnknownNodeDetail":    "仅在开发者模式中可用；软件重启后始终恢复关闭。",
+ 		"packages.nodeAuthorizationTitle":             "允许此功能包执行 Node 代码？",
+-		"packages.nodeAuthorizationWarning":           "Node 代码将以你的当前用户身份运行，可读取和修改文件、访问网络、启动进程，并可能在安装依赖时执行 npm 脚本。仅在信任作者和下方用途说明时允许。",
+-		"packages.nodeAuthorizationReason":            "作者说明",
++		"packages.nodeAuthorizationWarning":           "Node 代码将以你的当前用户身份运行，可读取和修改文件、访问网络、启动进程，并可能在安装依赖时执行 npm 脚本。仅在信任作者时允许。",
+ 		"packages.nodeAuthorizationAllow":             "允许当前版本",
+ 		"packages.nodeAuthorizationCancel":            "取消",
+ 		"packages.nodeAutomaticWarningTitle":          "自动执行未知 Node 包？",
+@@ -420,7 +419,7 @@ func presentationTextZhCN() map[string]string {
+ 		"packages.status.dependencyChanged":           "依赖或配置更新",
+ 		"packages.status.sourceChanged":               "源码有更新",
+ 		"packages.status.compilerChanged":             "编译器有更新",
+-		"packages.detail.nodeAuthorizationRequired":   "整个功能包已被阻止；查看作者说明并授权当前版本后才会运行。",
++		"packages.detail.nodeAuthorizationRequired":   "授权当前版本后，功能包才能运行。",
+ 		"packages.detail.remoteAvailable":             "{reference} 已更新到 {commit}，点击后下载并编译。",
+ 		"packages.detail.pinnedChanged":               "远端固定 Tag/Release 指向了新的 commit；为避免静默替换，已阻止普通更新。",
+ 		"packages.detail.dependencyIssues":            "有 {count} 个依赖问题，展开依赖详情可查看具体状态。",
+diff --git a/backend/internal/core/presentation_text_translations.go b/backend/internal/core/presentation_text_translations.go
+index 4020871..38b8244 100644
+--- a/backend/internal/core/presentation_text_translations.go
++++ b/backend/internal/core/presentation_text_translations.go
+@@ -74,8 +74,7 @@ var presentationTextZhTWOverrides = map[string]string{
+ 	"packages.developerAllowUnknownNode":          "自動執行未知 Node 功能套件（僅限本次執行）",
+ 	"packages.developerAllowUnknownNodeDetail":    "僅能在開發者模式中使用；應用程式重新啟動後一律恢復關閉。",
+ 	"packages.nodeAuthorizationTitle":             "允許此功能套件執行 Node 程式碼？",
+-	"packages.nodeAuthorizationWarning":           "Node 程式碼會以目前的使用者身分執行，可讀取和修改檔案、存取網路、啟動處理程序，也可能在安裝相依套件時執行 npm 指令碼。只有在信任作者與下方用途說明時才允許。",
+-	"packages.nodeAuthorizationReason":            "作者說明",
++	"packages.nodeAuthorizationWarning":           "Node 程式碼會以目前的使用者身分執行，可讀取和修改檔案、存取網路、啟動處理程序，也可能在安裝相依套件時執行 npm 指令碼。只有在信任作者時才允許。",
+ 	"packages.nodeAuthorizationAllow":             "允許目前版本",
+ 	"packages.nodeAuthorizationCancel":            "取消",
+ 	"packages.nodeAutomaticWarningTitle":          "自動執行未知 Node 功能套件？",
+@@ -177,7 +176,7 @@ var presentationTextZhTWOverrides = map[string]string{
+ 	"packages.status.dependencyChanged":           "相依性或設定已更新",
+ 	"packages.status.sourceChanged":               "原始碼已更新",
+ 	"packages.status.compilerChanged":             "編譯器已更新",
+-	"packages.detail.nodeAuthorizationRequired":   "整個功能套件已被封鎖；檢視作者說明並授權目前版本後才會執行。",
++	"packages.detail.nodeAuthorizationRequired":   "授權目前版本後，功能套件才能執行。",
+ 	"packages.detail.remoteAvailable":             "{reference} 已更新至 {commit}，按一下後下載並建置。",
+ 	"packages.detail.pinnedChanged":               "遠端固定 Tag/Release 指向了新的 commit；為避免無聲替換，已封鎖一般更新。",
+ 	"packages.detail.dependencyIssues":            "有 {count} 個相依性問題，展開相依性詳細資料可檢視具體狀態。",
+@@ -381,8 +380,7 @@ var presentationTextENOverrides = map[string]string{
+ 	"packages.developerAllowUnknownNode":          "Run unknown Node packages automatically (this session only)",
+ 	"packages.developerAllowUnknownNodeDetail":    "Available only in developer mode and always turns off when the app restarts.",
+ 	"packages.nodeAuthorizationTitle":             "Allow this package to run Node code?",
+-	"packages.nodeAuthorizationWarning":           "Node code runs as your current user. It can read and change files, access the network, start processes, and may run npm scripts while installing dependencies. Allow it only if you trust the author and the purpose described below.",
+-	"packages.nodeAuthorizationReason":            "Author's description",
++	"packages.nodeAuthorizationWarning":           "Node code runs as your current user. It can read and change files, access the network, start processes, and may run npm scripts while installing dependencies. Allow it only if you trust the author.",
+ 	"packages.nodeAuthorizationAllow":             "Allow this version",
+ 	"packages.nodeAuthorizationCancel":            "Cancel",
+ 	"packages.nodeAutomaticWarningTitle":          "Run unknown Node packages automatically?",
+@@ -484,7 +482,7 @@ var presentationTextENOverrides = map[string]string{
+ 	"packages.status.dependencyChanged":           "Dependency or configuration changed",
+ 	"packages.status.sourceChanged":               "Source changed",
+ 	"packages.status.compilerChanged":             "Compiler changed",
+-	"packages.detail.nodeAuthorizationRequired":   "The entire package is blocked. Review the author's description and authorize this version before it can run.",
++	"packages.detail.nodeAuthorizationRequired":   "The entire package is blocked. Authorize this version before it can run.",
+ 	"packages.detail.remoteAvailable":             "{reference} was updated to {commit}. Select it to download and build.",
+ 	"packages.detail.pinnedChanged":               "The remote tag or release now points to a different commit. Normal updates are blocked to prevent silent replacement.",
+ 	"packages.detail.dependencyIssues":            "There are {count} dependency issues. Expand the dependency details to see each status.",
+@@ -688,8 +686,7 @@ var presentationTextJAOverrides = map[string]string{
+ 	"packages.developerAllowUnknownNode":          "不明な Node パッケージを自動実行（このセッションのみ）",
+ 	"packages.developerAllowUnknownNodeDetail":    "開発者モードでのみ利用でき、アプリを再起動すると必ず無効になります。",
+ 	"packages.nodeAuthorizationTitle":             "このパッケージに Node コードの実行を許可しますか？",
+-	"packages.nodeAuthorizationWarning":           "Node コードは現在のユーザー権限で実行されます。ファイルの読み書き、ネットワークアクセス、プロセスの起動が可能で、依存関係のインストール時に npm スクリプトを実行する場合もあります。作者と以下の用途説明を信頼できる場合にのみ許可してください。",
+-	"packages.nodeAuthorizationReason":            "作者の説明",
++	"packages.nodeAuthorizationWarning":           "Node コードは現在のユーザー権限で実行されます。ファイルの読み書き、ネットワークアクセス、プロセスの起動が可能で、依存関係のインストール時に npm スクリプトを実行する場合もあります。作者を信頼できる場合にのみ許可してください。",
+ 	"packages.nodeAuthorizationAllow":             "現在のバージョンを許可",
+ 	"packages.nodeAuthorizationCancel":            "キャンセル",
+ 	"packages.nodeAutomaticWarningTitle":          "不明な Node パッケージを自動実行しますか？",
+@@ -791,7 +788,7 @@ var presentationTextJAOverrides = map[string]string{
+ 	"packages.status.dependencyChanged":           "依存関係または設定が変更されました",
+ 	"packages.status.sourceChanged":               "ソースが変更されました",
+ 	"packages.status.compilerChanged":             "コンパイラーが変更されました",
+-	"packages.detail.nodeAuthorizationRequired":   "パッケージ全体がブロックされています。作者の説明を確認し、現在のバージョンを許可すると実行できます。",
++	"packages.detail.nodeAuthorizationRequired":   "パッケージ全体がブロックされています。現在のバージョンを許可すると実行できます。",
+ 	"packages.detail.remoteAvailable":             "{reference} が {commit} に更新されました。選択するとダウンロードしてビルドします。",
+ 	"packages.detail.pinnedChanged":               "リモートの固定 Tag または Release が別の commit を指すようになりました。意図しない置き換えを防ぐため、通常の更新はブロックされています。",
+ 	"packages.detail.dependencyIssues":            "依存関係に {count} 件の問題があります。依存関係の詳細を展開して状態を確認してください。",
+@@ -995,8 +992,7 @@ var presentationTextKOOverrides = map[string]string{
+ 	"packages.developerAllowUnknownNode":          "알 수 없는 Node 패키지 자동 실행(이번 세션만)",
+ 	"packages.developerAllowUnknownNodeDetail":    "개발자 모드에서만 사용할 수 있으며 앱을 다시 시작하면 항상 꺼집니다.",
+ 	"packages.nodeAuthorizationTitle":             "이 패키지의 Node 코드 실행을 허용할까요?",
+-	"packages.nodeAuthorizationWarning":           "Node 코드는 현재 사용자 권한으로 실행됩니다. 파일을 읽고 수정하거나 네트워크에 접근하고 프로세스를 시작할 수 있으며 종속성을 설치할 때 npm 스크립트를 실행할 수도 있습니다. 작성자와 아래의 용도 설명을 신뢰하는 경우에만 허용하세요.",
+-	"packages.nodeAuthorizationReason":            "작성자 설명",
++	"packages.nodeAuthorizationWarning":           "Node 코드는 현재 사용자 권한으로 실행됩니다. 파일을 읽고 수정하거나 네트워크에 접근하고 프로세스를 시작할 수 있으며 종속성을 설치할 때 npm 스크립트를 실행할 수도 있습니다. 작성자를 신뢰하는 경우에만 허용하세요.",
+ 	"packages.nodeAuthorizationAllow":             "현재 버전 허용",
+ 	"packages.nodeAuthorizationCancel":            "취소",
+ 	"packages.nodeAutomaticWarningTitle":          "알 수 없는 Node 패키지를 자동 실행할까요?",
+@@ -1098,7 +1094,7 @@ var presentationTextKOOverrides = map[string]string{
+ 	"packages.status.dependencyChanged":           "종속성 또는 설정 변경됨",
+ 	"packages.status.sourceChanged":               "소스 변경됨",
+ 	"packages.status.compilerChanged":             "컴파일러 변경됨",
+-	"packages.detail.nodeAuthorizationRequired":   "전체 패키지가 차단되었습니다. 작성자 설명을 확인하고 현재 버전을 승인해야 실행할 수 있습니다.",
++	"packages.detail.nodeAuthorizationRequired":   "전체 패키지가 차단되었습니다. 현재 버전을 승인해야 실행할 수 있습니다.",
+ 	"packages.detail.remoteAvailable":             "{reference}이(가) {commit}(으)로 업데이트되었습니다. 선택하면 다운로드하고 빌드합니다.",
+ 	"packages.detail.pinnedChanged":               "원격 고정 Tag 또는 Release가 다른 commit을 가리킵니다. 자동 교체를 방지하기 위해 일반 업데이트가 차단되었습니다.",
+ 	"packages.detail.dependencyIssues":            "종속성 문제가 {count}개 있습니다. 종속성 세부 정보를 펼쳐 각 상태를 확인하세요.",
+diff --git a/backend/internal/core/store.go b/backend/internal/core/store.go
+index 35c36e1..cd435de 100644
+--- a/backend/internal/core/store.go
++++ b/backend/internal/core/store.go
+@@ -263,8 +263,8 @@ func validateManifest(manifest *PackageManifest, packageDirectory string) error
+ 	}
+ 	if nodePermission != nil {
+ 		nodePermission.Reason = strings.TrimSpace(nodePermission.Reason)
+-		if utf8.RuneCountInString(nodePermission.Reason) < 1 || utf8.RuneCountInString(nodePermission.Reason) > 1000 {
+-			return errors.New("permissions.node.reason 必须为 1 到 1000 个字符。")
++		if utf8.RuneCountInString(nodePermission.Reason) > 1000 {
++			return errors.New("permissions.node.reason 不能超过 1000 个字符。")
+ 		}
+ 		for _, value := range nodePermission.Reason {
+ 			if unicode.Is(unicode.Cf, value) || unicode.IsControl(value) && value != '\n' && value != '\r' && value != '\t' {
+diff --git a/backend/internal/core/store_test.go b/backend/internal/core/store_test.go
+index 88fc2e0..d7c27e9 100644
+--- a/backend/internal/core/store_test.go
++++ b/backend/internal/core/store_test.go
+@@ -290,14 +290,14 @@ func TestStoreRejectsLegacyAndIncompleteNodeDeclarations(t *testing.T) {
+ 			needsNode: true,
+ 		},
+ 		{
+-			name: "blank Node reason",
++			name: "oversized legacy Node reason",
+ 			mutate: func(configuration map[string]any) {
+ 				configuration["entrypoints"].(map[string]any)["node"] = "src/node.js"
+ 				configuration["permissions"] = map[string]any{
+-					"node": map[string]any{"reason": "  "},
++					"node": map[string]any{"reason": strings.Repeat("字", 1001)},
+ 				}
+ 			},
+-			wantError: "reason 必须为 1 到 1000",
++			wantError: "reason 不能超过 1000",
+ 			needsNode: true,
+ 		},
+ 	}
+@@ -416,3 +416,24 @@ func activateTestBuild(t *testing.T, store *Store, pkg Package, javascript, css
+ 		t.Fatal(err)
+ 	}
+ }
++
++func TestNodeDeclarationWithoutReason(t *testing.T) {
++	store, _ := newTestStore(t)
++	dir := makeStorePackage(t, store, "without-reason", "without-reason", "1.0.0", 0, nil, "")
++	var m PackageManifest
++	if err := readJSON(filepath.Join(dir, "package.json"), &m); err != nil {
++		t.Fatal(err)
++	}
++	entry := "src/node.js"
++	m.CodexTweaks.Entrypoints.Node = &entry
++	if err := os.WriteFile(filepath.Join(dir, "src", "node.js"), []byte("export function activate() {}"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := validateManifest(&m, dir); err == nil {
++		t.Fatal("missing permissions.node accepted")
++	}
++	m.CodexTweaks.Permissions.Node = &PackageNodePermission{}
++	if err := validateManifest(&m, dir); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/contract/presentation-contract.json b/contract/presentation-contract.json
+index 509380a..09a2a6b 100644
+--- a/contract/presentation-contract.json
++++ b/contract/presentation-contract.json
+@@ -155,7 +155,7 @@
+     "packages.detail.dependencyUpdate": "The current build is still running. Dependencies or build configuration must be synchronized manually.",
+     "packages.detail.exporting": "Preparing the package source as a reinstallable ZIP.",
+     "packages.detail.lastBuilt": "Last built: {date}",
+-    "packages.detail.nodeAuthorizationRequired": "The entire package is blocked. Review the author's description and authorize this version before it can run.",
++    "packages.detail.nodeAuthorizationRequired": "The entire package is blocked. Authorize this version before it can run.",
+     "packages.detail.pinnedChanged": "The remote tag or release now points to a different commit. Normal updates are blocked to prevent silent replacement.",
+     "packages.detail.remoteAvailable": "{reference} was updated to {commit}. Select it to download and build.",
+     "packages.detail.sourceChanged": "The current build is still running. New source has not been activated.",
+@@ -200,9 +200,8 @@
+     "packages.noMatchTitle": "No matching packages",
+     "packages.nodeAuthorizationAllow": "Allow this version",
+     "packages.nodeAuthorizationCancel": "Cancel",
+-    "packages.nodeAuthorizationReason": "Author's description",
+     "packages.nodeAuthorizationTitle": "Allow this package to run Node code?",
+-    "packages.nodeAuthorizationWarning": "Node code runs as your current user. It can read and change files, access the network, start processes, and may run npm scripts while installing dependencies. Allow it only if you trust the author and the purpose described below.",
++    "packages.nodeAuthorizationWarning": "Node code runs as your current user. It can read and change files, access the network, start processes, and may run npm scripts while installing dependencies. Allow it only if you trust the author.",
+     "packages.nodeAutomaticWarning": "When enabled, every active Node package that has not been authorized individually can immediately run local code as your user, with full file, network, process, and npm install-script access. This setting is not saved and turns off when the app restarts.",
+     "packages.nodeAutomaticWarningAllow": "Allow for this session",
+     "packages.nodeAutomaticWarningTitle": "Run unknown Node packages automatically?",
+diff --git a/windows/CodexTweaks.Windows/Generated/PresentationContract.g.cs b/windows/CodexTweaks.Windows/Generated/PresentationContract.g.cs
+index 18031cf..5975b90 100644
+--- a/windows/CodexTweaks.Windows/Generated/PresentationContract.g.cs
++++ b/windows/CodexTweaks.Windows/Generated/PresentationContract.g.cs
+@@ -187,7 +187,6 @@ internal static class PresentationTextKey
+     internal const string PackagesNoMatchTitle = "packages.noMatchTitle";
+     internal const string PackagesNodeAuthorizationAllow = "packages.nodeAuthorizationAllow";
+     internal const string PackagesNodeAuthorizationCancel = "packages.nodeAuthorizationCancel";
+-    internal const string PackagesNodeAuthorizationReason = "packages.nodeAuthorizationReason";
+     internal const string PackagesNodeAuthorizationTitle = "packages.nodeAuthorizationTitle";
+     internal const string PackagesNodeAuthorizationWarning = "packages.nodeAuthorizationWarning";
+     internal const string PackagesNodeAutomaticWarning = "packages.nodeAutomaticWarning";
+@@ -653,7 +652,7 @@ internal static class PresentationDefaults
+         [PresentationTextKey.PackagesDetailDependencyUpdate] = "The current build is still running. Dependencies or build configuration must be synchronized manually.",
+         [PresentationTextKey.PackagesDetailExporting] = "Preparing the package source as a reinstallable ZIP.",
+         [PresentationTextKey.PackagesDetailLastBuilt] = "Last built: {date}",
+-        [PresentationTextKey.PackagesDetailNodeAuthorizationRequired] = "The entire package is blocked. Review the author's description and authorize this version before it can run.",
++        [PresentationTextKey.PackagesDetailNodeAuthorizationRequired] = "The entire package is blocked. Authorize this version before it can run.",
+         [PresentationTextKey.PackagesDetailPinnedChanged] = "The remote tag or release now points to a different commit. Normal updates are blocked to prevent silent replacement.",
+         [PresentationTextKey.PackagesDetailRemoteAvailable] = "{reference} was updated to {commit}. Select it to download and build.",
+         [PresentationTextKey.PackagesDetailSourceChanged] = "The current build is still running. New source has not been activated.",
+@@ -698,9 +697,8 @@ internal static class PresentationDefaults
+         [PresentationTextKey.PackagesNoMatchTitle] = "No matching packages",
+         [PresentationTextKey.PackagesNodeAuthorizationAllow] = "Allow this version",
+         [PresentationTextKey.PackagesNodeAuthorizationCancel] = "Cancel",
+-        [PresentationTextKey.PackagesNodeAuthorizationReason] = "Author's description",
+         [PresentationTextKey.PackagesNodeAuthorizationTitle] = "Allow this package to run Node code?",
+-        [PresentationTextKey.PackagesNodeAuthorizationWarning] = "Node code runs as your current user. It can read and change files, access the network, start processes, and may run npm scripts while installing dependencies. Allow it only if you trust the author and the purpose described below.",
++        [PresentationTextKey.PackagesNodeAuthorizationWarning] = "Node code runs as your current user. It can read and change files, access the network, start processes, and may run npm scripts while installing dependencies. Allow it only if you trust the author.",
+         [PresentationTextKey.PackagesNodeAutomaticWarning] = "When enabled, every active Node package that has not been authorized individually can immediately run local code as your user, with full file, network, process, and npm install-script access. This setting is not saved and turns off when the app restarts.",
+         [PresentationTextKey.PackagesNodeAutomaticWarningAllow] = "Allow for this session",
+         [PresentationTextKey.PackagesNodeAutomaticWarningTitle] = "Run unknown Node packages automatically?",
+diff --git a/windows/CodexTweaks.Windows/Pages/PackagesPage.xaml b/windows/CodexTweaks.Windows/Pages/PackagesPage.xaml
+index b8c08d5..cb2359a 100644
+--- a/windows/CodexTweaks.Windows/Pages/PackagesPage.xaml
++++ b/windows/CodexTweaks.Windows/Pages/PackagesPage.xaml
+@@ -284,24 +284,6 @@
+                                                 TextWrapping="Wrap" />
+                                         </StackPanel>
+                                     </HyperlinkButton>
+-                                    <Grid
+-                                        ColumnSpacing="7"
+-                                        Visibility="{Binding NodeReasonVisibility}">
+-                                        <Grid.ColumnDefinitions>
+-                                            <ColumnDefinition Width="Auto" />
+-                                            <ColumnDefinition Width="*" />
+-                                        </Grid.ColumnDefinitions>
+-                                        <FontIcon
+-                                            FontFamily="Segoe Fluent Icons"
+-                                            FontSize="13"
+-                                            Glyph="&#xE756;" />
+-                                        <TextBlock
+-                                            Grid.Column="1"
+-                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+-                                            Style="{StaticResource CodexCaptionTextStyle}"
+-                                            Text="{Binding NodeReason}"
+-                                            TextWrapping="Wrap" />
+-                                    </Grid>
+                                     <TextBlock
+                                         Foreground="{Binding StatusBrush}"
+                                         Style="{StaticResource CodexCaptionTextStyle}"
+diff --git a/windows/CodexTweaks.Windows/Pages/PackagesPage.xaml.cs b/windows/CodexTweaks.Windows/Pages/PackagesPage.xaml.cs
+index bcf7b83..3fd7b5f 100644
+--- a/windows/CodexTweaks.Windows/Pages/PackagesPage.xaml.cs
++++ b/windows/CodexTweaks.Windows/Pages/PackagesPage.xaml.cs
+@@ -528,28 +528,16 @@ public sealed partial class PackagesPage : Page
+             return false;
+         }
+ 
+-        var content = new StackPanel { Spacing = 12, MaxWidth = 560 };
+-        content.Children.Add(new TextBlock
+-        {
+-            Text = Host.Text(PresentationTextKey.PackagesNodeAuthorizationWarning),
+-            TextWrapping = TextWrapping.Wrap,
+-        });
+-        content.Children.Add(new TextBlock
+-        {
+-            Text = Host.Text(PresentationTextKey.PackagesNodeAuthorizationReason),
+-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+-        });
+-        content.Children.Add(new TextBlock
+-        {
+-            Text = package.Node.Reason,
+-            TextWrapping = TextWrapping.Wrap,
+-            IsTextSelectionEnabled = true,
+-        });
+         var dialog = new ContentDialog
+         {
+             XamlRoot = XamlRoot,
+             Title = Host.Text(PresentationTextKey.PackagesNodeAuthorizationTitle),
+-            Content = content,
++            Content = new TextBlock
++            {
++                MaxWidth = 560,
++                Text = Host.Text(PresentationTextKey.PackagesNodeAuthorizationWarning),
++                TextWrapping = TextWrapping.Wrap,
++            },
+             PrimaryButtonText = Host.Text(PresentationTextKey.PackagesNodeAuthorizationAllow),
+             CloseButtonText = Host.Text(PresentationTextKey.PackagesNodeAuthorizationCancel),
+             DefaultButton = ContentDialogButton.Close,
+@@ -746,8 +734,6 @@ internal sealed class PackageRowViewModel : INotifyPropertyChanged
+     private bool _canBuild;
+     private string _messagesText = string.Empty;
+     private Visibility _messagesVisibility;
+-    private string _nodeReason = string.Empty;
+-    private Visibility _nodeReasonVisibility;
+     private string _authorizeNodeLabel = string.Empty;
+     private Visibility _authorizeNodeVisibility;
+     private bool _canAuthorizeNode;
+@@ -801,8 +787,6 @@ internal sealed class PackageRowViewModel : INotifyPropertyChanged
+     public bool CanBuild { get => _canBuild; private set => SetProperty(ref _canBuild, value); }
+     public string MessagesText { get => _messagesText; private set => SetProperty(ref _messagesText, value); }
+     public Visibility MessagesVisibility { get => _messagesVisibility; private set => SetProperty(ref _messagesVisibility, value); }
+-    public string NodeReason { get => _nodeReason; private set => SetProperty(ref _nodeReason, value); }
+-    public Visibility NodeReasonVisibility { get => _nodeReasonVisibility; private set => SetProperty(ref _nodeReasonVisibility, value); }
+     public string AuthorizeNodeLabel { get => _authorizeNodeLabel; private set => SetProperty(ref _authorizeNodeLabel, value); }
+     public Visibility AuthorizeNodeVisibility { get => _authorizeNodeVisibility; private set => SetProperty(ref _authorizeNodeVisibility, value); }
+     public bool CanAuthorizeNode { get => _canAuthorizeNode; private set => SetProperty(ref _canAuthorizeNode, value); }
+@@ -827,8 +811,6 @@ internal sealed class PackageRowViewModel : INotifyPropertyChanged
+         ProjectTextVisibility = ProjectLinkVisibility == Visibility.Visible
+             ? Visibility.Collapsed
+             : Visibility.Visible;
+-        NodeReason = package.Node?.Reason ?? string.Empty;
+-        NodeReasonVisibility = package.Node is null ? Visibility.Collapsed : Visibility.Visible;
+         AuthorizeNodeLabel = host.Text(PresentationTextKey.PackagesNodeAuthorizationAllow);
+         AuthorizeNodeVisibility = package.AvailableActions.AuthorizeNode
+             ? Visibility.Visible

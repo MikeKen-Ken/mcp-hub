@@ -202,6 +202,7 @@ jobs:
           cd windows-release
           test -s CodexTray-${{ needs.version.outputs.version }}/CodexTweaks.Windows.exe
           test -s CodexTray-${{ needs.version.outputs.version }}/codex-tweaks-backend.exe
+          test -s CodexTray-${{ needs.version.outputs.version }}/CodexTweaks.Windows.dll
           test -s CodexTray-${{ needs.version.outputs.version }}/LICENSE.txt
           zip -r ../McpHub-${{ needs.version.outputs.version }}-windows-x86-64.zip .
 
